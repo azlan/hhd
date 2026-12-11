@@ -94,6 +94,7 @@ cargo test --workspace                      # tests: core logic + frontend logic
 
 ```sh
 ./build.sh                                  # release: target/release/hhd + hhd-cli
+./build.sh x11                              # X11-only release (no Wayland deps, see below)
 cargo build -p hhd-app                      # debug frontend
 cargo run -p hhd-app -- path/to/file.bin    # run (several files may be given)
 cargo test --workspace
@@ -103,7 +104,12 @@ cargo test --workspace
 The Linux build runs natively on Wayland (and X11): the clipboard uses
 the Wayland data-control protocol (falling back to X11), and file
 dialogs go through the xdg-desktop-portal, so the native KDE/GNOME
-dialogs appear.
+dialogs appear. The default build already selects X11 at runtime when
+Wayland is unavailable; for systems with no Wayland libraries at all,
+`./build.sh x11` builds an X11-only binary (no Wayland window or
+clipboard backends, and no Wayland development libraries needed at
+compile time — the equivalent cargo invocation is
+`cargo build -p hhd-app --no-default-features`).
 
 Running with no argument opens an empty editor; file paths open as tabs and
 drag & drop works too. On Windows `hhd.exe` is a GUI-subsystem binary

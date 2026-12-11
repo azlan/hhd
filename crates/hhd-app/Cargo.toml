@@ -5,16 +5,31 @@ edition.workspace = true
 license.workspace = true
 description = "HHD hex editor frontend (egui/eframe on Windows and Linux Wayland/X11)"
 
+[features]
+# Default build: Wayland + X11 window backends (winit selects at
+# runtime) plus the Wayland clipboard backend. Building with
+# --no-default-features gives an X11-only binary that needs no
+# Wayland libraries at compile time, for X11-only systems.
+default = ["wayland"]
+wayland = ["eframe/wayland", "arboard/wayland-data-control"]
+
 [dependencies]
-eframe = "0.31.1"
+# eframe's default features minus "wayland" (re-added by our default
+# feature above); "winit/default" is covered by eframe/x11 et al.
+eframe = { version = "0.31.1", default-features = false, features = [
+    "accesskit",
+    "default_fonts",
+    "glow",
+    "web_screen_reader",
+    "x11",
+] }
 egui = "0.31.1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 hhd-core.workspace = true
 rfd = "0.15"
-# wayland-data-control: native Wayland clipboard on Linux (falls back
-# to X11 when the compositor lacks data-control; no-op elsewhere --
-# arboard gates the wl-clipboard-rs dep to unix non-macOS targets).
-arboard = { version = "3", features = ["wayland-data-control"] }
+# wayland-data-control is enabled by our "wayland" feature above
+# (native Wayland clipboard, X11 fallback; no-op off unix non-macOS).
+arboard = "3"
 serde_json = "1"
 
 [[bin]]

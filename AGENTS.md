@@ -204,7 +204,16 @@ Clipboard: arboard feature `wayland-data-control` enabled (tries
 Wayland data-control when `WAYLAND_DISPLAY` is set, falls back to X11;
 feature is a no-op on Windows/macOS) — verified both directions against
 `wl-copy`/`wl-paste` under KWin; `rfd` dialogs verified through the
-xdg portal (native KDE Open dialog). System fonts: `find_system_font`
+xdg portal (native KDE Open dialog). X11-only builds: hhd-app's
+default Cargo feature `wayland` forwards to `eframe/wayland` +
+`arboard/wayland-data-control` (eframe itself is
+`default-features = false` with x11 always enabled), so
+`./build.sh x11` / `cargo build -p hhd-app --no-default-features`
+links no Wayland libs (ldd: libc/libm only) and compiles even with
+Wayland pkg-config files hidden — verified live on a pure X11 session
+(no `WAYLAND_DISPLAY`): edit+save byte assert and X11 clipboard
+(xclip) both pass. The default binary auto-selects X11 at runtime
+when Wayland is absent. System fonts: `find_system_font`
 in app.rs searches the usual font dirs (depth-limited, stem fallback
 so `.otf` installs match `.ttf` mappings) for the symbol fallback
 (DejaVu Sans/Noto Sans) and Options family→file resolution.
