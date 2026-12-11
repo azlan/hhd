@@ -2485,6 +2485,10 @@ impl App {
                     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                         self.cancel_pending_size();
                     }
+                    // Enter activates the default (OK) button, like HxD
+                    if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        self.apply_pending_size();
+                    }
                 });
             if !open {
                 self.cancel_pending_size();

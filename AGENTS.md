@@ -19,7 +19,7 @@ crates/hhd-core/   BACKEND, platform-agnostic, zero GUI deps
   inspector.rs     data-inspector types, dates, LEB128, iced-x86 disassembly
   checksum.rs      CRCs (own tables), MD5/SHA via digest crates, statistics
   formats.rs       Intel HEX / S-Record import/export (sparse undefined gaps), C export
-  encoding.rs      Windows-1252 full; DOS=CP437 table; Mac/EBCDIC = Latin-1 fallback (TODO)
+  encoding.rs      Windows-1252 full; DOS/Mac/EBCDIC = Latin-1 fallback (TODO: real CP437/Mac/EBCDIC tables)
 crates/hhd-app/    FRONTEND (egui/eframe), binary name `hhd`
   main.rs          entry, window size 1100x650 logical (NOT maximized: 200% DPI issues)
   app.rs           App/Tab state, menus, dialogs, keyboard handling, inspector pane
@@ -111,6 +111,15 @@ logical `Key` names (`Equals`, `OpenBracket`, `Exclamationmark`, … — see
   pixels; compute clicks as fractions of the pywinauto window rect.
   PrintWindow/PowerShell captures under DPI virtualization are unreliable
   for egui/glow windows — prefer `pyautogui.screenshot()` (physical).
+- For egui buttons/menus prefer pywinauto UIA `click_input()` (Invoke) over
+  pyautogui clicks at UIA-rect centers: at 200% DPI the latter repeatedly
+  only *focused* small buttons (~100px: OK, Replace, Statistics menu item)
+  without activating them, while `click_input()` worked every time
+  (checkbox tick, Analysis menu, Replace, toolbar Save As). UIA
+  `window_text()` returns '' for egui TextEdits — verify field contents by
+  screenshot, not UIA text. Shortcuts (Ctrl+Alt+C, Ctrl+Shift+S) are
+  swallowed while a text field has focus (focus guard) — press Esc first
+  (returns focus to the editor; note Esc also clears the hex selection).
 - egui only delivers `Event::Text` to focused text widgets, so the custom
   hexview reads **Key events** (`key_to_char` maps logical keys). Reintroducing
   Event::Text-based typing will silently break editing.
