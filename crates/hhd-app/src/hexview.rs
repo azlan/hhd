@@ -887,7 +887,7 @@ fn ctx_item(
             ui.painter().rect_stroke(
                 r.rect.expand(1.5),
                 3.0,
-                Stroke::new(1.0, ui.visuals().selection.stroke.color),
+                Stroke::new(1.0_f32, ui.visuals().selection.stroke.color),
                 egui::StrokeKind::Inside,
             );
         }

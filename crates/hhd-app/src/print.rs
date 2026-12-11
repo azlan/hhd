@@ -2,6 +2,8 @@
 //! Pages are the Editor-view dump lines, paginated by font metrics;
 //! the dialog's page range / selection / copies settings are honored.
 
+// Fields are read only by the Windows backend below.
+#[allow(dead_code)]
 pub struct PrintJob {
     pub title: String,
     pub lines: Vec<String>,

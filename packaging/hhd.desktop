@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=HHD Hex Editor
+GenericName=Hex Editor
+Comment=View and edit binary files
+Exec=hhd %F
+Icon=hhd
+Terminal=false
+Categories=Utility;Development;
+MimeType=application/octet-stream;
+StartupWMClass=hhd
+Keywords=hex;editor;binary;

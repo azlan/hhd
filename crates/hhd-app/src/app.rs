@@ -261,24 +261,33 @@ pub fn format_copy_text(data: &[u8], charset: TextCharset) -> String {
 /// fallback family so glyphs missing from the bundled fonts (e.g.
 /// U+FFFD in warning dialogs) render instead of tofu. Best-effort.
 pub fn install_symbol_fallback(defs: &mut egui::FontDefinitions) {
+    // Windows: Segoe UI Symbol first, DejaVu Sans second (the latter
+    // is not stock Windows, but present on many dev machines and its
+    // coverage certainly includes U+FFFD). Other platforms: best
+    // broad-coverage system fonts (DejaVu Sans / Noto Sans).
     #[cfg(windows)]
-    {
+    let paths: Vec<std::path::PathBuf> = {
         let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
         let fonts_dir = std::path::PathBuf::from(windir).join("Fonts");
-        // Segoe UI Symbol first, DejaVu Sans second (the latter is not
-        // stock Windows, but present on many dev machines and its
-        // coverage certainly includes U+FFFD).
-        for (i, file) in ["seguisym.ttf", "DejaVuSans.ttf"].iter().enumerate() {
-            let path = fonts_dir.join(file);
-            if let Ok(bytes) = std::fs::read(&path) {
-                let name = format!("sys-symbol-{i}");
-                defs.font_data.insert(
-                    name.clone(),
-                    std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-                );
-                for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                    defs.families.entry(fam).or_default().push(name.clone());
-                }
+        ["seguisym.ttf", "DejaVuSans.ttf"]
+            .iter()
+            .map(|f| fonts_dir.join(f))
+            .collect()
+    };
+    #[cfg(not(windows))]
+    let paths: Vec<std::path::PathBuf> = ["DejaVuSans.ttf", "NotoSans-Regular.ttf"]
+        .iter()
+        .filter_map(|f| find_system_font(f))
+        .collect();
+    for (i, path) in paths.iter().enumerate() {
+        if let Ok(bytes) = std::fs::read(path) {
+            let name = format!("sys-symbol-{i}");
+            defs.font_data.insert(
+                name.clone(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                defs.families.entry(fam).or_default().push(name.clone());
             }
         }
     }
@@ -320,7 +329,7 @@ pub fn ctx_menu_move(current: Option<usize>, delta: i32, count: usize) -> Option
 /// filenames). Returns the file name inside the Fonts directory.
 pub fn font_file_name_for_family(name: &str) -> Option<&'static str> {
     let n = name.to_lowercase();
-    const MAP: [(&str, &str); 8] = [
+    const MAP: [(&str, &str); 11] = [
         ("consolas", "consola.ttf"),
         ("courier new", "cour.ttf"),
         ("lucida console", "lucon.ttf"),
@@ -329,8 +338,58 @@ pub fn font_file_name_for_family(name: &str) -> Option<&'static str> {
         ("jetbrains mono", "JetBrainsMono-Regular.ttf"),
         ("fira code", "FiraCode-Regular.ttf"),
         ("dejavu sans mono", "DejaVuSansMono.ttf"),
+        ("liberation mono", "LiberationMono-Regular.ttf"),
+        ("noto sans mono", "NotoSansMono-Regular.ttf"),
+        ("hack", "Hack-Regular.ttf"),
     ];
     MAP.iter().find(|(pat, _)| n.contains(pat)).map(|(_, f)| *f)
+}
+
+/// Find a font file by name under the usual system/user font dirs
+/// (non-Windows). Depth-limited walk so distro layouts
+/// (`/usr/share/fonts/truetype/dejavu/...`,
+/// `/usr/share/fonts/dejavu-sans-fonts/...`) both work. Falls back to
+/// a stem match so a `.ttf` mapping finds an `.otf` install.
+#[cfg(not(windows))]
+fn find_system_font(file: &str) -> Option<std::path::PathBuf> {
+    fn walk(dir: &std::path::Path, file: &str, stem: &str, depth: u32) -> Option<std::path::PathBuf> {
+        if depth == 0 {
+            return None;
+        }
+        let mut stem_hit = None;
+        for entry in std::fs::read_dir(dir).ok()? {
+            let p = entry.ok()?.path();
+            if p.is_dir() {
+                if let Some(hit) = walk(&p, file, stem, depth - 1) {
+                    return Some(hit);
+                }
+            } else if p.file_name().is_some_and(|n| n == file) {
+                return Some(p);
+            } else if p.file_stem().is_some_and(|s| s == stem) {
+                stem_hit = Some(p);
+            }
+        }
+        stem_hit
+    }
+    let stem = std::path::Path::new(file).file_stem()?.to_str()?;
+    let mut roots: Vec<std::path::PathBuf> = [
+        "/usr/share/fonts",
+        "/usr/local/share/fonts",
+        "/System/Library/Fonts",
+        "/Library/Fonts",
+    ]
+    .iter()
+    .map(std::path::PathBuf::from)
+    .collect();
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = std::path::PathBuf::from(home);
+        roots.push(home.join(".local/share/fonts"));
+        roots.push(home.join(".fonts"));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        roots.push(std::path::PathBuf::from(xdg).join("fonts"));
+    }
+    roots.iter().find_map(|r| walk(r, file, stem, 3))
 }
 
 pub(crate) fn clipboard_has_text() -> bool {
@@ -1502,6 +1561,12 @@ impl App {
                             std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
                         let p = std::path::PathBuf::from(windir).join("Fonts").join(_file);
                         if p.is_file() {
+                            return Some(p.display().to_string());
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        if let Some(p) = find_system_font(_file) {
                             return Some(p.display().to_string());
                         }
                     }

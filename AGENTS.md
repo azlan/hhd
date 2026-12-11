@@ -142,6 +142,20 @@ logical `Key` names (`Equals`, `OpenBracket`, `Exclamationmark`, … — see
   event-carried modifiers, not the end-of-frame snapshot (batched
   keydown+keyup loses them), and never early-return after movement
   handling (batched character keys in the same frame get dropped).
+- **Linux automation (wdotool + Pillow):** native Wayland windows
+  cannot be driven by xdotool/pyautogui (KDE Remote Control gate;
+  pygetwindow does not support Linux at all). Use `wdotool` (KDE libei
+  portal; token cached after first Allow) for `key`/`type`/`mousemove`/
+  `click`/`windowactivate`/`search`/`getwindowgeometry` in *logical*
+  coordinates, and Pillow `ImageGrab.grab()` for screenshots in
+  *physical* pixels — at 200% scaling logical = physical/2, and the
+  status-bar Offset can be read from a physical crop while clicks use
+  logical coords (calibrate the row band once per layout: reset with
+  Ctrl+Home, click, read Offset). xdotool/PyAutoGUI still work for the
+  X11 backend (`WINIT_UNIX_BACKEND=x11`, WAYLAND_DISPLAY unset) but
+  XWayland coordinate scaling makes clicks there unreliable — prefer
+  native Wayland + wdotool. Assert on saved file bytes + wl-paste
+  output, as on Windows.
 - The user works on this machine concurrently; foreground can be stolen
   mid-test. Verify with ctypes AttachThreadInput + `GetForegroundWindow`
   before each step and retry; expect occasional flakes, re-run before
@@ -175,24 +189,33 @@ printing (Ctrl+P, Win32 PrintDlg+GDI), and the Options dialog
 Export pages editing a draft Settings copy, persisted to hhd.jsonc).
 Remaining known gap vs HxD: disk/RAM editors (out of scope).
 
-**Linux port (planned, not yet done — assessed straightforward):**
-`hhd-core` is already portable (the `FILE_SHARE_*` cfg in
-`FileSource::open` is Windows-gated; `hhd-cli` should build unchanged);
-`hhd-app` eframe/winit targets Wayland/X11 from the same code and
-`windows_subsystem` is a no-op off Windows; settings paths already use
-`$XDG_CONFIG_HOME/hhd/`; `rfd` dialogs use xdg-desktop-portal. Remaining
-work: (1) system dev libs to build eframe on Linux (xkbcommon/Wayland/X11
-pkg-config); (2) printing — `print.rs` is Win32 PrintDlg+GDI, non-Windows
-compiles to an "unsupported" stub; CUPS parity is deferrable;
-(3) clipboard on pure Wayland (arboard is X11-first; may need
-wl-clipboard helpers) — test on a real compositor; (4) target-gate the
-`winresource` build-dep to Windows (done, target-gated), plus optional
-`.desktop` file + hicolor icon for packaging. Status: `cargo check
---target x86_64-unknown-linux-gnu` passes for all crates (core, cli,
-app); linking/running still needs distro system libs + a desktop smoke
-test. Sequence: Linux CI job (`cargo test` +
-`cargo build`, headless) → fix cfg compile errors → Wayland desktop
-smoke test → optional CUPS/packaging.
+**Linux port (done — verified live 2026-12-11 on Fedora 45, KDE
+Wayland):** `hhd-core` needed no changes (the `FILE_SHARE_*` cfg in
+`FileSource::open` is Windows-gated); `hhd-app` runs on Wayland and X11
+from the same eframe code; `windows_subsystem` is a no-op off Windows;
+settings use `$XDG_CONFIG_HOME/hhd/` (verified: `hhd.jsonc` written on
+close); `winresource` is target-gated to Windows. Deliverables:
+`build.sh` (release parity with `build.bat`), `strip = true` in the
+release profile (16 MB binary), `packaging/hhd.desktop` +
+`packaging/install.sh` (user-local `~/.local` install: bin + hicolor
+256 icon + desktop entry), and `.with_app_id("hhd")` in `main.rs` so
+the Wayland app_id matches the desktop file/icon name.
+Clipboard: arboard feature `wayland-data-control` enabled (tries
+Wayland data-control when `WAYLAND_DISPLAY` is set, falls back to X11;
+feature is a no-op on Windows/macOS) — verified both directions against
+`wl-copy`/`wl-paste` under KWin; `rfd` dialogs verified through the
+xdg portal (native KDE Open dialog). System fonts: `find_system_font`
+in app.rs searches the usual font dirs (depth-limited, stem fallback
+so `.otf` installs match `.ttf` mappings) for the symbol fallback
+(DejaVu Sans/Noto Sans) and Options family→file resolution.
+Printing remains the Windows-only stub (`print.rs` reports unsupported
+on Linux; CUPS parity deferrable). System build deps (Fedora):
+`gcc pkgconf-pkg-config libxkbcommon-devel wayland-devel libX11-devel
+libxcb-devel fontconfig-devel freetype-devel` (pkg-config modules
+xkbcommon, wayland-client, x11, xcb + render/shape/xfixes,
+fontconfig, freetype2). GUI automation on Linux: `wdotool` (KDE libei
+portal, cached token) for key/click/window ops + Pillow `ImageGrab`
+screenshots — see GUI testing lessons.
 Known approximations: adapt-width formula includes text column width
 (HxD appears to overflow text under the inspector at 44 cols);
 double-click word = identifier run in text column only (one HxD probe

@@ -1,8 +1,8 @@
 //! HHD hex editor -- frontend binary.
 //!
 //! All editor logic lives in `hhd_core` (backend). This binary only owns
-//! windows, painting and input translation, so the same backend can be
-//! driven by a different frontend on Linux (Wayland) later. See
+//! windows, painting and input translation; the same code runs on
+//! Windows and on Linux (Wayland/X11 via winit). See
 //! `docs/ARCHITECTURE.md`.
 
 // GUI subsystem on Windows: launch without a console window.
@@ -48,6 +48,9 @@ fn main() -> eframe::Result<()> {
         // with an explicit logical size that fits common screens.
         .with_inner_size([1100.0, 650.0])
         .with_min_inner_size([700.0, 440.0])
+        // Wayland app_id: matches hhd.desktop / the hicolor icon name
+        // so compositors show the right icon and taskbar entry.
+        .with_app_id("hhd")
         .with_title("HHD Hex Editor");
     let viewport = if open_maximized {
         viewport.with_maximized(true)

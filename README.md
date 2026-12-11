@@ -6,7 +6,7 @@ file tools, comparison and printing — built from observing the real HxD
 (2.5.0.0) as a black box. Strict backend/frontend split: `hhd-core` is a
 platform-agnostic library with no GUI dependencies (piece-table document,
 search, inspector, formats, encodings), `hhd-app` is the egui/eframe frontend
-(Windows today; the same eframe code targets Linux/Wayland), and `hhd-cli`
+(Windows and Linux/Wayland from the same eframe code), and `hhd-cli`
 drives the core headlessly, which also serves as proof the backend needs no GUI.
 
 **Highlights**
@@ -47,7 +47,7 @@ drives the core headlessly, which also serves as proof the backend needs no GUI.
   statistics with Shannon entropy on background threads; data comparison
   (Ctrl+K, F6/Shift+F6 diff navigation, tiled synchronized panes); file
   tools (Split, Concatenate, secure Wipe/Shredder); printing (Ctrl+P) via
-  the system dialog on Windows.
+  the system dialog on Windows (on Linux it currently reports unsupported).
 
 - **Encodings:** full Windows-1252, DOS (CP437), MacRoman and EBCDIC (CP037)
   tables — cross-checked against HxD captures.
@@ -71,20 +71,44 @@ Options dialog (Extras > Options):
 
 ## Build
 
-Requirements: a stable Rust toolchain (`cargo`). Windows is the primary
-target; the eframe frontend builds for Linux/Wayland from the same code
-(printing is Windows-only and reports so elsewhere).
+Requirements: a stable Rust toolchain (`cargo`). Windows and Linux are
+both supported from the same code (printing is Windows-only and reports
+so on Linux). On Fedora, the system libraries eframe links against come
+with e.g.:
+
+```sh
+sudo dnf install gcc pkgconf-pkg-config libxkbcommon-devel \
+    wayland-devel libX11-devel libxcb-devel fontconfig-devel freetype-devel
+```
+
+On other distros install the equivalents of the pkg-config modules
+`xkbcommon`, `wayland-client`, `x11`, `xcb` (+ render/shape/xfixes),
+`fontconfig` and `freetype2`.
 
 ```powershell
 build.bat                                   # release: target\release\hhd.exe + hhd-cli.exe
 cargo build -p hhd-app                      # debug frontend
 cargo run -p hhd-app -- path\to\file.bin    # run (several files may be given)
-cargo test --workspace                      # 71 tests: core logic + frontend logic + settings
+cargo test --workspace                      # tests: core logic + frontend logic + settings
 ```
 
+```sh
+./build.sh                                  # release: target/release/hhd + hhd-cli
+cargo build -p hhd-app                      # debug frontend
+cargo run -p hhd-app -- path/to/file.bin    # run (several files may be given)
+cargo test --workspace
+./packaging/install.sh                      # optional: install to ~/.local (menu entry + icon)
+```
+
+The Linux build runs natively on Wayland (and X11): the clipboard uses
+the Wayland data-control protocol (falling back to X11), and file
+dialogs go through the xdg-desktop-portal, so the native KDE/GNOME
+dialogs appear.
+
 Running with no argument opens an empty editor; file paths open as tabs and
-drag & drop works too. `hhd.exe` is a GUI-subsystem binary (no console
-window); `hhd-cli.exe` stays a console tool:
+drag & drop works too. On Windows `hhd.exe` is a GUI-subsystem binary
+(no console window); on Linux both are plain ELF binaries and `hhd`
+simply opens its window. `hhd-cli` stays a console tool:
 
 ```sh
 hhd-cli info HxD.exe                        # size + inspector rows at offset 0

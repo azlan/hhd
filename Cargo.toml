@@ -12,3 +12,4 @@ hhd-core = { path = "crates/hhd-core" }
 
 [profile.release]
 opt-level = 3
+strip = true
