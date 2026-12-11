@@ -183,7 +183,13 @@ a floating window).
 
 - Comments concise (`//` why, not what). No emojis in code/UI text.
 - Verify with `cargo test --workspace` **and** a live PyAutoGUI pass for
-  any input/focus/rendering change. Rebuild `target\release` before
+  any input/focus/rendering change. Logic areas that GUI automation
+  covers only flakily (selection model, find directions, replace
+  prompt, excerpt layout, save/close-all) have deterministic unit
+  tests in `app.rs`/`hhd-core` — prefer adding those over more
+  PyAutoGUI steps; keep one manual GUI smoke pass per release
+  (launch, click-caret placement, type+save byte assert, open
+  Find/Replace/Search-all). Rebuild `target\release` before
   handing off a binary for the user to try (debug egui feels sluggish —
   don't judge performance from it). Unit tests must isolate from machine
   state: `App::new` loads `hhd.jsonc`, so tests reset

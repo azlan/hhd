@@ -3853,4 +3853,78 @@ mod tests {
         assert!(app.search_results_open);
         assert_eq!(app.tabs[0].selection_range(), Some((5, 6)));
     }
+
+    #[test]
+    fn selection_slot_edges() {
+        // Caret-position interval model: extending by half-byte slots
+        // grows the selection byte-wise at slot boundaries.
+        let mut app = app_with(&[0u8; 64]);
+        let t = &mut app.tabs[0];
+        t.move_to(5, 16, false);
+        t.ctrl_right(16, true); // caret (5,1): selects byte 5
+        assert_eq!(t.selection_range(), Some((5, 6)));
+        t.ctrl_right(16, true); // caret (6,0): boundary, still byte 5 only
+        assert_eq!(t.selection_range(), Some((5, 6)));
+        t.ctrl_right(16, true); // caret (6,1): bytes 5..7
+        assert_eq!(t.selection_range(), Some((5, 7)));
+        t.ctrl_left(16, true); // back to (6,0)
+        assert_eq!(t.selection_range(), Some((5, 6)));
+        t.ctrl_left(16, true); // (5,1)
+        assert_eq!(t.selection_range(), Some((5, 6)));
+        t.ctrl_left(16, true); // (5,0) == anchor: empty
+        assert_eq!(t.selection_range(), None);
+    }
+
+    #[test]
+    fn find_direction_all_and_backward() {
+        let mut app = app_with(b"aXbXcX");
+        app.find_tab = FindTab::Text;
+        app.find_text = "X".into();
+        app.tabs[0].caret = 6;
+        app.find_direction = FindDirection::Backward;
+        assert!(app.do_find_direction());
+        assert_eq!(app.tabs[0].selection_range(), Some((5, 6)));
+        app.find_direction = FindDirection::All;
+        assert!(app.do_find_direction());
+        assert_eq!(app.tabs[0].selection_range(), Some((1, 2)));
+    }
+
+    #[test]
+    fn search_excerpt_windows() {
+        let doc = HexDocument::from_memory((0u8..=255).collect());
+        let (pre, main, post, _, _, _) =
+            search_excerpt(&doc, 0x80, 1, TextCharset::WindowsAnsi);
+        assert_eq!(pre.split(' ').count(), 16);
+        assert_eq!(main, "80");
+        assert_eq!(post.split(' ').count(), 15);
+        let (pre, main, post, _, _, _) =
+            search_excerpt(&doc, 2, 1, TextCharset::WindowsAnsi);
+        assert_eq!(pre, "00 01");
+        assert_eq!(main, "02");
+        assert_eq!(post.split(' ').count(), 29);
+    }
+
+    #[test]
+    fn save_all_and_close_all() {
+        let dir = std::env::temp_dir().join("hhd-app-test-saveall");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("a.bin");
+        let p2 = dir.join("b.bin");
+        std::fs::write(&p1, b"aaaa").unwrap();
+        std::fs::write(&p2, b"bbbb").unwrap();
+        let mut app = app_with(b"");
+        app.tabs.clear();
+        app.open_path(p1.clone(), None);
+        app.open_path(p2.clone(), None);
+        assert_eq!(app.tabs.len(), 2);
+        let _ = app.tabs[0].doc.overwrite(0, b"AA");
+        let _ = app.tabs[1].doc.overwrite(0, b"BB");
+        assert!(app.save_all_tabs());
+        assert_eq!(std::fs::read(&p1).unwrap(), b"AAaa");
+        assert_eq!(std::fs::read(&p2).unwrap(), b"BBbb");
+        app.close_all_now();
+        assert_eq!(app.tabs.len(), 1);
+        assert!(!app.tabs[0].doc.is_modified());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
