@@ -713,8 +713,8 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
         }
     }
 
-    // EOF caret (caret == len): hollow cell outline in the active column
-    // (blinking), ghost outline in the other column.
+    // EOF caret (caret == len): same blinking vertical bar as the normal
+    // caret (no hollow box), ghost outline in the other column.
     if focused && caret == doc_len {
         let eof_row = (doc_len / bpr as u64) as i64;
         let eof_col = (doc_len % bpr as u64) as usize;
@@ -751,11 +751,13 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
                     Column::Text => show_text,
                 };
                 if active_shown {
-                    painter.rect_stroke(
-                        shrink(active_rect),
-                        0.0,
+                    let x = match column {
+                        Column::Hex => active_rect.min.x + nibble_pos as f32 * char_w - 0.5,
+                        Column::Text => active_rect.min.x - 1.0,
+                    };
+                    painter.line_segment(
+                        [Pos2::new(x, active_rect.min.y + 2.0), Pos2::new(x, active_rect.max.y - 2.0)],
                         Stroke::new(1.5_f32, Color32::BLACK),
-                        egui::StrokeKind::Inside,
                     );
                 }
             }
