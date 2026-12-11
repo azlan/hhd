@@ -157,6 +157,43 @@ pub fn backup_file(path: &std::path::Path) {
 /// Bytes per line for C-array export from the Export options: either the
 /// explicit byte count, or derived from a characters-per-line budget
 /// (each byte renders as "0xXX, " = 6 chars, plus indent slack).
+/// Preset pass lists for the Fill/Shredder dialogs (HxD probed):
+/// Zerobytes = one 00 pass; DoD Sanitizing = 00, FF, random.
+pub fn fill_preset_passes(dod: bool) -> Vec<WipePass> {
+    if dod {
+        vec![
+            WipePass::Hex(vec![0x00]),
+            WipePass::Hex(vec![0xFF]),
+            WipePass::Random(0, 255),
+        ]
+    } else {
+        vec![WipePass::Hex(vec![0x00])]
+    }
+}
+
+/// Small xorshift RNG for random fill passes (mirrors the core wiper).
+struct FillRng(u64);
+
+impl FillRng {
+    fn new(seed: u64) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15);
+        Self(nanos ^ ((std::process::id() as u64) << 32) ^ seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1)
+    }
+
+    fn byte(&mut self, lo: u8, hi: u8) -> u8 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        let span = (hi as u32 - lo as u32) + 1;
+        lo + (x % span as u64) as u8
+    }
+}
+
 pub fn src_bytes_per_line(chars_mode: bool, chars: usize, bytes: usize) -> usize {
     if chars_mode {
         (chars / 6).max(1)
@@ -698,6 +735,14 @@ pub struct App {
     pub pattern_text: String,
     pub insert_count_text: String,
     pub pattern_error: String,
+    // Fill dialog multi-pass state (HxD: Passes list + per-pass pattern;
+    // same WipePass model as the Shredder, persistent across opens)
+    pub fill_passes: Vec<WipePass>,
+    pub fill_pass_selected: Option<usize>,
+    pub fill_random: bool,
+    pub fill_hex: String,
+    pub fill_lo: String,
+    pub fill_hi: String,
 
     // checksums / statistics (background threads)
     pub checksums_open: bool,
@@ -874,6 +919,12 @@ impl App {
             pattern_text: "00".into(),
             insert_count_text: "256".into(),
             pattern_error: String::new(),
+            fill_passes: vec![WipePass::Hex(vec![0])],
+            fill_pass_selected: Some(0),
+            fill_random: false,
+            fill_hex: "00".into(),
+            fill_lo: "0".into(),
+            fill_hi: "255".into(),
             checksums_open: false,
             checksum_results: Vec::new(),
             checksum_scope: String::new(),
@@ -4500,21 +4551,137 @@ impl App {
             }
         }
 
-        // Fill selection
+        // Fill selection (HxD: multi-pass dialog, same pass model as
+        // the Shredder; field edits commit live into the selected pass)
         if self.fill_open {
             let mut open = true;
+            let mut do_ok = false;
             egui::Window::new("Fill selection")
                 .open(&mut open)
+                .default_width(540.0)
+                .default_height(240.0)
                 .show(ctx, |ui| {
-                    ui.label("Pattern (hex) repeated across the selection:");
-                    ui.add(egui::TextEdit::singleline(&mut self.pattern_text).desired_width(260.0));
-                    ui.label(&self.pattern_error);
-                    if ui.button("Fill").clicked() {
-                        self.do_fill();
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(175.0);
+                            ui.label("Passes");
+                            egui::ScrollArea::vertical().max_height(110.0).show(ui, |ui| {
+                                for (i, _p) in self.fill_passes.clone().iter().enumerate() {
+                                    if ui
+                                        .selectable_label(
+                                            self.fill_pass_selected == Some(i),
+                                            format!("{}. pass", i + 1),
+                                        )
+                                        .clicked()
+                                    {
+                                        let _ = self.commit_fill_fields();
+                                        self.fill_pass_selected = Some(i);
+                                        self.load_fill_fields();
+                                    }
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                if ui.button("Add").clicked() {
+                                    if self.commit_fill_fields().is_ok() {
+                                        let new_pass = self
+                                            .fill_pass_selected
+                                            .and_then(|i| self.fill_passes.get(i).cloned())
+                                            .unwrap_or(WipePass::Hex(vec![0]));
+                                        self.fill_passes.push(new_pass);
+                                        self.fill_pass_selected =
+                                            Some(self.fill_passes.len() - 1);
+                                        self.load_fill_fields();
+                                    }
+                                }
+                                let can_delete = self.fill_pass_selected.is_some()
+                                    && self.fill_passes.len() > 1;
+                                if ui
+                                    .add_enabled(can_delete, egui::Button::new("Delete"))
+                                    .clicked()
+                                {
+                                    if let Some(i) = self.fill_pass_selected.take() {
+                                        if i < self.fill_passes.len() {
+                                            self.fill_passes.remove(i);
+                                        }
+                                        self.fill_pass_selected = if self.fill_passes.is_empty() {
+                                            None
+                                        } else {
+                                            Some(i.min(self.fill_passes.len() - 1))
+                                        };
+                                        self.load_fill_fields();
+                                    }
+                                }
+                            });
+                        });
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                          ui.vertical(|ui| {
+                            ui.label("Fill pattern of pass");
+                            let r_hex = ui.radio_value(&mut self.fill_random, false, "Hex-values:");
+                            let resp_hex = ui.add_enabled(
+                                !self.fill_random,
+                                egui::TextEdit::singleline(&mut self.fill_hex).desired_width(220.0),
+                            );
+                            let r_rnd = ui.radio_value(&mut self.fill_random, true, "Random bytes:");
+                            let mut resp_lo = None;
+                            let mut resp_hi = None;
+                            ui.horizontal(|ui| {
+                                ui.label("Range (decimal):");
+                                resp_lo = Some(ui.add_enabled(
+                                    self.fill_random,
+                                    egui::TextEdit::singleline(&mut self.fill_lo).desired_width(50.0),
+                                ));
+                                ui.label("-");
+                                resp_hi = Some(ui.add_enabled(
+                                    self.fill_random,
+                                    egui::TextEdit::singleline(&mut self.fill_hi).desired_width(50.0),
+                                ));
+                            });
+                            if r_hex.changed()
+                                || r_rnd.changed()
+                                || resp_hex.changed()
+                                || resp_lo.map(|r| r.changed()).unwrap_or(false)
+                                || resp_hi.map(|r| r.changed()).unwrap_or(false)
+                            {
+                                let _ = self.commit_fill_fields();
+                            }
+                            if let Err(e) = self.parse_fill_fields() {
+                                ui.label(egui::RichText::new(e).color(egui::Color32::RED));
+                            }
+                          });
+                        });
+                    });
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(500.0);
+                        ui.label("Preset deletion methods");
+                        ui.horizontal(|ui| {
+                            if ui.button("Zerobytes").clicked() {
+                                self.fill_passes = fill_preset_passes(false);
+                                self.fill_pass_selected = Some(0);
+                                self.load_fill_fields();
+                            }
+                            if ui.button("DoD Sanitizing").clicked() {
+                                self.fill_passes = fill_preset_passes(true);
+                                self.fill_pass_selected = Some(0);
+                                self.load_fill_fields();
+                            }
+                        });
+                    });
+                    if !self.pattern_error.is_empty() {
+                        ui.label(egui::RichText::new(self.pattern_error.clone()).color(egui::Color32::RED));
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Cancel").clicked() {
+                            self.fill_open = false;
+                        }
+                        if ui.button("OK").clicked() {
+                            do_ok = true;
+                        }
+                    });
                 });
             if !open {
                 self.fill_open = false;
+            } else if do_ok {
+                self.do_fill_passes();
             }
         }
 
@@ -5193,20 +5360,103 @@ impl App {
         self.insert_open = false;
     }
 
-    fn do_fill(&mut self) {
-        let pat = match parse_hex_pattern(self.pattern_text.trim()) {
-            Ok(p) if !p.is_empty() => p,
-            _ => {
-                self.pattern_error = "Enter a valid hex pattern, e.g. 00 FF".into();
-                return;
+    /// Parse the Fill dialog's current pattern fields into a pass.
+    fn parse_fill_fields(&self) -> Result<WipePass, String> {
+        if self.fill_random {
+            let lo: u8 = self
+                .fill_lo
+                .trim()
+                .parse()
+                .map_err(|_| "Random range bounds must be numbers (0-255)".to_string())?;
+            let hi: u8 = self
+                .fill_hi
+                .trim()
+                .parse()
+                .map_err(|_| "Random range bounds must be numbers (0-255)".to_string())?;
+            if lo > hi {
+                return Err("Random range minimum must not exceed maximum".into());
             }
-        };
+            Ok(WipePass::Random(lo, hi))
+        } else {
+            let p = parse_hex_pattern(self.fill_hex.trim())?;
+            if p.is_empty() {
+                return Err("Enter a valid hex pattern, e.g. 00 FF".into());
+            }
+            Ok(WipePass::Hex(p))
+        }
+    }
+
+    /// Write the dialog fields back into the selected pass (when valid).
+    fn commit_fill_fields(&mut self) -> Result<(), String> {
+        let pass = self.parse_fill_fields()?;
+        if let Some(i) = self.fill_pass_selected {
+            if i < self.fill_passes.len() {
+                self.fill_passes[i] = pass;
+            }
+        }
+        Ok(())
+    }
+
+    /// Load the selected pass's values into the dialog fields.
+    fn load_fill_fields(&mut self) {
+        let Some(i) = self.fill_pass_selected else { return };
+        let Some(p) = self.fill_passes.get(i).cloned() else { return };
+        match p {
+            WipePass::Hex(bytes) => {
+                self.fill_random = false;
+                self.fill_hex = bytes
+                    .iter()
+                    .map(|b| format!("{b:02X}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+            }
+            WipePass::Random(lo, hi) => {
+                self.fill_random = true;
+                self.fill_lo = lo.to_string();
+                self.fill_hi = hi.to_string();
+            }
+        }
+    }
+
+    /// Apply all Fill passes sequentially over the selection as one
+    /// undo group (HxD multi-pass fill).
+    fn do_fill_passes(&mut self) {
+        if let Err(e) = self.commit_fill_fields() {
+            self.pattern_error = e;
+            return;
+        }
+        if self.fill_passes.is_empty() {
+            self.pattern_error = "No passes configured".into();
+            return;
+        }
+        let passes = self.fill_passes.clone();
         let Some(tab) = self.active_tab_mut() else { return };
         match tab.selection_range() {
             Some((s, e)) => {
                 tab.close_nibble_group();
                 tab.doc.set_edit_hint(s, 0);
-                let _ = tab.doc.fill(s, e - s, &pat);
+                tab.doc.begin_group();
+                let mut rng = FillRng::new(s);
+                for pass in &passes {
+                    match pass {
+                        WipePass::Hex(pat) => {
+                            let _ = tab.doc.fill(s, e - s, pat);
+                        }
+                        WipePass::Random(lo, hi) => {
+                            let mut pos = s;
+                            let mut remaining = e - s;
+                            while remaining > 0 {
+                                let want = remaining.min(64 * 1024);
+                                let buf: Vec<u8> =
+                                    (0..want).map(|_| rng.byte(*lo, *hi)).collect();
+                                let _ = tab.doc.overwrite(pos, &buf);
+                                pos += want;
+                                remaining -= want;
+                            }
+                        }
+                    }
+                }
+                tab.doc.end_group();
                 tab.caret = s;
                 tab.anchor = None;
                 tab.nibble_pos = 0;
@@ -5594,6 +5844,71 @@ mod tests {
         app.request_close_tab(0);
         // modified? docs are unmodified in memory; close proceeds directly
         assert!(app.compare.is_none() || app.tabs.len() == 1);
+    }
+
+    #[test]
+    fn fill_presets_and_field_commit() {
+        assert_eq!(fill_preset_passes(false), vec![WipePass::Hex(vec![0x00])]);
+        assert_eq!(
+            fill_preset_passes(true),
+            vec![
+                WipePass::Hex(vec![0x00]),
+                WipePass::Hex(vec![0xFF]),
+                WipePass::Random(0, 255)
+            ]
+        );
+        let mut app = app_with(&[1, 2, 3, 4]);
+        app.fill_passes = vec![WipePass::Hex(vec![0])];
+        app.fill_pass_selected = Some(0);
+        app.fill_random = false;
+        app.fill_hex = "FF 00".into();
+        app.commit_fill_fields().unwrap();
+        assert_eq!(app.fill_passes[0], WipePass::Hex(vec![0xFF, 0x00]));
+        // Invalid hex leaves the pass unchanged and errors.
+        app.fill_hex = "ZZ".into();
+        assert!(app.commit_fill_fields().is_err());
+        assert_eq!(app.fill_passes[0], WipePass::Hex(vec![0xFF, 0x00]));
+        // Random with lo > hi errors.
+        app.fill_random = true;
+        app.fill_lo = "10".into();
+        app.fill_hi = "5".into();
+        assert!(app.commit_fill_fields().is_err());
+        app.fill_hi = "20".into();
+        app.commit_fill_fields().unwrap();
+        assert_eq!(app.fill_passes[0], WipePass::Random(10, 20));
+        // load_fill_fields round-trips into the text fields.
+        app.fill_pass_selected = Some(0);
+        app.load_fill_fields();
+        assert!(app.fill_random);
+        assert_eq!((app.fill_lo.as_str(), app.fill_hi.as_str()), ("10", "20"));
+    }
+
+    #[test]
+    fn fill_passes_apply_sequentially_one_undo() {
+        let mut app = app_with(&[1, 2, 3, 4, 5]);
+        app.tabs[0].select_range(0, 4);
+        app.fill_passes = vec![WipePass::Hex(vec![0xFF]), WipePass::Hex(vec![0x00])];
+        app.fill_pass_selected = Some(0);
+        app.fill_random = false;
+        app.fill_hex = "FF".into();
+        app.do_fill_passes();
+        assert!(!app.fill_open);
+        assert_eq!(app.tabs[0].doc.read_range(0, 5).unwrap(), vec![0, 0, 0, 0, 5]);
+        assert_eq!(app.tabs[0].caret, 0);
+        assert!(app.tabs[0].selection_range().is_none());
+        // One undo restores the original bytes (single group).
+        let _ = app.tabs[0].doc.undo();
+        assert_eq!(app.tabs[0].doc.read_range(0, 5).unwrap(), vec![1, 2, 3, 4, 5]);
+        // Random pass with lo == hi is deterministic.
+        let mut app = app_with(&[9, 9, 9, 9]);
+        app.tabs[0].select_range(1, 3);
+        app.fill_passes = vec![WipePass::Random(7, 7)];
+        app.fill_pass_selected = Some(0);
+        app.fill_random = true;
+        app.fill_lo = "7".into();
+        app.fill_hi = "7".into();
+        app.do_fill_passes();
+        assert_eq!(app.tabs[0].doc.read_range(0, 4).unwrap(), vec![9, 7, 7, 9]);
     }
 
     #[test]
