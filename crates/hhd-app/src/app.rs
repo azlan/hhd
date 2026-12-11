@@ -6,9 +6,10 @@ use crate::hexview::show_hex_view;
 use hhd_core::checksum::{byte_frequencies, compute_all, entropy};
 use hhd_core::document::{HexDocument, Offset, OffsetBase};
 use hhd_core::encoding::{encode_char, TextCharset};
-use hhd_core::formats::{export_c_array, export_intel_hex, export_srecord, import_intel_hex, import_srecord};
+use hhd_core::formats::{export_c_array, export_intel_hex, export_srecord, import_etl, import_intel_hex, import_srecord};
 use hhd_core::inspector::{encode_value, inspect, Endian, ValueKind};
 use hhd_core::copyas::{format_copy_as, CopyAsFormat};
+use hhd_core::filetools::{concatenate_files, split_file, split_part_count, split_part_names, wipe_file, WipePass};
 use hhd_core::search::{
     encode_float_pattern, encode_int_patterns, find_all_from, format_hex_dump, parse_hex_dump,
     parse_hex_pattern, replace_all, FloatKind,
@@ -48,6 +49,19 @@ pub enum FindDirection {
     Forward,
     Backward,
 }
+
+/// Split-dialog size presets (HxD labels/values).
+const SPLIT_PRESETS: [(&str, u64); 6] = [
+    ("5¼-Floppy disk (1200 KiB)", 1200 * 1024),
+    ("3½-Floppy disk (1440 KiB)", 1440 * 1024),
+    ("Zip 100 disk (100 MiB)", 100 * 1024 * 1024),
+    ("Zip 200 disk (200 MiB)", 200 * 1024 * 1024),
+    ("CD-ROM (650 MiB)", 650 * 1024 * 1024),
+    ("CD-ROM (700 MiB)", 700 * 1024 * 1024),
+];
+
+/// Split-dialog size units.
+const SPLIT_UNITS: [(&str, u64); 4] = [("Bytes", 1), ("KiB", 1024), ("MiB", 1 << 20), ("GiB", 1 << 30)];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GotoRelative {
@@ -427,6 +441,10 @@ enum Action {
     SwitchTab(usize),
     OpenRecent(usize),
     CopyOffset,
+    SplitOpen,
+    ConcatOpen,
+    ShredderOpen,
+    ImportEtL,
 }
 
 pub struct App {
@@ -463,6 +481,28 @@ pub struct App {
     pub replace_open: bool,
     pub replace_prompt: bool,
     pub replace_pending: Option<(Offset, Offset, Vec<u8>)>,
+
+    // file tools dialogs (Tools > File tools)
+    pub split_open: bool,
+    pub split_src: String,
+    pub split_base: String,
+    pub split_numbered: bool,
+    pub split_preset: usize,
+    pub split_custom: String,
+    pub split_unit: usize,
+    pub concat_open: bool,
+    pub concat_files: Vec<PathBuf>,
+    pub concat_selected: Option<usize>,
+    pub concat_output: String,
+    pub shredder_open: bool,
+    pub shredder_files: Vec<PathBuf>,
+    pub shredder_passes: Vec<WipePass>,
+    pub shredder_pass_selected: Option<usize>,
+    pub shred_random: bool,
+    pub shred_hex: String,
+    pub shred_lo: String,
+    pub shred_hi: String,
+    pub shredder_confirm_open: bool,
 
     // goto dialog
     pub goto_open: bool,
@@ -562,6 +602,26 @@ impl App {
             replace_open: false,
             replace_prompt: false,
             replace_pending: None,
+            split_open: false,
+            split_src: String::new(),
+            split_base: String::new(),
+            split_numbered: true,
+            split_preset: 0,
+            split_custom: "1".into(),
+            split_unit: 1,
+            concat_open: false,
+            concat_files: Vec::new(),
+            concat_selected: None,
+            concat_output: String::new(),
+            shredder_open: false,
+            shredder_files: Vec::new(),
+            shredder_passes: vec![WipePass::Hex(vec![0])],
+            shredder_pass_selected: Some(0),
+            shred_random: false,
+            shred_hex: "00".into(),
+            shred_lo: "0".into(),
+            shred_hi: "255".into(),
+            shredder_confirm_open: false,
             goto_open: false,
             goto_text: String::new(),
             goto_base: OffsetBase::Hex,
@@ -1578,6 +1638,35 @@ impl App {
 
     // -- import / export -----------------------------------------------------
 
+    fn import_etl_file(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Import")
+            .add_filter("ETL Extended Format", &["eef", "*"])
+            .pick_file()
+        else {
+            return;
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.error_text = Some(format!("Cannot read {}:\n{e}", path.display()));
+                return;
+            }
+        };
+        match import_etl(&text) {
+            Ok(doc) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.new_tab(doc, Some(format!("{name} (imported)")));
+            }
+            Err(e) => {
+                self.error_text = Some(format!(
+                    "Parse error while importing \"{}\"\n{e}",
+                    path.display()
+                ));
+            }
+        }
+    }
+
     fn import_file(&mut self, intel: bool) {
         let Some(path) = rfd::FileDialog::new()
             .set_title(if intel { "Import Intel HEX" } else { "Import Motorola S-Record" })
@@ -1696,6 +1785,32 @@ impl App {
                     self.open_path(p, None);
                 }
             }
+            Action::SplitOpen => {
+                if self.split_src.is_empty() {
+                    if let Some(p) = self.active_tab().and_then(|t| t.doc.path()) {
+                        self.split_src = p.display().to_string();
+                    }
+                }
+                self.split_open = true;
+            }
+            Action::ConcatOpen => {
+                self.concat_open = true;
+            }
+            Action::ShredderOpen => {
+                if let Some(picked) = rfd::FileDialog::new()
+                    .set_title("Delete files (IRREVOCABLY)")
+                    .pick_files()
+                {
+                    if !picked.is_empty() {
+                        self.shredder_files = picked;
+                        if self.shredder_passes.is_empty() {
+                            self.shredder_passes = vec![WipePass::Hex(vec![0])];
+                            self.shredder_pass_selected = Some(0);
+                        }
+                        self.shredder_open = true;
+                    }
+                }
+            }
             Action::CloseTab => {
                 let i = self.active;
                 self.request_close_tab(i);
@@ -1802,6 +1917,7 @@ impl App {
             Action::ExportC => self.export_file("c"),
             Action::ImportIntel => self.import_file(true),
             Action::ImportSRecord => self.import_file(false),
+            Action::ImportEtL => self.import_etl_file(),
             Action::SelectBlock => {
                 self.block_base = self.offset_base;
                 if let Some(t) = self.active_tab() {
@@ -2355,6 +2471,26 @@ impl eframe::App for App {
                 ui.menu_button("File", |ui| {
                     if ui.button("New").clicked() { a.push(Action::New); ui.close_menu(); }
                     if ui.button("Open...").clicked() { a.push(Action::Open); ui.close_menu(); }
+                    if ui.button("Close").clicked() { a.push(Action::CloseTab); ui.close_menu(); }
+                    if ui.button("Save").clicked() { a.push(Action::Save); ui.close_menu(); }
+                    if ui.button("Save as...").clicked() { a.push(Action::SaveAs); ui.close_menu(); }
+                    ui.separator();
+                    if ui.button("Save all").clicked() { a.push(Action::SaveAll); ui.close_menu(); }
+                    if ui.button("Close all").clicked() { a.push(Action::CloseAll); ui.close_menu(); }
+                    ui.separator();
+                    if ui.button("Save selection...").clicked() { a.push(Action::SaveSelection); ui.close_menu(); }
+                    ui.separator();
+                    ui.menu_button("Import", |ui| {
+                        if ui.button("Motorola S-Record...").clicked() { a.push(Action::ImportSRecord); ui.close_menu(); }
+                        if ui.button("Intel Hex...").clicked() { a.push(Action::ImportIntel); ui.close_menu(); }
+                        if ui.button("ETL Extended...").clicked() { a.push(Action::ImportEtL); ui.close_menu(); }
+                    });
+                    ui.menu_button("Export", |ui| {
+                        if ui.button("Intel HEX...").clicked() { a.push(Action::ExportIntel); ui.close_menu(); }
+                        if ui.button("Motorola S-Record...").clicked() { a.push(Action::ExportSRecord); ui.close_menu(); }
+                        if ui.button("C array...").clicked() { a.push(Action::ExportC); ui.close_menu(); }
+                    });
+                    ui.separator();
                     ui.menu_button("Recent files", |ui| {
                         if self.recent_files.is_empty() {
                             ui.label("(none)");
@@ -2366,24 +2502,6 @@ impl eframe::App for App {
                             }
                         }
                     });
-                    ui.separator();
-                    if ui.button("Save").clicked() { a.push(Action::Save); ui.close_menu(); }
-                    if ui.button("Save as...").clicked() { a.push(Action::SaveAs); ui.close_menu(); }
-                    if ui.button("Save all").clicked() { a.push(Action::SaveAll); ui.close_menu(); }
-                    if ui.button("Save selection...").clicked() { a.push(Action::SaveSelection); ui.close_menu(); }
-                    ui.separator();
-                    ui.menu_button("Import", |ui| {
-                        if ui.button("Intel HEX...").clicked() { a.push(Action::ImportIntel); ui.close_menu(); }
-                        if ui.button("Motorola S-Record...").clicked() { a.push(Action::ImportSRecord); ui.close_menu(); }
-                    });
-                    ui.menu_button("Export", |ui| {
-                        if ui.button("Intel HEX...").clicked() { a.push(Action::ExportIntel); ui.close_menu(); }
-                        if ui.button("Motorola S-Record...").clicked() { a.push(Action::ExportSRecord); ui.close_menu(); }
-                        if ui.button("C array...").clicked() { a.push(Action::ExportC); ui.close_menu(); }
-                    });
-                    ui.separator();
-                    if ui.button("Close").clicked() { a.push(Action::CloseTab); ui.close_menu(); }
-                    if ui.button("Close all").clicked() { a.push(Action::CloseAll); ui.close_menu(); }
                     ui.separator();
                     if ui.button("Exit").clicked() { a.push(Action::Quit); ui.close_menu(); }
                 });
@@ -2468,6 +2586,14 @@ impl eframe::App for App {
                 ui.menu_button("Analysis", |ui| {
                     if ui.button("Checksums...").clicked() { a.push(Action::Checksums); ui.close_menu(); }
                     if ui.button("Statistics...").clicked() { a.push(Action::Statistics); ui.close_menu(); }
+                });
+                ui.menu_button("Tools", |ui| {
+                    ui.menu_button("File tools", |ui| {
+                        if ui.button("Concatenate...").clicked() { a.push(Action::ConcatOpen); ui.close_menu(); }
+                        if ui.button("Split...").clicked() { a.push(Action::SplitOpen); ui.close_menu(); }
+                        ui.separator();
+                        if ui.button("Wipe securely (Shredder)...").clicked() { a.push(Action::ShredderOpen); ui.close_menu(); }
+                    });
                 });
                 ui.menu_button("Window", |ui| {
                     for i in 0..self.tabs.len() {
@@ -3079,6 +3205,388 @@ impl App {
                         }
                     });
                 });
+        }
+
+        // File tools: Split
+        if self.split_open {
+            let mut open = true;
+            egui::Window::new("Split file").open(&mut open).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("File to split:");
+                    ui.add(egui::TextEdit::singleline(&mut self.split_src).desired_width(320.0));
+                    if ui.button("...").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().set_title("File to split").pick_file() {
+                            self.split_src = p.display().to_string();
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Base name for partial files (incl. path):");
+                    ui.add(egui::TextEdit::singleline(&mut self.split_base).desired_width(320.0));
+                    if ui.button("...").clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .set_title("Base name for partial files")
+                            .set_file_name("part")
+                            .save_file()
+                        {
+                            self.split_base = p.display().to_string();
+                        }
+                    }
+                });
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.label("Naming pattern for partial files");
+                    ui.radio_value(&mut self.split_numbered, true, "Number consecutively");
+                    ui.radio_value(&mut self.split_numbered, false, "Prompt for name");
+                });
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.label("Size of partial files");
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("split_preset")
+                            .selected_text(if self.split_preset == 0 {
+                                "Custom".to_string()
+                            } else {
+                                SPLIT_PRESETS[self.split_preset - 1].0.to_string()
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.split_preset, 0, "Custom");
+                                for (i, (label, _)) in SPLIT_PRESETS.iter().enumerate() {
+                                    ui.selectable_value(&mut self.split_preset, i + 1, *label);
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        let enabled = self.split_preset == 0;
+                        ui.add_enabled(enabled, egui::TextEdit::singleline(&mut self.split_custom).desired_width(120.0));
+                        egui::ComboBox::from_id_salt("split_unit")
+                            .selected_text(SPLIT_UNITS[self.split_unit].0)
+                            .show_ui(ui, |ui| {
+                                for (i, (label, _)) in SPLIT_UNITS.iter().enumerate() {
+                                    ui.selectable_value(&mut self.split_unit, i, *label);
+                                }
+                            });
+                    });
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        let src = std::path::PathBuf::from(&self.split_src);
+                        let part_size = if self.split_preset == 0 {
+                            let v: u64 = self.split_custom.trim().parse().unwrap_or(0);
+                            v.saturating_mul(SPLIT_UNITS[self.split_unit].1)
+                        } else {
+                            SPLIT_PRESETS[self.split_preset - 1].1
+                        };
+                        let base = std::path::PathBuf::from(&self.split_base);
+                        let len = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+                        if part_size == 0 || len == 0 {
+                            self.error_text = Some("Enter a file and a part size greater than zero.".into());
+                        } else {
+                            let count = split_part_count(len, part_size);
+                            let guessed = split_part_names(&base, count);
+                            let mut names: Vec<std::path::PathBuf> = Vec::new();
+                            let mut cancelled = false;
+                            if self.split_numbered {
+                                names = guessed;
+                            } else {
+                                for g in &guessed {
+                                    let fname = g.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                                    match rfd::FileDialog::new()
+                                        .set_title("Name for partial file")
+                                        .set_directory(g.parent().unwrap_or(std::path::Path::new(".")))
+                                        .set_file_name(fname)
+                                        .save_file()
+                                    {
+                                        Some(p) => names.push(p),
+                                        None => {
+                                            cancelled = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if cancelled {
+                                self.status_message = "Split cancelled".into();
+                            } else {
+                                match split_file(&src, part_size, &names) {
+                                    Ok(written) => {
+                                        self.status_message = format!("Split into {} part(s)", written.len());
+                                        self.split_open = false;
+                                    }
+                                    Err(e) => self.error_text = Some(format!("Split failed:\n{e}")),
+                                }
+                            }
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.split_open = false;
+                    }
+                });
+            });
+            if !open {
+                self.split_open = false;
+            }
+        }
+
+        // File tools: Concatenate
+        if self.concat_open {
+            let mut open = true;
+            egui::Window::new("Concatenate files").open(&mut open).show(ctx, |ui| {
+                ui.label("File list (in order of concatenation)");
+                ui.horizontal(|ui| {
+                    egui::ScrollArea::vertical()
+                        .max_width(460.0)
+                        .max_height(150.0)
+                        .show(ui, |ui| {
+                            for (i, p) in self.concat_files.clone().iter().enumerate() {
+                                if ui
+                                    .selectable_label(self.concat_selected == Some(i), p.display().to_string())
+                                    .clicked()
+                                {
+                                    self.concat_selected = Some(i);
+                                }
+                            }
+                        });
+                    ui.vertical(|ui| {
+                        let sel = self.concat_selected;
+                        let can_up = sel.map(|i| i > 0).unwrap_or(false);
+                        let can_down = sel.map(|i| i + 1 < self.concat_files.len()).unwrap_or(false);
+                        if ui.add_enabled(can_up, egui::Button::new("Up")).clicked() {
+                            if let Some(i) = sel {
+                                self.concat_files.swap(i - 1, i);
+                                self.concat_selected = Some(i - 1);
+                            }
+                        }
+                        if ui.add_enabled(can_down, egui::Button::new("Down")).clicked() {
+                            if let Some(i) = sel {
+                                self.concat_files.swap(i, i + 1);
+                                self.concat_selected = Some(i + 1);
+                            }
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Add...").clicked() {
+                        if let Some(picked) = rfd::FileDialog::new().set_title("Add files").pick_files() {
+                            self.concat_files.extend(picked);
+                        }
+                    }
+                    if ui
+                        .add_enabled(self.concat_selected.is_some(), egui::Button::new("Delete"))
+                        .clicked()
+                    {
+                        if let Some(i) = self.concat_selected.take() {
+                            if i < self.concat_files.len() {
+                                self.concat_files.remove(i);
+                            }
+                        }
+                    }
+                    if ui.button("Clear").clicked() {
+                        self.concat_files.clear();
+                        self.concat_selected = None;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Output file name:");
+                    ui.add(egui::TextEdit::singleline(&mut self.concat_output).desired_width(320.0));
+                    if ui.button("...").clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .set_title("Output file name")
+                            .set_file_name("concatenated.bin")
+                            .save_file()
+                        {
+                            self.concat_output = p.display().to_string();
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        match concatenate_files(
+                            &self.concat_files,
+                            std::path::Path::new(&self.concat_output),
+                        ) {
+                            Ok(n) => {
+                                self.status_message = format!("Concatenated into {} ({n} bytes)", self.concat_output);
+                                self.concat_open = false;
+                            }
+                            Err(e) => self.error_text = Some(format!("Concatenate failed:\n{e}")),
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.concat_open = false;
+                    }
+                });
+            });
+            if !open {
+                self.concat_open = false;
+            }
+        }
+
+        // File tools: Shredder (passes configuration)
+        if self.shredder_open {
+            let mut open = true;
+            egui::Window::new("Wipe securely (Shredder)").open(&mut open).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label("Passes");
+                        egui::ScrollArea::vertical().max_height(110.0).show(ui, |ui| {
+                            for (i, p) in self.shredder_passes.clone().iter().enumerate() {
+                                let label = match p {
+                                    WipePass::Hex(bytes) => bytes
+                                        .iter()
+                                        .map(|b| format!("{b:02X}"))
+                                        .collect::<Vec<_>>()
+                                        .join(" "),
+                                    WipePass::Random(lo, hi) => format!("Random bytes ({lo}-{hi})"),
+                                };
+                                if ui
+                                    .selectable_label(self.shredder_pass_selected == Some(i), label)
+                                    .clicked()
+                                {
+                                    self.shredder_pass_selected = Some(i);
+                                    match p {
+                                        WipePass::Hex(bytes) => {
+                                            self.shred_random = false;
+                                            self.shred_hex = bytes
+                                                .iter()
+                                                .map(|b| format!("{b:02X}"))
+                                                .collect::<Vec<_>>()
+                                                .join(" ");
+                                        }
+                                        WipePass::Random(lo, hi) => {
+                                            self.shred_random = true;
+                                            self.shred_lo = lo.to_string();
+                                            self.shred_hi = hi.to_string();
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button("Add").clicked() {
+                                let parsed = if self.shred_random {
+                                    let lo: u8 = self.shred_lo.trim().parse().unwrap_or(0);
+                                    let hi: u8 = self.shred_hi.trim().parse().unwrap_or(255);
+                                    if lo <= hi {
+                                        Ok(WipePass::Random(lo, hi))
+                                    } else {
+                                        Err("random range minimum must not exceed maximum".to_string())
+                                    }
+                                } else {
+                                    parse_hex_pattern(self.shred_hex.trim())
+                                        .map(WipePass::Hex)
+                                        .map_err(|e| e)
+                                };
+                                match parsed {
+                                    Ok(pass) => {
+                                        self.shredder_passes.push(pass);
+                                        self.shredder_pass_selected =
+                                            Some(self.shredder_passes.len() - 1);
+                                    }
+                                    Err(e) => self.error_text = Some(format!("Invalid pass pattern:\n{e}")),
+                                }
+                            }
+                            if ui
+                                .add_enabled(self.shredder_pass_selected.is_some(), egui::Button::new("Delete"))
+                                .clicked()
+                            {
+                                if let Some(i) = self.shredder_pass_selected.take() {
+                                    if i < self.shredder_passes.len() {
+                                        self.shredder_passes.remove(i);
+                                    }
+                                }
+                            }
+                        });
+                    });
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.label("Fill pattern of pass");
+                        ui.radio_value(&mut self.shred_random, false, "Hex-values:");
+                        ui.add_enabled(
+                            !self.shred_random,
+                            egui::TextEdit::singleline(&mut self.shred_hex).desired_width(160.0),
+                        );
+                        ui.radio_value(&mut self.shred_random, true, "Random bytes:");
+                        ui.horizontal(|ui| {
+                            ui.label("Range (decimal):");
+                            ui.add_enabled(
+                                self.shred_random,
+                                egui::TextEdit::singleline(&mut self.shred_lo).desired_width(50.0),
+                            );
+                            ui.label("-");
+                            ui.add_enabled(
+                                self.shred_random,
+                                egui::TextEdit::singleline(&mut self.shred_hi).desired_width(50.0),
+                            );
+                        });
+                    });
+                });
+                ui.label("Preset deletion methods");
+                ui.horizontal(|ui| {
+                    if ui.button("Zerobytes").clicked() {
+                        self.shredder_passes = vec![WipePass::Hex(vec![0x00])];
+                        self.shredder_pass_selected = Some(0);
+                    }
+                    if ui.button("DoD Sanitizing").clicked() {
+                        self.shredder_passes = vec![
+                            WipePass::Hex(vec![0x00]),
+                            WipePass::Hex(vec![0xFF]),
+                            WipePass::Random(0, 255),
+                        ];
+                        self.shredder_pass_selected = Some(0);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        if self.shredder_passes.is_empty() {
+                            self.error_text = Some("No passes configured.".into());
+                        } else {
+                            self.shredder_confirm_open = true;
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.shredder_open = false;
+                    }
+                });
+            });
+            if !open {
+                self.shredder_open = false;
+            }
+        }
+
+        // Shredder destructive confirmation
+        if self.shredder_confirm_open {
+            let mut open = true;
+            egui::Window::new("Delete files (IRREVOCABLY)")
+                .open(&mut open)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "Delete {} file(s) irrevocably, overwriting them with {} pass(es) first?",
+                        self.shredder_files.len(),
+                        self.shredder_passes.len()
+                    ));
+                    ui.horizontal(|ui| {
+                        if ui.button("Delete").clicked() {
+                            let mut errs = Vec::new();
+                            for f in self.shredder_files.clone() {
+                                if let Err(e) = wipe_file(&f, &self.shredder_passes) {
+                                    errs.push(format!("{}: {e}", f.display()));
+                                }
+                            }
+                            self.shredder_confirm_open = false;
+                            self.shredder_open = false;
+                            if errs.is_empty() {
+                                self.status_message = "Files wiped securely".into();
+                            } else {
+                                self.error_text = Some(errs.join("\n"));
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.shredder_confirm_open = false;
+                        }
+                    });
+                });
+            if !open {
+                self.shredder_confirm_open = false;
+            }
         }
 
         // Go to offset

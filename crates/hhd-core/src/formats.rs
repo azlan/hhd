@@ -80,6 +80,70 @@ pub fn import_intel_hex(text: &str) -> Result<HexDocument, String> {
     Ok(HexDocument::from_sparse(segments))
 }
 
+/// Import ETL Extended text (HxD's ".eef" format): lines of the form
+/// `X<type:1 digit><address:8 hex><length:2 hex><data><checksum:2 hex?>`.
+/// Type 0 carries data at the 32-bit address, type 1 ends the file, other
+/// types are skipped. The trailing checksum field is accepted but not
+/// verified (its exact definition could not be probed conclusively).
+pub fn import_etl(text: &str) -> Result<HexDocument, String> {
+    let mut segments: Vec<(Offset, Vec<u8>)> = Vec::new();
+    for (lineno, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let ln = lineno + 1;
+        let bytes = line.as_bytes();
+        let rectype = bytes.get(1).copied();
+        if bytes.first() != Some(&b'X') || !matches!(rectype, Some(b'0'..=b'9')) {
+            let found: String = line.chars().take(2).collect();
+            return Err(format!(
+                "line {ln}, column 1: An ETL extended record type was expected (X0 to X9) but found \"{found}\"."
+            ));
+        }
+        let rectype = rectype.unwrap() - b'0';
+        let rest = &line[2..];
+        let need_hex = |s: &str, what: &str| -> Result<Vec<u8>, String> {
+            parse_hex_bytes(s).map_err(|_| {
+                format!("line {ln}: Two hexadecimal digits in the range of 00-FF were expected ({what}), but found \"{s}\".")
+            })
+        };
+        if rest.len() < 10 {
+            return Err(format!(
+                "line {ln}, column {}: Two hexadecimal digits in the range of 00-FF were expected, but found \"{}\".",
+                line.len(),
+                &rest[rest.len().saturating_sub(2)..]
+            ));
+        }
+        let addr_bytes = need_hex(&rest[..8], "address")?;
+        let addr = u32::from_be_bytes(addr_bytes.try_into().unwrap()) as u64;
+        let len_bytes = need_hex(&rest[8..10], "length")?;
+        let count = len_bytes[0] as usize;
+        let data_end = 10 + count * 2;
+        if rest.len() < data_end {
+            return Err(format!(
+                "line {ln}, column {}: Two hexadecimal digits in the range of 00-FF were expected, but found \"{}\"",
+                rest.len() + 2,
+                ""
+            ));
+        }
+        let data = need_hex(&rest[10..data_end], "data")?;
+        let trailing = &rest[data_end..];
+        if !trailing.is_empty() && trailing.len() != 2 {
+            return Err(format!("line {ln}: trailing characters after record data"));
+        }
+        if !trailing.is_empty() {
+            need_hex(trailing, "checksum")?;
+        }
+        match rectype {
+            0 => segments.push((addr, data)),
+            1 => break,
+            _ => { /* other record types: skipped */ }
+        }
+    }
+    Ok(HexDocument::from_sparse(segments))
+}
+
 fn intel_record(out: &mut impl Write, count: u8, addr: u16, rectype: u8, data: &[u8]) -> io::Result<()> {
     let mut sum = count
         .wrapping_add((addr >> 8) as u8)
@@ -334,6 +398,19 @@ mod tests {
         assert_eq!(back.read_range(0, doc.len()).unwrap(), b"Hello, S-record world!");
         assert!(s.starts_with("S0030000FC"), "{s}");
         Ok(())
+    }
+
+    #[test]
+    fn etl_import_best_effort() {
+        // X<type><addr:8hex><len:2hex><data><checksum:2hex>
+        let text = "X00000000004DEADBEEF24\nX10000000000FF\n";
+        let doc = import_etl(text).unwrap();
+        assert_eq!(doc.read_range(0, 4).unwrap(), vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        // sparse gap before a second record at 0x100
+        let text2 = "X00000000002AABBCC\nX00000010001EE\n";
+        let doc2 = import_etl(text2).unwrap();
+        assert_eq!(doc2.read_range(0x100, 1).unwrap(), vec![0xEE]);
+        assert!(import_etl("hello\n").is_err());
     }
 
     #[test]

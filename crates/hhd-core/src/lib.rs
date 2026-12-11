@@ -12,6 +12,7 @@ pub mod copyas;
 pub mod document;
 pub mod encoding;
 pub mod encoding_tables;
+pub mod filetools;
 pub mod formats;
 pub mod inspector;
 pub mod search;
