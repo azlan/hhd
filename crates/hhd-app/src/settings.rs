@@ -75,7 +75,8 @@ impl Default for Settings {
             font_path: String::new(),
             fmt_offset_fg: [0, 0, 180, 255],
             fmt_data_fg: [0, 0, 0, 255],
-            fmt_data_odd_fg: [0, 0, 0, 255],
+            // HxD default for "Hex (odd columns)": muted mauve-brown.
+            fmt_data_odd_fg: [128, 96, 96, 255],
             fmt_modified_fg: [200, 0, 0, 255],
             fmt_sel_bg: [66, 140, 255, 255],
             fmt_sel_fg: [255, 255, 255, 255],
@@ -306,6 +307,11 @@ fn settings_from_json(v: &serde_json::Value) -> Settings {
     color_key("fmt_offset_fg", &mut s.fmt_offset_fg);
     color_key("fmt_data_fg", &mut s.fmt_data_fg);
     color_key("fmt_data_odd_fg", &mut s.fmt_data_odd_fg);
+    // Migration: files written before the odd-column default was set
+    // carry plain black (= data colour); upgrade to the HxD default.
+    if s.fmt_data_odd_fg == [0, 0, 0, 255] && s.fmt_data_fg == [0, 0, 0, 255] {
+        s.fmt_data_odd_fg = [128, 96, 96, 255];
+    }
     color_key("fmt_modified_fg", &mut s.fmt_modified_fg);
     color_key("fmt_sel_bg", &mut s.fmt_sel_bg);
     color_key("fmt_sel_fg", &mut s.fmt_sel_fg);
@@ -460,6 +466,31 @@ mod tests {
         s.export_src_bytes = 24;
         save_settings_to(&path, &s).unwrap();
         assert_eq!(load_settings(&path), s);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn odd_column_black_migrates_to_hxd_default() {
+        // Files saved before the odd-column default was set carry
+        // fmt_data_odd_fg == fmt_data_fg == black; loading upgrades
+        // the odd colour to the HxD mauve-brown default.
+        let dir = std::env::temp_dir().join("hhd-settings-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("migrate.jsonc");
+        std::fs::write(
+            &path,
+            r#"{"fmt_data_fg":[0,0,0,255],"fmt_data_odd_fg":[0,0,0,255]}"#,
+        )
+        .unwrap();
+        let loaded = load_settings(&path);
+        assert_eq!(loaded.fmt_data_odd_fg, [128, 96, 96, 255]);
+        // An explicitly customised odd colour is left alone.
+        std::fs::write(
+            &path,
+            r#"{"fmt_data_fg":[0,0,0,255],"fmt_data_odd_fg":[10,20,30,255]}"#,
+        )
+        .unwrap();
+        assert_eq!(load_settings(&path).fmt_data_odd_fg, [10, 20, 30, 255]);
         let _ = std::fs::remove_file(&path);
     }
 

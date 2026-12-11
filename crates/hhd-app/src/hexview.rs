@@ -15,16 +15,19 @@ use hhd_core::encoding::{decode_char, display_char};
 use egui::{Align2, Color32, FontId, PointerButton, Pos2, Rect, Sense, Stroke};
 
 /// Char-unit x of byte `c`'s first digit within a hex row (3 chars per
-/// byte plus one extra space char before each new group).
+/// byte: two digits + one space; plus one extra space char before each
+/// new group when grouping is enabled, group > 1 -- HxD measured pitch
+/// is exactly 3 advances at group 1).
 fn col_char_start(c: usize, group: usize) -> f32 {
-    (c * 3 + c / group.max(1)) as f32
+    let extra = if group <= 1 { 0 } else { c / group };
+    (c * 3 + extra) as f32
 }
 
 /// Total char width of the hex area for `bpr` bytes (gaps only between
 /// groups inside the row).
 fn hex_width_chars(bpr: usize, group: usize) -> f32 {
-    let g = group.max(1);
-    (bpr * 3 + (bpr.saturating_sub(1)) / g) as f32
+    let extra = if group <= 1 { 0 } else { bpr.saturating_sub(1) / group };
+    (bpr * 3 + extra) as f32
 }
 
 /// Map a pointer position to (offset, nibble_pos, column), if inside the
@@ -764,5 +767,27 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
             Pos2::new(track.max.x - 2.0, thumb_y + thumb_h),
         );
         painter.rect_filled(thumb, 3.0, Color32::from_rgb(170, 170, 170));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_pitch_matches_hxd_three_advances_at_group_one() {
+        // HxD measured: byte pitch = 3.0 advances at byte-group 1
+        // (two digits + one space), wider only between groups when
+        // grouping is enabled.
+        assert_eq!(col_char_start(0, 1), 0.0);
+        assert_eq!(col_char_start(1, 1), 3.0);
+        assert_eq!(col_char_start(15, 1), 45.0);
+        assert_eq!(hex_width_chars(16, 1), 48.0);
+        // group 2: extra space before bytes 2, 4, 6, ...
+        assert_eq!(col_char_start(1, 2), 3.0);
+        assert_eq!(col_char_start(2, 2), 7.0);
+        assert_eq!(col_char_start(3, 2), 10.0);
+        assert_eq!(col_char_start(4, 2), 14.0);
+        assert_eq!(hex_width_chars(16, 2), 55.0);
     }
 }
