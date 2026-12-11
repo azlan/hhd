@@ -600,6 +600,16 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
                 } else {
                     display_char(info.value, charset)
                 };
+                // HxD: the odd-column colour applies to hex only; the
+                // decoded-text column always uses the base data colour
+                // (modified bytes still override in both columns).
+                let (text_col_color, text_col_bold) = if info.modified {
+                    (modified_color, modified_bold)
+                } else if info.undefined {
+                    (Color32::from_rgb(140, 140, 140), false)
+                } else {
+                    (data_color, data_bold)
+                };
                 draw_text(
                     &painter,
                     Pos2::new(text_origin + (c as i64 - hscroll) as f32 * char_w, y + 2.0),
@@ -609,9 +619,9 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
                     if selected && column == Column::Text {
                         sel_fg
                     } else {
-                        text_color
+                        text_col_color
                     },
-                    cell_bold && !(selected && column == Column::Text),
+                    text_col_bold && !(selected && column == Column::Text),
                 );
             }
             if off == caret {

@@ -4561,9 +4561,9 @@ impl App {
                                         }
                                     });
                                 }
-                                color_row(ui, "Offset:", &mut draft.fmt_offset_fg, Some(&mut draft.fmt_offset_bold));
-                                color_row(ui, "Data:", &mut draft.fmt_data_fg, Some(&mut draft.fmt_data_bold));
-                                color_row(ui, "Data (odd bytes):", &mut draft.fmt_data_odd_fg, Some(&mut draft.fmt_data_odd_bold));
+                                color_row(ui, "Offsets and header:", &mut draft.fmt_offset_fg, Some(&mut draft.fmt_offset_bold));
+                                color_row(ui, "Hex & text:", &mut draft.fmt_data_fg, Some(&mut draft.fmt_data_bold));
+                                color_row(ui, "Hex (odd columns):", &mut draft.fmt_data_odd_fg, Some(&mut draft.fmt_data_odd_bold));
                                 color_row(ui, "Modified data:", &mut draft.fmt_modified_fg, Some(&mut draft.fmt_modified_bold));
                                 color_row(ui, "Selection background:", &mut draft.fmt_sel_bg, None);
                                 color_row(ui, "Selection foreground:", &mut draft.fmt_sel_fg, None);
