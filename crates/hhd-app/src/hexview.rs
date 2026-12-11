@@ -181,9 +181,23 @@ fn dashed_rect(painter: &egui::Painter, rect: Rect, color: Color32) {
 }
 
 pub fn show_hex_view(app: &mut App, ui: &mut egui::Ui) {
+    let idx = app.active;
+    show_hex_view_for(app, ui, idx);
+}
+
+/// Render the hex view for an arbitrary tab (compare mode renders two).
+pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
     let available = ui.available_size();
     let (rect, response) = ui.allocate_exact_size(available, Sense::click_and_drag());
-    app.hexview_id = Some(response.id);
+    if tab_idx == app.active {
+        app.hexview_id = Some(response.id);
+        if app.pending_hex_focus {
+            // Restore editor focus after a dialog (compare start/end)
+            // without referencing a stale widget id from a prior layout.
+            response.request_focus();
+            app.pending_hex_focus = false;
+        }
+    }
     let painter = ui.painter_at(rect);
 
     // chrome painting
@@ -206,8 +220,8 @@ pub fn show_hex_view(app: &mut App, ui: &mut egui::Ui) {
 
     // Adapt-to-window-width: recompute bytes-per-row from the available
     // width (HxD View > Adapt to window width).
-    if app.adapt_width {
-        let doc_len0 = app.active_tab().map(|t| t.doc.len()).unwrap_or(0);
+    if app.adapt_width && tab_idx == app.active {
+        let doc_len0 = app.tabs.get(tab_idx).map(|t| t.doc.len()).unwrap_or(0);
         let off_w = offset_width(doc_len0, offset_base) as f32 * char_w;
         let per_byte_chars = (if show_hex { 3.0 } else { 0.0 })
             + (if show_text { 1.0 } else { 0.0 })
@@ -219,8 +233,7 @@ pub fn show_hex_view(app: &mut App, ui: &mut egui::Ui) {
     }
     let bpr = app.bytes_per_row.max(1);
 
-    let active_idx = app.active;
-    let Some(tab) = app.tabs.get_mut(active_idx) else {
+    let Some(tab) = app.tabs.get_mut(tab_idx) else {
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
@@ -372,6 +385,7 @@ pub fn show_hex_view(app: &mut App, ui: &mut egui::Ui) {
                     tab.caret = off;
                     tab.column = column;
                     tab.nibble_pos = nib;
+                    app.active = tab_idx;
                 } else if response.dragged() {
                     if tab.anchor.is_none() {
                         tab.anchor = tab.drag_anchor;

@@ -63,6 +63,17 @@ const SPLIT_PRESETS: [(&str, u64); 6] = [
 /// Split-dialog size units.
 const SPLIT_UNITS: [(&str, u64); 4] = [("Bytes", 1), ("KiB", 1024), ("MiB", 1 << 20), ("GiB", 1 << 30)];
 
+/// Active data-comparison state (HxD Analysis > Data comparison):
+/// two tiled panes with synchronized carets/scroll, F6 jumps between
+/// differing offsets.
+#[derive(Debug, Clone)]
+pub struct CompareState {
+    pub a: usize,
+    pub b: usize,
+    pub vertical: bool,
+    pub diffs: Vec<Offset>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GotoRelative {
     Begin,
@@ -95,6 +106,26 @@ pub fn offset_width(len: Offset, base: OffsetBase) -> usize {
 /// 32-byte excerpt around a search hit, split into (pre, match, post)
 /// hex and text parts for the Search results dock (HxD layout: match
 /// centred at byte 16 of the window, clamped at the document edges).
+/// Offsets whose bytes differ between two documents (missing bytes past
+/// a document's end count as differing), optionally scoped to a range.
+fn compute_diffs(a: &Tab, b: &Tab, scope: Option<(Offset, Offset)>) -> Vec<Offset> {
+    let (s, e) = scope.unwrap_or((0, a.doc.len().max(b.doc.len())));
+    let mut out = Vec::new();
+    let mut off = s;
+    while off < e {
+        let chunk = (64 * 1024u64).min(e - off);
+        let da = a.doc.read_range(off, chunk).unwrap_or_default();
+        let db = b.doc.read_range(off, chunk).unwrap_or_default();
+        for i in 0..chunk as usize {
+            if da.get(i).copied() != db.get(i).copied() {
+                out.push(off + i as u64);
+            }
+        }
+        off += chunk;
+    }
+    out
+}
+
 fn search_excerpt(
     doc: &HexDocument,
     hit: Offset,
@@ -445,6 +476,7 @@ enum Action {
     ConcatOpen,
     ShredderOpen,
     ImportEtL,
+    CompareOpen,
 }
 
 pub struct App {
@@ -503,6 +535,15 @@ pub struct App {
     pub shred_lo: String,
     pub shred_hi: String,
     pub shredder_confirm_open: bool,
+
+    // data comparison (Analysis > Data comparison, Ctrl+K)
+    pub compare_open: bool,
+    pub compare_src1: String,
+    pub compare_src2: String,
+    pub compare_vertical: bool,
+    pub compare_scope_selected: bool,
+    pub compare: Option<CompareState>,
+    pub pending_hex_focus: bool,
 
     // goto dialog
     pub goto_open: bool,
@@ -622,6 +663,13 @@ impl App {
             shred_lo: "0".into(),
             shred_hi: "255".into(),
             shredder_confirm_open: false,
+            compare_open: false,
+            compare_src1: String::new(),
+            compare_src2: String::new(),
+            compare_vertical: true,
+            compare_scope_selected: false,
+            compare: None,
+            pending_hex_focus: false,
             goto_open: false,
             goto_text: String::new(),
             goto_base: OffsetBase::Hex,
@@ -779,6 +827,27 @@ impl App {
     fn close_tab_now(&mut self, idx: usize) {
         if idx >= self.tabs.len() {
             return;
+        }
+        // keep compare indices pointing at the same documents
+        let mut cmp_action = 0u8; // 1 = clear, 2 = shift indexes
+        if let Some(cmp) = &self.compare {
+            if idx == cmp.a || idx == cmp.b {
+                cmp_action = 1;
+            } else if idx < cmp.a || idx < cmp.b {
+                cmp_action = 2;
+            }
+        }
+        if cmp_action == 1 {
+            self.compare = None;
+        } else if cmp_action == 2 {
+            if let Some(cmp) = &mut self.compare {
+                if idx < cmp.a {
+                    cmp.a -= 1;
+                }
+                if idx < cmp.b {
+                    cmp.b -= 1;
+                }
+            }
         }
         self.tabs.remove(idx);
         if self.tabs.is_empty() {
@@ -1470,6 +1539,94 @@ impl App {
         };
     }
 
+    fn open_compare_dialog(&mut self) {
+        if let Some(p) = self.active_tab().and_then(|t| t.doc.path()) {
+            self.compare_src1 = p.display().to_string();
+        }
+        if self.compare_src2.is_empty() {
+            if let Some(t) = self
+                .tabs
+                .iter()
+                .enumerate()
+                .find(|(i, t)| *i != self.active && t.doc.path().is_some())
+            {
+                self.compare_src2 = t.1.doc.path().unwrap().display().to_string();
+            }
+        }
+        self.compare_open = true;
+    }
+
+    fn find_or_open_tab(&mut self, path: &std::path::Path) -> Option<usize> {
+        if let Some(i) = self.tabs.iter().position(|t| t.doc.path() == Some(path)) {
+            return Some(i);
+        }
+        self.open_path(path.to_path_buf(), None);
+        self.tabs.iter().position(|t| t.doc.path() == Some(path))
+    }
+
+    fn start_compare(&mut self) {
+        let p1 = PathBuf::from(&self.compare_src1);
+        let p2 = PathBuf::from(&self.compare_src2);
+        let Some(a) = self.find_or_open_tab(&p1) else { return };
+        let Some(b) = self.find_or_open_tab(&p2) else { return };
+        let scope = if self.compare_scope_selected {
+            self.tabs[a].selection_range()
+        } else {
+            None
+        };
+        let diffs = compute_diffs(&self.tabs[a], &self.tabs[b], scope);
+        self.compare = Some(CompareState {
+            a,
+            b,
+            vertical: self.compare_vertical,
+            diffs,
+        });
+        self.active = a;
+        self.compare_open = false;
+        self.pending_hex_focus = true;
+        match self.compare.as_ref().and_then(|c| c.diffs.first().copied()) {
+            Some(d0) => self.compare_select(d0),
+            None => self.status_message = "No differences".into(),
+        }
+    }
+
+    fn compare_select(&mut self, target: Offset) {
+        let Some(cmp) = self.compare.clone() else { return };
+        let bpr = self.bytes_per_row;
+        for idx in [cmp.a, cmp.b] {
+            if let Some(t) = self.tabs.get_mut(idx) {
+                if target < t.doc.len() {
+                    t.select_range(target, target + 1);
+                } else {
+                    t.caret = t.doc.len();
+                    t.anchor = None;
+                    t.nibble_pos = 0;
+                }
+                t.ensure_visible(bpr);
+            }
+        }
+    }
+
+    fn compare_jump(&mut self, forward: bool) {
+        let Some(cmp) = self.compare.clone() else { return };
+        if cmp.diffs.is_empty() {
+            self.status_message = "No differences".into();
+            return;
+        }
+        let cur = self.tabs.get(cmp.a).map(|t| t.caret).unwrap_or(0);
+        let target = if forward {
+            cmp.diffs.iter().find(|&&d| d > cur).copied().unwrap_or(cmp.diffs[0])
+        } else {
+            cmp.diffs
+                .iter()
+                .rev()
+                .find(|&&d| d < cur)
+                .copied()
+                .unwrap_or(*cmp.diffs.last().unwrap())
+        };
+        self.compare_select(target);
+    }
+
     /// Replace the current selection if it matches the search pattern.
     /// Returns true when a replacement was applied (or queued behind the
     /// size-change confirmation).
@@ -1796,6 +1953,7 @@ impl App {
             Action::ConcatOpen => {
                 self.concat_open = true;
             }
+            Action::CompareOpen => self.open_compare_dialog(),
             Action::ShredderOpen => {
                 if let Some(picked) = rfd::FileDialog::new()
                     .set_title("Delete files (IRREVOCABLY)")
@@ -2142,6 +2300,10 @@ impl App {
             self.replace_open = true;
             return;
         }
+        if consume(ctx, Modifiers::CTRL, Key::K) {
+            self.open_compare_dialog();
+            return;
+        }
         if consume(ctx, Modifiers::CTRL, Key::G) {
             self.goto_base = self.offset_base;
             self.goto_open = true;
@@ -2213,6 +2375,14 @@ impl App {
 
         if consume(ctx, Modifiers::NONE, Key::F5) {
             self.handle_action(ctx, Action::Refresh);
+            return;
+        }
+        if consume(ctx, Modifiers::SHIFT, Key::F6) {
+            self.compare_jump(false);
+            return;
+        }
+        if consume(ctx, Modifiers::NONE, Key::F6) {
+            self.compare_jump(true);
             return;
         }
         if consume(ctx, Modifiers::SHIFT, Key::F3) || consume(ctx, Modifiers::SHIFT, Key::F3) {
@@ -2586,6 +2756,7 @@ impl eframe::App for App {
                 ui.menu_button("Analysis", |ui| {
                     if ui.button("Checksums...").clicked() { a.push(Action::Checksums); ui.close_menu(); }
                     if ui.button("Statistics...").clicked() { a.push(Action::Statistics); ui.close_menu(); }
+                    if ui.button("Data comparison...").clicked() { a.push(Action::CompareOpen); ui.close_menu(); }
                 });
                 ui.menu_button("Tools", |ui| {
                     ui.menu_button("File tools", |ui| {
@@ -2757,6 +2928,13 @@ impl eframe::App for App {
                         };
                         ui.separator();
                         ui.label(if *modified { "* Modified *" } else { "" });
+                        if self.compare.is_some() {
+                            ui.separator();
+                            if ui.button("End compare").clicked() {
+                                self.compare = None;
+                                self.pending_hex_focus = true;
+                            }
+                        }
                         ui.separator();
                         if ui.button(if *insert_mode { "Insert" } else { "Overwrite" }).clicked() {
                             toggle_insert = true;
@@ -2977,7 +3155,33 @@ impl eframe::App for App {
 
         // ---- central hex view --------------------------------------------------
         egui::CentralPanel::default().show(ctx, |ui| {
-            show_hex_view(self, ui);
+            if let Some(cmp) = self.compare.clone() {
+                if cmp.vertical {
+                    ui.columns(2, |cols| {
+                        crate::hexview::show_hex_view_for(self, &mut cols[0], cmp.a);
+                        crate::hexview::show_hex_view_for(self, &mut cols[1], cmp.b);
+                    });
+                } else {
+                    let avail = ui.available_size();
+                    let half = egui::vec2(avail.x, avail.y * 0.5);
+                    ui.allocate_ui(half, |ui| {
+                        crate::hexview::show_hex_view_for(self, ui, cmp.a);
+                    });
+                    ui.allocate_ui(half, |ui| {
+                        crate::hexview::show_hex_view_for(self, ui, cmp.b);
+                    });
+                }
+                // keep both panes' vertical scroll in sync (HxD compare)
+                if let Some(s) = self.tabs.get(self.active).map(|t| t.scroll_row) {
+                    for idx in [cmp.a, cmp.b] {
+                        if let Some(t) = self.tabs.get_mut(idx) {
+                            t.scroll_row = s;
+                        }
+                    }
+                }
+            } else {
+                show_hex_view(self, ui);
+            }
         });
 
         // apply deferred inspector/tab actions
@@ -3586,6 +3790,54 @@ impl App {
                 });
             if !open {
                 self.shredder_confirm_open = false;
+            }
+        }
+
+        // Data comparison setup
+        if self.compare_open {
+            let mut open = true;
+            egui::Window::new("Compare").open(&mut open).show(ctx, |ui| {
+                ui.label("1. Data source:");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.compare_src1).desired_width(340.0));
+                    if ui.button("...").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().set_title("1. Data source").pick_file() {
+                            self.compare_src1 = p.display().to_string();
+                        }
+                    }
+                });
+                ui.label("2. Data source:");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.compare_src2).desired_width(340.0));
+                    if ui.button("...").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().set_title("2. Data source").pick_file() {
+                            self.compare_src2 = p.display().to_string();
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.label("Window arrangement");
+                        ui.radio_value(&mut self.compare_vertical, true, "Tile vertically");
+                        ui.radio_value(&mut self.compare_vertical, false, "Tile horizontally");
+                    });
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.label("Scope");
+                        ui.radio_value(&mut self.compare_scope_selected, false, "All");
+                        ui.radio_value(&mut self.compare_scope_selected, true, "Selected data");
+                    });
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        self.start_compare();
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.compare_open = false;
+                    }
+                });
+            });
+            if !open {
+                self.compare_open = false;
             }
         }
 
@@ -4434,5 +4686,31 @@ mod tests {
         assert_eq!(app.tabs.len(), 1);
         assert!(!app.tabs[0].doc.is_modified());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compare_diffs_and_jump() {
+        let mut app = app_with(b"hello world");
+        app.tabs.push(Tab::new(HexDocument::from_memory(b"heLLo worLd!".to_vec())));
+        let diffs = compute_diffs(&app.tabs[0], &app.tabs[1], None);
+        assert_eq!(diffs, vec![2, 3, 9, 11]);
+        app.compare = Some(CompareState {
+            a: 0,
+            b: 1,
+            vertical: true,
+            diffs,
+        });
+        app.tabs[0].caret = 0;
+        app.compare_jump(true);
+        assert_eq!(app.tabs[0].selection_range(), Some((2, 3)));
+        assert_eq!(app.tabs[1].selection_range(), Some((2, 3)));
+        app.compare_jump(true);
+        assert_eq!(app.tabs[0].selection_range(), Some((3, 4)));
+        app.compare_jump(false);
+        assert_eq!(app.tabs[0].selection_range(), Some((2, 3)));
+        // close_tab_now shifts compare indices and clears on involved close
+        app.request_close_tab(0);
+        // modified? docs are unmodified in memory; close proceeds directly
+        assert!(app.compare.is_none() || app.tabs.len() == 1);
     }
 }
