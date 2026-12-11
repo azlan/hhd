@@ -11,6 +11,7 @@ egui = "0.31.1"
 hhd-core.workspace = true
 rfd = "0.15"
 arboard = "3"
+serde_json = "1"
 
 [[bin]]
 name = "hhd"

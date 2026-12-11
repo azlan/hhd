@@ -116,9 +116,12 @@ custom-checksum settings UI (backend supports it), ETL import,
 export to Pascal/Java/VB/C#/PureBasic/HTML/RTF/TeX, preferences dialog,
 multiple floating windows. Also: charsets beyond Windows (ANSI) currently
 fall back to Latin-1 behaviour in the text column; saving clears undo
-history; the size-change confirmation's "Do not ask again" is session-only
-(no settings persistence yet); double-click word boundaries approximate
-HxD's (control-character delimited).
+history; double-click word boundaries approximate HxD's
+(control-character delimited). Settings (including "Do not ask again" for
+size-change prompts, offset base, bytes-per-row, charset, recent files)
+persist in `hhd.jsonc` — `%APPDATA%\HHD\hhd.jsonc` on Windows,
+`~/.config/hhd/hhd.jsonc` on Linux, or beside the exe in portable mode
+(existing `hhd.jsonc` there, or `HHD_PORTABLE=1`).
 
 ## License
 

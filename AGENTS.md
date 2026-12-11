@@ -1,0 +1,169 @@
+# AGENTS.md — HHD Hex Editor (project knowledge for coding agents)
+
+## What this is
+
+**HHD** is a clean-room Rust clone of the HxD Hex Editor workflow
+(HxD 2.5.0.0 by Maël Hörz). Study reference (do not copy code/assets):
+run `C:\Program Files\HxD\HxD.exe`; its install folder has
+`readme.txt` / `changelog.txt` / `license.txt` with the full feature list.
+All behaviour below was probed live in the real HxD (see
+`docs/ARCHITECTURE.md` §5 for the detailed findings log).
+
+## Workspace layout (strict backend/frontend split — do not blur it)
+
+```
+crates/hhd-core/   BACKEND, platform-agnostic, zero GUI deps
+  document.rs      piece-table HexDocument (ByteSource trait: File/Memory),
+                   undo groups + caret hints, save via temp+rename
+  search.rs        streaming find/replace, hex-pattern/hex-dump parsing
+  inspector.rs     data-inspector types, dates, LEB128, iced-x86 disassembly
+  checksum.rs      CRCs (own tables), MD5/SHA via digest crates, statistics
+  formats.rs       Intel HEX / S-Record import/export (sparse undefined gaps), C export
+  encoding.rs      Windows-1252 full; DOS=CP437 table; Mac/EBCDIC = Latin-1 fallback (TODO)
+crates/hhd-app/    FRONTEND (egui/eframe), binary name `hhd`
+  main.rs          entry, window size 1100x650 logical (NOT maximized: 200% DPI issues)
+  app.rs           App/Tab state, menus, dialogs, keyboard handling, inspector pane
+  hexview.rs       custom virtualized hex widget (paint + mouse)
+  settings.rs      JSONC persistence (see below)
+crates/hhd-cli/    headless CLI over hhd-core (info/checksum/find/stats/dump)
+```
+
+Rules: frontend never parses formats or interprets bytes itself — it only
+renders `ByteInfo`/inspector rows and calls `HexDocument` ops. Background
+checksums/stats use `HexDocument: Clone` snapshots (shares base via Arc).
+Future disk/RAM editors = new `ByteSource` impls (platform cfg), core unchanged.
+
+## Build / test / run
+
+```powershell
+$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"   # rustc may not be on PATH in fresh shells
+cargo test --workspace        # ~39 tests: core logic + frontend logic + settings round-trip
+cargo build -p hhd-app        # debug: target\debug\hhd.exe
+cargo build --release -p hhd-app -p hhd-cli --locked   # production: target\release\hhd.exe (~5.7 MB)
+cargo run -p hhd-app -- path\to\file.bin
+```
+
+Pinned deps (do not casually upgrade): `eframe`/`egui` **0.31.1** (API known;
+0.38 exists but is a separate migration), `rfd` 0.15, `iced-x86` 1.21+,
+`serde_json` 1 (settings only), `arboard` 3 (clipboard), digest crates.
+egui 0.31 API gotchas: `ComboBox::from_id_salt` (not `from_id_source`),
+`rect_stroke(..., StrokeKind::Inside)`, `raw_scroll_delta` (not `scroll_delta`),
+logical `Key` names (`Equals`, `OpenBracket`, `Exclamationmark`, … — see
+`key_to_char` in app.rs), `Painter::layout_no_wrap` for measuring glyphs.
+
+## HxD behaviour model (implemented — keep in sync when touching input)
+
+- **Caret** is a nibble slot `(byte, 0|1)` in both columns. Active caret =
+  plain **vertical bar** at the slot (no box around the byte — user
+  requirement); ghost caret in the inactive column = steady dashed outline.
+  Active caret blinks ~530 ms, resets on any caret movement; ghost steady.
+  EOF caret = hollow cell outline (active, blinking) + dashed ghost.
+  Inspector-range highlight (blue outline) only for types with `byte_len > 1`.
+- **Clicks** round to nearest nibble slot; offset-column clicks are no-ops;
+  clicks clamp to EOF slot. Shift+click extends selection. Double-click
+  selects a document-wide run of non-control decoded bytes.
+- **Arrows:** plain ←/→ by byte (→ always next byte slot 0; ← from slot 1 →
+  slot 0 same byte); **Ctrl+←/→ by nibble slot**; ↑/↓ and PgUp/PgDn preserve
+  slot; Home = row start; **End = after the row's last byte**; Ctrl+Home/End
+  = 0/EOF. Tab switches column preserving slot (blocked if column hidden).
+- **Hex typing:** digit at slot 0 replaces high nibble (low preserved,
+  written immediately, caret between nibbles); digit at slot 1 replaces low
+  and advances. Arrow-away commits. **Each nibble is its own undo step**
+  (HxD: `FF` → Ctrl+Z → `F1`); undo restores caret via backend edit hints
+  (`set_edit_hint(byte, 1)` for hex digits).
+- **Insert mode / EOF:** slot-0 digit inserts new byte `d0` (size-change
+  prompt first, see below), caret to its slot 1; next digit completes it.
+  Text typing analogous per character. Enter in text column = no-op.
+- **Size-change confirmation:** any file-size-changing op (insert typing,
+  EOF extension, Delete/Backspace, Cut, paste-insert/overflowing paste,
+  Insert-bytes, size-changing replace/inspector edit) goes through
+  `confirm_size(Box<dyn FnOnce(&mut Tab)>)` → modal "This operation changes
+  the file-size. Do you want to proceed?" + "Do not ask this question
+  again". NOTE: HxD's Ctrl+V is Paste **insert**; Ctrl+B is Paste write.
+- **Status bar:** `Offset(h|d|o)` (click → Go to), `Block(h): a-b` +
+  `Length(h)` when selected (click → Select block), `* Modified *`, mode.
+  Global offset base (toolbar combo) drives offset column, status, Goto/
+  Select-block dialog defaults, Alt+Ins copy format (bare digits, e.g. `2A`).
+- **Shortcuts:** Ctrl+O/S/Shift+S/N/Z/Y/F/R/G/E/A/C/X/V/B, Ctrl+Insert=Copy,
+  Shift+Insert=Paste-insert, Shift+Delete=Cut, Alt+Ins=copy offset,
+  Ctrl+F4=close tab, Ctrl+Alt+D/C=inspector/checksums, F3/Shift+F3=find,
+  F5=Refresh (reload from disk if unmodified), Esc=clear selection / blur
+  text field back to editor, Ins=toggle insert, bookmarks Ctrl(+Shift)+0-9.
+
+## Settings persistence (`hhd.jsonc`, JSONC via serde_json + comment stripper)
+
+- Installed: Windows `%APPDATA%\HHD\hhd.jsonc`, Linux `$XDG_CONFIG_HOME/hhd/`
+  (or `~/.config/hhd/`), macOS `~/Library/Application Support/HHD/`.
+- Portable: beside the exe if `hhd.jsonc` exists there or `HHD_PORTABLE` set.
+- Keys: `ask_on_size_change`, `offset_base`, `bytes_per_row`, `charset`
+  (by label), `show_inspector`, `adapt_width`, `visible_columns`,
+  `byte_group`, `recent_files`. Saved when "Do not ask again" is ticked and
+  on window close; loaded in `App::new`. This file is *user prefs* — this
+  AGENTS.md is *developer knowledge*; don't confuse them.
+
+## GUI testing lessons (hard-won — read before probing either app)
+
+- **Unit tests bypass egui's event system** and gave false confidence twice.
+  Always verify GUI behaviour live with PyAutoGUI/pywinauto (installed
+  user-level: pyautogui 0.9.54, pywinauto 0.6.9, Pillow) driving the real
+  binary, and assert on saved file bytes where possible.
+- Screen is 3840×2160 physical @200% scaling. PyAutoGUI uses physical
+  pixels; compute clicks as fractions of the pywinauto window rect.
+  PrintWindow/PowerShell captures under DPI virtualization are unreliable
+  for egui/glow windows — prefer `pyautogui.screenshot()` (physical).
+- egui only delivers `Event::Text` to focused text widgets, so the custom
+  hexview reads **Key events** (`key_to_char` maps logical keys). Reintroducing
+  Event::Text-based typing will silently break editing.
+- **Focus-lock filter is load-bearing:** hexview calls
+  `set_focus_lock_filter(arrows+tab+escape)` every frame while focused.
+  Without it, egui's begin_pass focus navigation moves focus to the
+  inspector on the first arrow press and *all* editor keys die (the
+  "editing doesn't work at all" bug). Likewise derive Ctrl/Shift from
+  event-carried modifiers, not the end-of-frame snapshot (batched
+  keydown+keyup loses them), and never early-return after movement
+  handling (batched character keys in the same frame get dropped).
+- The user works on this machine concurrently; foreground can be stolen
+  mid-test. Verify with ctypes AttachThreadInput + `GetForegroundWindow`
+  before each step and retry; expect occasional flakes, re-run before
+  concluding a bug. HxD probing helpers were left in `%TEMP%\opencode`
+  (`probe.py` keybd_event DSL, `cap*.ps1`, zoom/montage scripts) — recreate
+  equivalents with PyAutoGUI as needed. Never save over the user's files;
+  probe on copies in TEMP. HxD itself is often already running — reuse it.
+- pywinauto UIA can find egui buttons/checkboxes by name (accesskit) inside
+  the main window (e.g. Confirm dialog OK/checkbox) — more reliable than
+  pixel-clicking dialogs. Win32 backend finds Delphi dialogs (HxD Goto).
+
+## Status / roadmap
+
+Implemented: full core editor (tabs, hex/text editing, inspector,
+find/replace basic, goto/select-block, checksums/stats, import/export
+Intel/S-Record/C, insert/fill, bookmarks, paste modes, settings).
+Probed in HxD but **not yet implemented** (next batches): menu restructure
+to HxD layout (File Import/Export submenus, Edit Copy-as submenu with
+Pascal/C#/Java/VB/PureBasic/HTML/RTF/TeX, View-menu items for
+adapt/bytes-per-row/encoding/offset-base/visible-columns/byte-group —
+fields already exist), Find dialog tabs (Integer/Float search),
+search-direction radios + text-encoding combo + Search-all results window
+(`search_results` field exists, Ctrl+Alt+S toggles `search_results_open`),
+case-sensitive-default inversion (HxD default is case-insensitive),
+Save selection/all, Close all, Options dialog, File tools
+(Split/Concatenate/Shredder), disk/RAM editors, compare (Ctrl+K, F6),
+printing (Ctrl+P), ETL import, Mac/EBCDIC charset tables.
+Known approximations: adapt-width formula includes text column width
+(HxD appears to overflow text under the inspector at 44 cols); Goto
+"end (backwards)" = `len - magnitude` (HxD probe read 21 less than that
+for an unexplained reason); double-click word = non-control run (±`~`).
+
+## Conventions
+
+- Comments concise (`//` why, not what). No emojis in code/UI text.
+- Verify with `cargo test --workspace` **and** a live PyAutoGUI pass for
+  any input/focus/rendering change. Rebuild `target\release` before
+  handing off a binary for the user to try (debug egui feels sluggish —
+  don't judge performance from it). Unit tests must isolate from machine
+  state: `App::new` loads `hhd.jsonc`, so tests reset
+  `confirm_size_suppress` (see `app_with` in app.rs tests).
+- Git: repo initialized 2026-12-11 (`851514a` initial commit on `main`,
+  identity already configured). Commit proactively at sensible,
+  verified checkpoints (tests green + live check for GUI changes);
+  keep `target/` uncommitted (.gitignore covers it).

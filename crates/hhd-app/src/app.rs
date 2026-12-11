@@ -379,21 +379,22 @@ pub struct App {
 
 impl App {
     pub fn new(initial_files: Vec<PathBuf>) -> Self {
+        let saved = crate::settings::load_settings(&crate::settings::settings_path());
         let mut app = Self {
             tabs: Vec::new(),
             active: 0,
-            bytes_per_row: 16,
-            charset: TextCharset::WindowsAnsi,
+            bytes_per_row: saved.bytes_per_row,
+            charset: saved.charset,
             endian: Endian::Little,
             hex_basis: false,
-            offset_base: OffsetBase::Hex,
-            adapt_width: false,
-            visible_columns: VisibleColumns::Both,
-            byte_group: 1,
+            offset_base: saved.offset_base,
+            adapt_width: saved.adapt_width,
+            visible_columns: saved.visible_columns,
+            byte_group: saved.byte_group,
             inspector_highlight: None,
-            show_inspector: true,
+            show_inspector: saved.show_inspector,
             untitled_counter: 1,
-            recent_files: Vec::new(),
+            recent_files: saved.recent_files,
             status_message: String::new(),
             find_open: false,
             find_text: String::new(),
@@ -430,7 +431,7 @@ impl App {
             blink_state: None,
             hexview_id: None,
             confirm_size_open: false,
-            confirm_size_suppress: false,
+            confirm_size_suppress: !saved.ask_on_size_change,
             confirm_size_dont_ask: false,
             pending_size_op: None,
             search_results_open: false,
@@ -589,9 +590,31 @@ impl App {
         }
     }
 
+    fn current_settings(&self) -> crate::settings::Settings {
+        crate::settings::Settings {
+            ask_on_size_change: !self.confirm_size_suppress,
+            offset_base: self.offset_base,
+            bytes_per_row: self.bytes_per_row,
+            charset: self.charset,
+            show_inspector: self.show_inspector,
+            adapt_width: self.adapt_width,
+            visible_columns: self.visible_columns,
+            byte_group: self.byte_group,
+            recent_files: self.recent_files.clone(),
+        }
+    }
+
+    fn save_settings(&self) {
+        let _ = crate::settings::save_settings_to(
+            &crate::settings::settings_path(),
+            &self.current_settings(),
+        );
+    }
+
     fn apply_pending_size(&mut self) {
         if self.confirm_size_dont_ask {
             self.confirm_size_suppress = true;
+            self.save_settings();
         }
         if let Some(op) = self.pending_size_op.take() {
             if let Some(tab) = self.active_tab_mut() {
@@ -1664,18 +1687,36 @@ impl App {
         // End = after the last byte of the row, PgUp/PgDn = one screen page.
         let mods = ctx.input(|i| i.modifiers);
         let bpr = self.bytes_per_row;
-        let extend = mods.shift;
-        let ctrl = mods.ctrl || mods.command;
+        // Derive Ctrl/Shift from the events themselves, not the end-of-frame
+        // modifier snapshot: when a keydown+keyup pair batches into one
+        // frame, the snapshot has already lost the modifier (probed live:
+        // Ctrl+Right degraded to plain Right).
+        let (evt_ctrl, evt_shift) = ctx.input(|i| {
+            let (mut c, mut s) = (false, false);
+            for e in &i.events {
+                if let egui::Event::Key { modifiers, .. } = e {
+                    c |= modifiers.ctrl || modifiers.command;
+                    s |= modifiers.shift;
+                }
+            }
+            (c, s)
+        });
+        let extend = evt_shift;
+        let ctrl = evt_ctrl;
         if self.active_tab().is_none() {
             return;
         }
 
         let mut handled = false;
-        if consume(ctx, Modifiers::NONE, Key::ArrowLeft) || consume(ctx, Modifiers::SHIFT, Key::ArrowLeft) {
+        if consume(ctx, ctrl_shift, Key::ArrowLeft) || consume(ctx, Modifiers::CTRL, Key::ArrowLeft)
+            || consume(ctx, Modifiers::NONE, Key::ArrowLeft) || consume(ctx, Modifiers::SHIFT, Key::ArrowLeft)
+        {
             let t = self.active_tab_mut().unwrap();
             if ctrl { t.ctrl_left(bpr, extend) } else { t.plain_left(bpr, extend) }
             handled = true;
-        } else if consume(ctx, Modifiers::NONE, Key::ArrowRight) || consume(ctx, Modifiers::SHIFT, Key::ArrowRight) {
+        } else if consume(ctx, ctrl_shift, Key::ArrowRight) || consume(ctx, Modifiers::CTRL, Key::ArrowRight)
+            || consume(ctx, Modifiers::NONE, Key::ArrowRight) || consume(ctx, Modifiers::SHIFT, Key::ArrowRight)
+        {
             let t = self.active_tab_mut().unwrap();
             if ctrl { t.ctrl_right(bpr, extend) } else { t.plain_right(bpr, extend) }
             handled = true;
@@ -1733,14 +1774,15 @@ impl App {
                 }
             }
         }
-        if handled {
-            return;
-        }
+        // Fall through (no early return): character keys batched in the
+        // same frame after an arrow press must still be processed --
+        // returning here silently dropped them (probed live).
+        let _ = handled;
 
         // Typed characters: read Key events directly. (egui only delivers
         // Event::Text to focused text widgets, and the custom hex view is
         // not one -- relying on Event::Text made typing dead in practice.)
-        if mods.ctrl || mods.command || mods.alt {
+        if evt_ctrl || mods.alt {
             return;
         }
         let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
@@ -1788,6 +1830,9 @@ impl eframe::App for App {
             self.styled = true;
         }
         self.update_blink(ctx);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.save_settings();
+        }
 
         // dropped files
         let dropped: Vec<PathBuf> = ctx
@@ -2076,8 +2121,11 @@ impl eframe::App for App {
                 self.inspector_texts.clear();
                 self.inspector_caret = caret_now;
             }
+            // HxD only outlines multi-byte inspector types in the editor;
+            // a 1-byte row would just box the caret byte itself.
             self.inspector_highlight = rows
                 .get(self.inspector_selected)
+                .filter(|r| r.byte_len > 1)
                 .map(|r| (caret_now.unwrap_or(0), r.byte_len));
             egui::SidePanel::right("inspector")
                 .default_width(360.0)
@@ -2768,6 +2816,9 @@ mod tests {
 
     fn app_with(data: &[u8]) -> App {
         let mut app = App::new(Vec::new());
+        // App::new loads machine settings (hhd.jsonc) -- tests must not
+        // depend on the developer machine's persisted preferences.
+        app.confirm_size_suppress = false;
         app.tabs[0].doc = HexDocument::from_memory(data.to_vec());
         app.tabs[0].caret = 0;
         app

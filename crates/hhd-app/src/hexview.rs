@@ -159,6 +159,27 @@ fn word_range_at(doc: &hhd_core::document::HexDocument, off: u64, charset: hhd_c
     (start, end)
 }
 
+/// Dashed rectangle outline (HxD's ghost caret style).
+fn dashed_rect(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let stroke = Stroke::new(1.0_f32, color);
+    let dash = 3.0;
+    let gap = 2.0;
+    let mut x = rect.min.x;
+    while x < rect.max.x {
+        let xe = (x + dash).min(rect.max.x);
+        painter.line_segment([Pos2::new(x, rect.min.y), Pos2::new(xe, rect.min.y)], stroke);
+        painter.line_segment([Pos2::new(x, rect.max.y), Pos2::new(xe, rect.max.y)], stroke);
+        x += dash + gap;
+    }
+    let mut y = rect.min.y;
+    while y < rect.max.y {
+        let ye = (y + dash).min(rect.max.y);
+        painter.line_segment([Pos2::new(rect.min.x, y), Pos2::new(rect.min.x, ye)], stroke);
+        painter.line_segment([Pos2::new(rect.max.x, y), Pos2::new(rect.max.x, ye)], stroke);
+        y += dash + gap;
+    }
+}
+
 pub fn show_hex_view(app: &mut App, ui: &mut egui::Ui) {
     let available = ui.available_size();
     let (rect, response) = ui.allocate_exact_size(available, Sense::click_and_drag());
@@ -246,6 +267,22 @@ pub fn show_hex_view(app: &mut App, ui: &mut egui::Ui) {
     if !tab.focus_requested {
         response.request_focus();
         tab.focus_requested = true;
+    }
+    // Lock arrow/Tab/Esc keys to this widget while it has focus, so egui's
+    // focus navigation doesn't steal focus into the inspector on the first
+    // arrow press (which silently disabled all editor keyboard input).
+    if response.has_focus() {
+        ui.ctx().memory_mut(|m| {
+            m.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            )
+        });
     }
     // Paint the caret whenever the editor is the active surface (tab-scoped
     // focus flag), even before the widget itself receives egui focus --
@@ -556,23 +593,14 @@ pub fn show_hex_view(app: &mut App, ui: &mut egui::Ui) {
         }
     }
 
-    // caret outlines (+ ghost caret in the inactive column), HxD-style.
-    // The active caret blinks; the ghost caret is steady.
+    // Carets, HxD-style: the active caret is a plain vertical bar at the
+    // exact nibble slot (precise for nibble editing); the ghost caret in
+    // the inactive column is a steady dashed outline. Active blinks,
+    // ghost does not.
     if focused {
         if let Some(r) = caret_hex_rect {
-            let active = column == Column::Hex;
-            let shrink = Rect::from_min_size(
-                Pos2::new(r.min.x - 1.0, r.min.y + 1.0),
-                egui::vec2(r.width() - char_w - 1.0, r.height() - 2.0),
-            );
-            if active {
+            if column == Column::Hex {
                 if caret_visible {
-                    painter.rect_stroke(
-                        shrink,
-                        0.0,
-                        Stroke::new(1.5_f32, Color32::BLACK),
-                        egui::StrokeKind::Inside,
-                    );
                     let x = r.min.x + nibble_pos as f32 * char_w - 0.5;
                     painter.line_segment(
                         [Pos2::new(x, r.min.y + 2.0), Pos2::new(x, r.max.y - 2.0)],
@@ -580,40 +608,27 @@ pub fn show_hex_view(app: &mut App, ui: &mut egui::Ui) {
                     );
                 }
             } else {
-                painter.rect_stroke(
-                    shrink,
-                    0.0,
-                    Stroke::new(1.0_f32, Color32::from_rgb(150, 150, 150)),
-                    egui::StrokeKind::Inside,
+                let shrink = Rect::from_min_size(
+                    Pos2::new(r.min.x - 1.0, r.min.y + 1.0),
+                    egui::vec2(r.width() - char_w - 1.0, r.height() - 2.0),
                 );
+                dashed_rect(&painter, shrink, Color32::from_rgb(150, 150, 150));
             }
         }
         if let Some(r) = caret_text_rect {
-            let active = column == Column::Text;
-            let shrink = Rect::from_min_size(
-                Pos2::new(r.min.x - 1.0, r.min.y + 1.0),
-                egui::vec2(r.width() - 1.0, r.height() - 2.0),
-            );
-            if active {
+            if column == Column::Text {
                 if caret_visible {
-                    painter.rect_stroke(
-                        shrink,
-                        0.0,
-                        Stroke::new(1.5_f32, Color32::BLACK),
-                        egui::StrokeKind::Inside,
-                    );
                     painter.line_segment(
                         [Pos2::new(r.min.x - 1.0, r.min.y + 2.0), Pos2::new(r.min.x - 1.0, r.max.y - 2.0)],
                         Stroke::new(1.5_f32, Color32::BLACK),
                     );
                 }
             } else {
-                painter.rect_stroke(
-                    shrink,
-                    0.0,
-                    Stroke::new(1.0_f32, Color32::from_rgb(150, 150, 150)),
-                    egui::StrokeKind::Inside,
+                let shrink = Rect::from_min_size(
+                    Pos2::new(r.min.x - 1.0, r.min.y + 1.0),
+                    egui::vec2(r.width() - 1.0, r.height() - 2.0),
                 );
+                dashed_rect(&painter, shrink, Color32::from_rgb(150, 150, 150));
             }
         }
     }
@@ -641,20 +656,10 @@ pub fn show_hex_view(app: &mut App, ui: &mut egui::Ui) {
                 )
             };
             if show_text && column == Column::Hex {
-                painter.rect_stroke(
-                    shrink(text_cell),
-                    0.0,
-                    Stroke::new(1.0_f32, Color32::from_rgb(150, 150, 150)),
-                    egui::StrokeKind::Inside,
-                );
+                dashed_rect(&painter, shrink(text_cell), Color32::from_rgb(150, 150, 150));
             }
             if show_hex && column == Column::Text {
-                painter.rect_stroke(
-                    shrink(hex_cell),
-                    0.0,
-                    Stroke::new(1.0_f32, Color32::from_rgb(150, 150, 150)),
-                    egui::StrokeKind::Inside,
-                );
+                dashed_rect(&painter, shrink(hex_cell), Color32::from_rgb(150, 150, 150));
             }
             if caret_visible {
                 let active_rect = match column {

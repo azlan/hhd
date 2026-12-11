@@ -7,6 +7,7 @@
 
 mod app;
 mod hexview;
+mod settings;
 
 use app::App;
 use std::path::PathBuf;

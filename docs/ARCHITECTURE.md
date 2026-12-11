@@ -156,7 +156,9 @@ pixels. Findings now implemented in `hhd-app`:
   (e.g. the inserted `C0` appears with caret between nibbles); Cancel
   aborts it (already-applied prefixes, e.g. a replaced selection, commit
   as their own undo step). Our clone gates the same operations through
-  `confirm_size` with a pending-op closure; suppression is session-only.
+  `confirm_size` with a pending-op closure; ticking "Do not ask again"
+  persists `ask_on_size_change: false` in `hhd.jsonc` (per-user config
+  dir, or beside the exe in portable mode — see `settings.rs`).
 - **Delete/Backspace:** both prompt (size change), then delete the
   selection or the byte at/before the caret, shifting data. In the text
   column, printable characters (including Space) overwrite/insert per
