@@ -7,6 +7,7 @@
 
 mod app;
 mod hexview;
+mod print;
 mod settings;
 
 use app::App;

@@ -477,6 +477,7 @@ enum Action {
     ShredderOpen,
     ImportEtL,
     CompareOpen,
+    Print,
 }
 
 pub struct App {
@@ -890,6 +891,49 @@ impl App {
         self.active = 0;
         self.untitled_counter += 1;
         self.new_tab(HexDocument::new_empty(), None);
+    }
+
+    /// Print the document (or selection) as an Editor-view hex dump via
+    /// the system print dialog (Windows/GDI; see print.rs).
+    fn print_active(&mut self) {
+        let Some(tab) = self.active_tab() else { return };
+        let sel = tab.selection_range();
+        let len = tab.doc.len();
+        if len > 64 * 1024 * 1024 && sel.is_none() {
+            self.error_text = Some("Document too large to print (64 MiB limit for whole-document printing).".into());
+            return;
+        }
+        let title = tab
+            .doc
+            .path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| tab.title());
+        let make_lines = |doc: &HexDocument, s: Offset, e: Offset, bpr: usize, charset: TextCharset| -> Vec<String> {
+            let data = doc.read_range(s, e - s).unwrap_or_default();
+            let text = format_copy_as(CopyAsFormat::EditorView, &data, s, "", "", bpr, charset);
+            let mut lines: Vec<String> = text.split("\r\n").map(String::from).collect();
+            while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+                lines.pop();
+            }
+            lines
+        };
+        let lines = make_lines(&tab.doc, 0, len, self.bytes_per_row, self.charset);
+        let selection_lines = sel.map(|(s, e)| make_lines(&tab.doc, s, e, self.bytes_per_row, self.charset));
+        let job = crate::print::PrintJob {
+            title,
+            lines,
+            selection_lines,
+        };
+        match crate::print::run_print(&job) {
+            Ok(()) => self.status_message = "Printed".into(),
+            Err(e) => {
+                if e == "print cancelled" {
+                    self.status_message = "Print cancelled".into();
+                } else {
+                    self.error_text = Some(format!("Print failed:\n{e}"));
+                }
+            }
+        }
     }
 
     /// Save just the selected bytes to a new file (HxD: Save selection).
@@ -1922,6 +1966,7 @@ impl App {
             Action::Save => {
                 self.save_active();
             }
+            Action::Print => self.print_active(),
             Action::SaveAs => {
                 self.save_as_active();
             }
@@ -2278,6 +2323,10 @@ impl App {
         }
         if consume(ctx, Modifiers::CTRL, Key::S) {
             self.save_active();
+            return;
+        }
+        if consume(ctx, Modifiers::CTRL, Key::P) {
+            self.print_active();
             return;
         }
         if consume(ctx, Modifiers::CTRL, Key::N) {
@@ -2660,6 +2709,8 @@ impl eframe::App for App {
                         if ui.button("Motorola S-Record...").clicked() { a.push(Action::ExportSRecord); ui.close_menu(); }
                         if ui.button("C array...").clicked() { a.push(Action::ExportC); ui.close_menu(); }
                     });
+                    ui.separator();
+                    if ui.button("Print...").clicked() { a.push(Action::Print); ui.close_menu(); }
                     ui.separator();
                     ui.menu_button("Recent files", |ui| {
                         if self.recent_files.is_empty() {
