@@ -83,10 +83,85 @@ pub enum GotoRelative {
 
 /// Format an offset in the given base (no prefix/padding — HxD style).
 pub fn fmt_offset(v: Offset, base: OffsetBase) -> String {
+    fmt_offset_h(v, base, true)
+}
+
+/// Like `fmt_offset`, honouring the Options > View hex-case setting.
+pub fn fmt_offset_h(v: Offset, base: OffsetBase, upper: bool) -> String {
     match base {
-        OffsetBase::Hex => format!("{v:X}"),
+        OffsetBase::Hex => {
+            if upper {
+                format!("{v:X}")
+            } else {
+                format!("{v:x}")
+            }
+        }
         OffsetBase::Decimal => format!("{v}"),
         OffsetBase::Octal => format!("{v:o}"),
+    }
+}
+
+/// Apply Data-inspector Options preferences (hidden types, custom order,
+/// renames) to core rows. Labels in `hidden`/`order`/`renames` are the
+/// canonical core labels (before renaming).
+pub fn apply_inspector_prefs(
+    rows: Vec<hhd_core::inspector::InspectorRow>,
+    hidden: &[String],
+    order: &[String],
+    renames: &[(String, String)],
+) -> Vec<hhd_core::inspector::InspectorRow> {
+    let hidden_set: std::collections::HashSet<&str> = hidden.iter().map(String::as_str).collect();
+    let mut kept: Vec<hhd_core::inspector::InspectorRow> = rows
+        .into_iter()
+        .filter(|r| !hidden_set.contains(r.label.as_str()))
+        .collect();
+    if !order.is_empty() {
+        let rank = |label: &str| {
+            order
+                .iter()
+                .position(|o| o == label)
+                .unwrap_or(usize::MAX)
+        };
+        kept.sort_by_key(|r| rank(&r.label));
+    }
+    for row in &mut kept {
+        if let Some((_, name)) = renames.iter().find(|(k, _)| k == &row.label) {
+            if !name.is_empty() {
+                row.label = name.clone();
+            }
+        }
+    }
+    kept
+}
+
+/// Canonical Data-inspector type labels (for the Options dialog list).
+pub fn inspector_type_labels() -> Vec<String> {
+    let doc = HexDocument::new_empty();
+    inspect(&doc, 0, Endian::Little, false)
+        .into_iter()
+        .map(|r| r.label)
+        .collect()
+}
+
+/// Copy `path` to `path.bak` (Options > General "create backups").
+/// Best-effort: failures are ignored so saving never blocks on it.
+pub fn backup_file(path: &std::path::Path) {
+    if !path.is_file() {
+        return;
+    }
+    let mut bak = path.as_os_str().to_os_string();
+    bak.push(".bak");
+    let _ = std::fs::copy(path, std::path::PathBuf::from(bak));
+}
+
+/// Bytes per line for C-array export from the Export options: either the
+/// explicit byte count, or derived from a characters-per-line budget
+/// (each byte renders as "0xXX, " = 6 chars, plus indent slack).
+pub fn src_bytes_per_line(chars_mode: bool, chars: usize, bytes: usize) -> usize {
+    if chars_mode {
+        (chars / 6).max(1)
+    } else {
+        bytes.max(1)
     }
 }
 
@@ -478,6 +553,7 @@ enum Action {
     ImportEtL,
     CompareOpen,
     Print,
+    Options,
 }
 
 pub struct App {
@@ -606,7 +682,45 @@ pub struct App {
     pub block_base: OffsetBase,
     pub block_error: String,
 
+    // Options dialog (Extras > Options, Ctrl+Alt+O) -- live settings
+    // mirrored into `settings::Settings` on OK/close.
+    pub hex_upper: bool,
+    pub create_backup: bool,
+    pub open_maximized: bool,
+    pub parallel_instances: bool,
+    pub config_mode: String,
+    pub theme: String,
+    pub font_family: String,
+    pub font_size: f32,
+    pub font_path: String,
+    /// Path whose font bytes are already registered with egui (runtime).
+    pub font_loaded_path: String,
+    pub fmt_offset_fg: [u8; 4],
+    pub fmt_data_fg: [u8; 4],
+    pub fmt_data_odd_fg: [u8; 4],
+    pub fmt_modified_fg: [u8; 4],
+    pub fmt_sel_bg: [u8; 4],
+    pub fmt_sel_fg: [u8; 4],
+    pub fmt_offset_bold: bool,
+    pub fmt_data_bold: bool,
+    pub fmt_data_odd_bold: bool,
+    pub fmt_modified_bold: bool,
+    pub inspector_hidden: Vec<String>,
+    pub inspector_order: Vec<String>,
+    pub inspector_renames: Vec<(String, String)>,
+    pub export_intel_bpl: usize,
+    pub export_srecord_bpl: usize,
+    pub export_src_chars_mode: bool,
+    pub export_src_chars: usize,
+    pub export_src_bytes: usize,
+    pub options_open: bool,
+    pub options_page: usize,
+    /// Working copy edited by the Options dialog; applied on OK.
+    pub options_draft: Option<crate::settings::Settings>,
+
     styled: bool,
+    /// Theme string last applied via `ctx.set_visuals` (runtime).
+    applied_theme: String,
 }
 
 impl App {
@@ -712,7 +826,39 @@ impl App {
             block_use_length: false,
             block_base: OffsetBase::Hex,
             block_error: String::new(),
+            hex_upper: saved.hex_upper,
+            create_backup: saved.create_backup,
+            open_maximized: saved.open_maximized,
+            parallel_instances: saved.parallel_instances,
+            config_mode: saved.config_mode.clone(),
+            theme: saved.theme.clone(),
+            font_family: saved.font_family.clone(),
+            font_size: saved.font_size,
+            font_path: saved.font_path.clone(),
+            font_loaded_path: String::new(),
+            fmt_offset_fg: saved.fmt_offset_fg,
+            fmt_data_fg: saved.fmt_data_fg,
+            fmt_data_odd_fg: saved.fmt_data_odd_fg,
+            fmt_modified_fg: saved.fmt_modified_fg,
+            fmt_sel_bg: saved.fmt_sel_bg,
+            fmt_sel_fg: saved.fmt_sel_fg,
+            fmt_offset_bold: saved.fmt_offset_bold,
+            fmt_data_bold: saved.fmt_data_bold,
+            fmt_data_odd_bold: saved.fmt_data_odd_bold,
+            fmt_modified_bold: saved.fmt_modified_bold,
+            inspector_hidden: saved.inspector_hidden.clone(),
+            inspector_order: saved.inspector_order.clone(),
+            inspector_renames: saved.inspector_renames.clone(),
+            export_intel_bpl: saved.export_intel_bpl,
+            export_srecord_bpl: saved.export_srecord_bpl,
+            export_src_chars_mode: saved.export_src_chars_mode,
+            export_src_chars: saved.export_src_chars,
+            export_src_bytes: saved.export_src_bytes,
+            options_open: false,
+            options_page: 0,
+            options_draft: None,
             styled: false,
+            applied_theme: String::new(),
         };
         for p in &initial_files {
             app.open_path(p.clone(), None);
@@ -773,9 +919,15 @@ impl App {
     }
 
     fn save_active(&mut self) -> bool {
+        let do_backup = self.create_backup;
         let Some(tab) = self.active_tab_mut() else { return false };
         if tab.doc.path().is_none() {
             return self.save_as_active();
+        }
+        if do_backup {
+            if let Some(p) = tab.doc.path().map(|p| p.to_path_buf()) {
+                backup_file(&p);
+            }
         }
         match tab.doc.save() {
             Ok(()) => {
@@ -799,6 +951,9 @@ impl App {
             None => dialog.set_file_name("untitled.bin"),
         };
         let Some(path) = dialog.save_file() else { return false };
+        if self.create_backup {
+            backup_file(&path);
+        }
         let Some(tab) = self.active_tab_mut() else { return false };
         match tab.doc.save_as(&path) {
             Ok(()) => {
@@ -990,7 +1145,7 @@ impl App {
     /// Alt+Ins / Edit > Copy offset: caret offset in the current base.
     fn copy_caret_offset(&mut self, ctx: &egui::Context) {
         if let Some(t) = self.active_tab() {
-            let s = fmt_offset(t.caret, self.offset_base);
+            let s = fmt_offset_h(t.caret, self.offset_base, self.hex_upper);
             ctx.copy_text(s.clone());
             if let Ok(mut cb) = arboard::Clipboard::new() {
                 let _ = cb.set_text(s);
@@ -1029,7 +1184,110 @@ impl App {
             visible_columns: self.visible_columns,
             byte_group: self.byte_group,
             recent_files: self.recent_files.clone(),
+            hex_upper: self.hex_upper,
+            create_backup: self.create_backup,
+            open_maximized: self.open_maximized,
+            parallel_instances: self.parallel_instances,
+            config_mode: self.config_mode.clone(),
+            theme: self.theme.clone(),
+            font_family: self.font_family.clone(),
+            font_size: self.font_size,
+            font_path: self.font_path.clone(),
+            fmt_offset_fg: self.fmt_offset_fg,
+            fmt_data_fg: self.fmt_data_fg,
+            fmt_data_odd_fg: self.fmt_data_odd_fg,
+            fmt_modified_fg: self.fmt_modified_fg,
+            fmt_sel_bg: self.fmt_sel_bg,
+            fmt_sel_fg: self.fmt_sel_fg,
+            fmt_offset_bold: self.fmt_offset_bold,
+            fmt_data_bold: self.fmt_data_bold,
+            fmt_data_odd_bold: self.fmt_data_odd_bold,
+            fmt_modified_bold: self.fmt_modified_bold,
+            inspector_hidden: self.inspector_hidden.clone(),
+            inspector_order: self.inspector_order.clone(),
+            inspector_renames: self.inspector_renames.clone(),
+            export_intel_bpl: self.export_intel_bpl,
+            export_srecord_bpl: self.export_srecord_bpl,
+            export_src_chars_mode: self.export_src_chars_mode,
+            export_src_chars: self.export_src_chars,
+            export_src_bytes: self.export_src_bytes,
         }
+    }
+
+    /// Push a settings set (Options OK) into the live app state.
+    fn apply_settings(&mut self, s: &crate::settings::Settings) {
+        self.confirm_size_suppress = !s.ask_on_size_change;
+        self.offset_base = s.offset_base;
+        self.bytes_per_row = s.bytes_per_row.clamp(1, 4096);
+        self.charset = s.charset;
+        self.show_inspector = s.show_inspector;
+        self.adapt_width = s.adapt_width;
+        self.visible_columns = s.visible_columns;
+        self.byte_group = s.byte_group;
+        self.hex_upper = s.hex_upper;
+        self.create_backup = s.create_backup;
+        self.open_maximized = s.open_maximized;
+        self.parallel_instances = s.parallel_instances;
+        self.config_mode = s.config_mode.clone();
+        self.theme = s.theme.clone();
+        self.font_family = s.font_family.clone();
+        self.font_size = s.font_size;
+        self.font_path = s.font_path.clone();
+        self.fmt_offset_fg = s.fmt_offset_fg;
+        self.fmt_data_fg = s.fmt_data_fg;
+        self.fmt_data_odd_fg = s.fmt_data_odd_fg;
+        self.fmt_modified_fg = s.fmt_modified_fg;
+        self.fmt_sel_bg = s.fmt_sel_bg;
+        self.fmt_sel_fg = s.fmt_sel_fg;
+        self.fmt_offset_bold = s.fmt_offset_bold;
+        self.fmt_data_bold = s.fmt_data_bold;
+        self.fmt_data_odd_bold = s.fmt_data_odd_bold;
+        self.fmt_modified_bold = s.fmt_modified_bold;
+        self.inspector_hidden = s.inspector_hidden.clone();
+        self.inspector_order = s.inspector_order.clone();
+        self.inspector_renames = s.inspector_renames.clone();
+        self.export_intel_bpl = s.export_intel_bpl.clamp(1, 255);
+        self.export_srecord_bpl = s.export_srecord_bpl.clamp(1, 250);
+        self.export_src_chars_mode = s.export_src_chars_mode;
+        self.export_src_chars = s.export_src_chars.max(1);
+        self.export_src_bytes = s.export_src_bytes.max(1);
+        self.inspector_selected = 0;
+        self.inspector_texts.clear();
+    }
+
+    /// Editor font: configured size (0 = default 15) and family. A custom
+    /// TTF/OTF from Options > Format is registered as "hhd-custom" by
+    /// `ensure_custom_font`; without one we fall back to egui monospace.
+    pub fn mono_font(&self) -> egui::FontId {
+        let size = if self.font_size > 0.0 { self.font_size } else { 15.0 };
+        if !self.font_path.is_empty() && self.font_loaded_path == self.font_path {
+            egui::FontId::new(size, egui::FontFamily::Name("hhd-custom".into()))
+        } else {
+            egui::FontId::monospace(size)
+        }
+    }
+
+    /// Register the configured custom font file with egui (once per path).
+    fn ensure_custom_font(&mut self, ctx: &egui::Context) {
+        let path = self.font_path.clone();
+        if path.is_empty() || path == self.font_loaded_path {
+            return;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            self.font_loaded_path = path;
+            return;
+        };
+        // egui 0.31 has no fonts_mut; set_fonts replaces the definitions
+        // wholesale, so start from the defaults and add our font.
+        let mut defs = egui::FontDefinitions::default();
+        defs.font_data.insert(
+            "hhd-custom".into(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        defs.families
+            .insert(egui::FontFamily::Name("hhd-custom".into()), vec!["hhd-custom".into()]);
+        ctx.set_fonts(defs);
+        self.font_loaded_path = path;
     }
 
     fn save_settings(&self) {
@@ -1037,6 +1295,15 @@ impl App {
             &crate::settings::settings_path(),
             &self.current_settings(),
         );
+    }
+
+    /// Open Extras > Options with a draft copy; OK applies + persists,
+    /// Cancel (or closing the window) discards the draft.
+    fn open_options(&mut self) {
+        if self.options_draft.is_none() {
+            self.options_draft = Some(self.current_settings());
+        }
+        self.options_open = true;
     }
 
     fn apply_pending_size(&mut self) {
@@ -1912,11 +2179,12 @@ impl App {
         let result: Result<(), String> = (|| {
             let mut f = std::fs::File::create(&path).map_err(|e| e.to_string())?;
             match kind {
-                "intel" => export_intel_hex(&tab.doc, s, l, s, 32, &mut f).map_err(|e| e.to_string()),
-                "srecord" => export_srecord(&tab.doc, s, l, s, 32, &mut f).map_err(|e| e.to_string()),
+                "intel" => export_intel_hex(&tab.doc, s, l, s, self.export_intel_bpl, &mut f).map_err(|e| e.to_string()),
+                "srecord" => export_srecord(&tab.doc, s, l, s, self.export_srecord_bpl, &mut f).map_err(|e| e.to_string()),
                 _ => {
                     let stem = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "data".into());
-                    export_c_array(&tab.doc, s, l, &stem, 16, &mut f).map_err(|e| e.to_string())
+                    let bpl = src_bytes_per_line(self.export_src_chars_mode, self.export_src_chars, self.export_src_bytes);
+                    export_c_array(&tab.doc, s, l, &stem, bpl, &mut f).map_err(|e| e.to_string())
                 }
             }
         })();
@@ -1967,6 +2235,7 @@ impl App {
                 self.save_active();
             }
             Action::Print => self.print_active(),
+            Action::Options => self.open_options(),
             Action::SaveAs => {
                 self.save_as_active();
             }
@@ -2125,8 +2394,8 @@ impl App {
                 self.block_base = self.offset_base;
                 if let Some(t) = self.active_tab() {
                     let (s, e) = t.selection_range().unwrap_or((t.caret, t.caret));
-                    self.block_from = fmt_offset(s, self.offset_base);
-                    self.block_to = fmt_offset(e.saturating_sub(1).max(s), self.offset_base);
+                    self.block_from = fmt_offset_h(s, self.offset_base, self.hex_upper);
+                    self.block_to = fmt_offset_h(e.saturating_sub(1).max(s), self.offset_base, self.hex_upper);
                     self.block_use_length = false;
                     self.block_error.clear();
                     self.select_block_open = true;
@@ -2307,6 +2576,10 @@ impl App {
         }
         if consume(ctx, ctrl_alt, Key::S) {
             self.search_results_open = !self.search_results_open;
+            return;
+        }
+        if consume(ctx, ctrl_alt, Key::O) {
+            self.handle_action(ctx, Action::Options);
             return;
         }
         if consume(ctx, Modifiers::CTRL, Key::F4) {
@@ -2630,13 +2903,27 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if !self.styled {
-            ctx.set_visuals(egui::Visuals::light());
+        self.ensure_custom_font(ctx);
+        if self.applied_theme != self.theme {
+            ctx.set_visuals(match self.theme.as_str() {
+                "dark" => egui::Visuals::dark(),
+                // "default" keeps the historical light chrome.
+                _ => egui::Visuals::light(),
+            });
+            self.applied_theme = self.theme.clone();
             self.styled = true;
         }
         self.update_blink(ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
-            self.save_settings();
+            if self.config_mode == "reset" {
+                let latter = crate::settings::Settings {
+                    recent_files: self.recent_files.clone(),
+                    ..crate::settings::Settings::default()
+                };
+                let _ = crate::settings::save_settings_to(&crate::settings::settings_path(), &latter);
+            } else {
+                self.save_settings();
+            }
         }
 
         // dropped files
@@ -2817,6 +3104,9 @@ impl eframe::App for App {
                         if ui.button("Wipe securely (Shredder)...").clicked() { a.push(Action::ShredderOpen); ui.close_menu(); }
                     });
                 });
+                ui.menu_button("Extras", |ui| {
+                    if ui.button("Options...").clicked() { a.push(Action::Options); ui.close_menu(); }
+                });
                 ui.menu_button("Window", |ui| {
                     for i in 0..self.tabs.len() {
                         let title = self.tabs[i].title();
@@ -2940,7 +3230,7 @@ impl eframe::App for App {
                             .button(format!(
                                 "Offset({}): {}",
                                 offset_letter(self.offset_base),
-                                fmt_offset(*caret, self.offset_base)
+                                fmt_offset_h(*caret, self.offset_base, self.hex_upper)
                             ))
                             .clicked()
                         {
@@ -2953,8 +3243,8 @@ impl eframe::App for App {
                                 if ui
                                     .button(format!(
                                         "Block({letter}): {}-{}",
-                                        fmt_offset(*s, self.offset_base),
-                                        fmt_offset(*e - 1, self.offset_base)
+                                        fmt_offset_h(*s, self.offset_base, self.hex_upper),
+                                        fmt_offset_h(*e - 1, self.offset_base, self.hex_upper)
                                     ))
                                     .clicked()
                                 {
@@ -2964,7 +3254,7 @@ impl eframe::App for App {
                                 if ui
                                     .button(format!(
                                         "Length({letter}): {}",
-                                        fmt_offset(*e - *s, self.offset_base)
+                                        fmt_offset_h(*e - *s, self.offset_base, self.hex_upper)
                                     ))
                                     .clicked()
                                 {
@@ -2998,7 +3288,11 @@ impl eframe::App for App {
                         }
                         if let Some((i, v)) = bookmark {
                             ui.separator();
-                            ui.label(format!("Bookmark {i}: 0x{v:X}"));
+                            ui.label(if self.hex_upper {
+                                format!("Bookmark {i}: 0x{v:X}")
+                            } else {
+                                format!("Bookmark {i}: 0x{v:x}")
+                            });
                         }
                     }
                     None => {
@@ -3015,10 +3309,19 @@ impl eframe::App for App {
 
         // ---- data inspector ---------------------------------------------------
         if self.show_inspector {
-            let rows = self
+            let raw_rows = self
                 .active_tab()
                 .map(|t| inspect(&t.doc, t.caret, self.endian, self.hex_basis))
                 .unwrap_or_default();
+            let rows = apply_inspector_prefs(
+                raw_rows,
+                &self.inspector_hidden.clone(),
+                &self.inspector_order.clone(),
+                &self.inspector_renames.clone(),
+            );
+            if self.inspector_selected >= rows.len() && !rows.is_empty() {
+                self.inspector_selected = rows.len() - 1;
+            }
             let caret_now = self.active_tab().map(|t| t.caret);
             if self.inspector_caret != caret_now {
                 self.inspector_texts.clear();
@@ -3116,6 +3419,7 @@ impl eframe::App for App {
         if self.search_results_open {
             let charset = self.charset;
             let offset_base = self.offset_base;
+            let hex_upper = self.hex_upper;
             let results = self.search_results.clone();
             let excerpts: Vec<(String, String, String, String, String, String)> =
                 match self.active_tab() {
@@ -3148,7 +3452,7 @@ impl eframe::App for App {
                                 let (pre_h, main_h, post_h, pre_t, main_t, post_t) =
                                     &excerpts[idx];
                                 let selected = self.search_row == Some(idx);
-                                let off = ui.selectable_label(selected, fmt_offset(hit, offset_base));
+                                let off = ui.selectable_label(selected, fmt_offset_h(hit, offset_base, hex_upper));
                                 if off.clicked() {
                                     self.search_row = Some(idx);
                                 }
@@ -4155,6 +4459,239 @@ impl App {
             }
         }
 
+        // Options (Extras > Options): edits a draft Settings copy;
+        // OK applies + persists, Cancel/close discards.
+        if self.options_open {
+            if self.options_draft.is_none() {
+                self.options_draft = Some(self.current_settings());
+            }
+            let mut open = true;
+            let mut apply = false;
+            let mut discard = false;
+            egui::Window::new("Options")
+                .open(&mut open)
+                .default_width(700.0)
+                .show(ctx, |ui| {
+                    let Some(draft) = self.options_draft.as_mut() else { return };
+                    ui.horizontal(|ui| {
+                        for (i, label) in ["General", "View", "Format", "Data inspector", "Export"].iter().enumerate() {
+                            if ui.selectable_label(self.options_page == i, *label).clicked() {
+                                self.options_page = i;
+                            }
+                        }
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                        match self.options_page {
+                            0 => {
+                                ui.label("Theme:");
+                                ui.horizontal(|ui| {
+                                    ui.selectable_value(&mut draft.theme, "default".to_string(), "Default");
+                                    ui.selectable_value(&mut draft.theme, "light".to_string(), "Light");
+                                    ui.selectable_value(&mut draft.theme, "dark".to_string(), "Dark");
+                                });
+                                ui.checkbox(&mut draft.open_maximized, "Open maximized (applies at next launch)");
+                                ui.checkbox(&mut draft.parallel_instances, "Allow parallel instances (stored; multiple HHD processes are permitted)");
+                                ui.checkbox(&mut draft.create_backup, "Create backup (.bak) before overwriting a file");
+                                ui.checkbox(&mut draft.ask_on_size_change, "Ask before operations that change the file size");
+                                ui.label("Configuration file:");
+                                ui.horizontal(|ui| {
+                                    ui.selectable_value(&mut draft.config_mode, "preserve".to_string(), "Preserve configuration");
+                                    ui.selectable_value(&mut draft.config_mode, "reset".to_string(), "Reset configuration on exit");
+                                });
+                            }
+                            1 => {
+                                ui.checkbox(&mut draft.adapt_width, "Adapt to window width");
+                                ui.checkbox(&mut draft.show_inspector, "Show data inspector");
+                                ui.horizontal(|ui| {
+                                    ui.label("Bytes per row:");
+                                    ui.add(egui::DragValue::new(&mut draft.bytes_per_row).range(1..=4096));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Byte group size:");
+                                    for v in [1usize, 2, 4, 8, 16] {
+                                        ui.selectable_value(&mut draft.byte_group, v, format!("{v}"));
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Text encoding:");
+                                    egui::ComboBox::from_id_salt("opt_charset")
+                                        .selected_text(draft.charset.label())
+                                        .show_ui(ui, |ui| {
+                                            for cs in TextCharset::ALL {
+                                                ui.selectable_value(&mut draft.charset, cs, cs.label());
+                                            }
+                                        });
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Offset base:");
+                                    ui.selectable_value(&mut draft.offset_base, OffsetBase::Hex, "Hexadecimal");
+                                    ui.selectable_value(&mut draft.offset_base, OffsetBase::Decimal, "Decimal");
+                                    ui.selectable_value(&mut draft.offset_base, OffsetBase::Octal, "Octal");
+                                });
+                                ui.checkbox(&mut draft.hex_upper, "Uppercase hex digits");
+                                ui.horizontal(|ui| {
+                                    ui.label("Visible columns:");
+                                    ui.selectable_value(&mut draft.visible_columns, VisibleColumns::Both, "Hex and text");
+                                    ui.selectable_value(&mut draft.visible_columns, VisibleColumns::HexOnly, "Hex only");
+                                    ui.selectable_value(&mut draft.visible_columns, VisibleColumns::TextOnly, "Text only");
+                                });
+                            }
+                            2 => {
+                                fn color_row(ui: &mut egui::Ui, label: &str, col: &mut [u8; 4], bold: Option<&mut bool>) {
+                                    ui.horizontal(|ui| {
+                                        ui.label(label);
+                                        let mut c = egui::Color32::from_rgba_unmultiplied(col[0], col[1], col[2], col[3]);
+                                        if ui.color_edit_button_srgba(&mut c).changed() {
+                                            *col = [c.r(), c.g(), c.b(), c.a()];
+                                        }
+                                        if let Some(b) = bold {
+                                            ui.checkbox(b, "Bold");
+                                        }
+                                    });
+                                }
+                                color_row(ui, "Offset:", &mut draft.fmt_offset_fg, Some(&mut draft.fmt_offset_bold));
+                                color_row(ui, "Data:", &mut draft.fmt_data_fg, Some(&mut draft.fmt_data_bold));
+                                color_row(ui, "Data (odd bytes):", &mut draft.fmt_data_odd_fg, Some(&mut draft.fmt_data_odd_bold));
+                                color_row(ui, "Modified data:", &mut draft.fmt_modified_fg, Some(&mut draft.fmt_modified_bold));
+                                color_row(ui, "Selection background:", &mut draft.fmt_sel_bg, None);
+                                color_row(ui, "Selection foreground:", &mut draft.fmt_sel_fg, None);
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.label("Font size (0 = automatic):");
+                                    ui.add(egui::DragValue::new(&mut draft.font_size).range(0.0..=32.0).speed(0.5));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Font family name (info):");
+                                    ui.add(egui::TextEdit::singleline(&mut draft.font_family).desired_width(220.0));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Font file (TTF/OTF, optional):");
+                                    ui.add(egui::TextEdit::singleline(&mut draft.font_path).desired_width(300.0));
+                                    if ui.button("...").clicked() {
+                                        if let Some(p) = rfd::FileDialog::new()
+                                            .set_title("Font file")
+                                            .add_filter("Font", &["ttf", "otf"])
+                                            .pick_file()
+                                        {
+                                            draft.font_path = p.display().to_string();
+                                        }
+                                    }
+                                });
+                                ui.label("Leave the font file empty to use the built-in monospace font.");
+                            }
+                            3 => {
+                                let labels = inspector_type_labels();
+                                // Effective order: saved order first, then the rest canonically.
+                                let mut effective: Vec<String> = draft
+                                    .inspector_order
+                                    .iter()
+                                    .filter(|l| labels.contains(l))
+                                    .cloned()
+                                    .collect();
+                                for l in &labels {
+                                    if !effective.contains(l) {
+                                        effective.push(l.clone());
+                                    }
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.label("Visible");
+                                    ui.label("Type");
+                                    ui.label("Display name");
+                                    ui.label("Order");
+                                });
+                                ui.separator();
+                                let mut swap: Option<(usize, usize)> = None;
+                                for (i, label) in effective.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        let mut visible = !draft.inspector_hidden.iter().any(|h| h == label);
+                                        if ui.checkbox(&mut visible, "").changed() {
+                                            if visible {
+                                                draft.inspector_hidden.retain(|h| h != label);
+                                            } else if !draft.inspector_hidden.contains(label) {
+                                                draft.inspector_hidden.push(label.clone());
+                                            }
+                                        }
+                                        ui.label(label.as_str());
+                                        let ridx = match draft.inspector_renames.iter().position(|(k, _)| k == label) {
+                                            Some(p) => p,
+                                            None => {
+                                                draft.inspector_renames.push((label.clone(), String::new()));
+                                                draft.inspector_renames.len() - 1
+                                            }
+                                        };
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut draft.inspector_renames[ridx].1)
+                                                .desired_width(150.0)
+                                                .hint_text("default name"),
+                                        );
+                                        if ui.small_button("Up").clicked() && i > 0 {
+                                            swap = Some((i, i - 1));
+                                        }
+                                        if ui.small_button("Down").clicked() && i + 1 < effective.len() {
+                                            swap = Some((i, i + 1));
+                                        }
+                                    });
+                                }
+                                if let Some((a, b)) = swap {
+                                    effective.swap(a, b);
+                                    draft.inspector_order = effective.clone();
+                                }
+                                if ui.button("Reset data inspector").clicked() {
+                                    draft.inspector_hidden.clear();
+                                    draft.inspector_order.clear();
+                                    draft.inspector_renames.clear();
+                                }
+                            }
+                            _ => {
+                                ui.horizontal(|ui| {
+                                    ui.label("Intel HEX bytes per line:");
+                                    ui.add(egui::DragValue::new(&mut draft.export_intel_bpl).range(1..=255));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Motorola S-Record bytes per line:");
+                                    ui.add(egui::DragValue::new(&mut draft.export_srecord_bpl).range(1..=250));
+                                });
+                                ui.checkbox(&mut draft.export_src_chars_mode, "Limit C-array export by characters per line (otherwise by bytes)");
+                                ui.horizontal(|ui| {
+                                    ui.label("C export characters per line:");
+                                    ui.add_enabled(
+                                        draft.export_src_chars_mode,
+                                        egui::DragValue::new(&mut draft.export_src_chars).range(6..=100_000).speed(4.0),
+                                    );
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("C export bytes per line:");
+                                    ui.add_enabled(
+                                        !draft.export_src_chars_mode,
+                                        egui::DragValue::new(&mut draft.export_src_bytes).range(1..=4096),
+                                    );
+                                });
+                            }
+                        }
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("OK").clicked() {
+                            apply = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            discard = true;
+                        }
+                    });
+                });
+            if apply {
+                if let Some(d) = self.options_draft.take() {
+                    self.apply_settings(&d);
+                    self.save_settings();
+                }
+                self.options_open = false;
+            } else if discard || !open {
+                self.options_draft = None;
+                self.options_open = false;
+            }
+        }
+
         // Error
         if let Some(err) = self.error_text.clone() {
             let mut open = true;
@@ -4763,5 +5300,77 @@ mod tests {
         app.request_close_tab(0);
         // modified? docs are unmodified in memory; close proceeds directly
         assert!(app.compare.is_none() || app.tabs.len() == 1);
+    }
+
+    #[test]
+    fn inspector_prefs_hide_reorder_rename() {
+        let doc = HexDocument::from_memory(vec![1, 2, 3, 4]);
+        let rows = inspect(&doc, 0, Endian::Little, false);
+        let labels: Vec<String> = rows.iter().map(|r| r.label.clone()).collect();
+        assert!(labels.contains(&"GUID".to_string()));
+        let mut prefs = apply_inspector_prefs(
+            rows.clone(),
+            &["GUID".to_string()],
+            &["UInt32".to_string(), "Int8".to_string()],
+            &[("Int8".to_string(), "Byte".to_string())],
+        );
+        assert!(!prefs.iter().any(|r| r.label == "GUID"));
+        assert_eq!(prefs[0].label, "UInt32");
+        assert_eq!(prefs[1].label, "Byte");
+        // empty rename keeps the canonical label
+        prefs = apply_inspector_prefs(rows, &[], &[], &[("Int8".to_string(), String::new())]);
+        assert!(prefs.iter().any(|r| r.label == "Int8"));
+    }
+
+    #[test]
+    fn offset_hex_case_and_export_line_lengths() {
+        assert_eq!(fmt_offset_h(0x2A, OffsetBase::Hex, true), "2A");
+        assert_eq!(fmt_offset_h(0x2A, OffsetBase::Hex, false), "2a");
+        assert_eq!(fmt_offset(0x2A, OffsetBase::Hex), "2A");
+        assert_eq!(fmt_offset_h(42, OffsetBase::Decimal, false), "42");
+        assert_eq!(src_bytes_per_line(true, 80, 16), 13);
+        assert_eq!(src_bytes_per_line(true, 3, 16), 1);
+        assert_eq!(src_bytes_per_line(false, 80, 16), 16);
+    }
+
+    #[test]
+    fn options_draft_apply_roundtrip() {
+        let mut app = app_with(&[1, 2, 3]);
+        // isolate from machine settings loaded by App::new
+        app.hex_upper = true;
+        app.theme = "default".into();
+        app.export_intel_bpl = 32;
+        app.open_options();
+        assert!(app.options_open && app.options_draft.is_some());
+        {
+            let d = app.options_draft.as_mut().unwrap();
+            d.hex_upper = false;
+            d.theme = "dark".into();
+            d.export_intel_bpl = 7;
+            d.inspector_hidden = vec!["GUID".into()];
+        }
+        // Cancel discards: live state untouched
+        app.options_draft = None;
+        app.options_open = false;
+        assert!(app.hex_upper);
+        assert_eq!(app.theme, "default");
+        // OK path: apply draft then read back via current_settings
+        app.open_options();
+        {
+            let d = app.options_draft.as_mut().unwrap();
+            d.hex_upper = false;
+            d.theme = "dark".into();
+            d.export_intel_bpl = 7;
+            d.inspector_hidden = vec!["GUID".into()];
+        }
+        let d = app.options_draft.take().unwrap();
+        app.apply_settings(&d);
+        assert!(!app.hex_upper);
+        assert_eq!(app.theme, "dark");
+        let back = app.current_settings();
+        assert!(!back.hex_upper);
+        assert_eq!(back.export_intel_bpl, 7);
+        assert_eq!(back.inspector_hidden, vec!["GUID".to_string()]);
+        app.options_open = false;
     }
 }

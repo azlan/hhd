@@ -159,6 +159,25 @@ fn word_range_at(doc: &hhd_core::document::HexDocument, off: u64, charset: hhd_c
     (start, end)
 }
 
+/// Text draw honouring the Format-page Bold attribute (egui fonts carry
+/// no weight, so bold is a slight horizontal double-strike).
+#[allow(clippy::too_many_arguments)]
+fn draw_text(
+    painter: &egui::Painter,
+    pos: Pos2,
+    align: Align2,
+    text: impl Into<String>,
+    font: FontId,
+    color: Color32,
+    bold: bool,
+) {
+    let text = text.into();
+    painter.text(pos, align, text.clone(), font.clone(), color);
+    if bold {
+        painter.text(pos + egui::vec2(0.6, 0.0), align, text, font, color);
+    }
+}
+
 /// Dashed rectangle outline (HxD's ghost caret style).
 fn dashed_rect(painter: &egui::Painter, rect: Rect, color: Color32) {
     let stroke = Stroke::new(1.0_f32, color);
@@ -203,7 +222,7 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
     // chrome painting
     painter.rect_filled(rect, 0.0, Color32::WHITE);
 
-    let font = FontId::monospace(15.0);
+    let font = app.mono_font();
     let row_h = (font.size * 1.45).max(18.0);
     let char_galley = painter.layout_no_wrap("0".to_string(), font.clone(), Color32::BLACK);
     let char_w = char_galley.size().x.max(1.0).min(20.0).max(4.0);
@@ -215,6 +234,19 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
     let byte_group = app.byte_group.max(1);
     let offset_base = app.offset_base;
     let insp_highlight = app.inspector_highlight;
+    // Format-page element colours/bold + View hex case (Options dialog).
+    let rgba = |c: [u8; 4]| Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
+    let offset_color = rgba(app.fmt_offset_fg);
+    let data_color = rgba(app.fmt_data_fg);
+    let odd_color = rgba(app.fmt_data_odd_fg);
+    let modified_color = rgba(app.fmt_modified_fg);
+    let sel_bg = rgba(app.fmt_sel_bg);
+    let sel_fg = rgba(app.fmt_sel_fg);
+    let offset_bold = app.fmt_offset_bold;
+    let data_bold = app.fmt_data_bold;
+    let odd_bold = app.fmt_data_odd_bold;
+    let modified_bold = app.fmt_modified_bold;
+    let hex_upper = app.hex_upper;
     let show_hex = matches!(visible, VisibleColumns::Both | VisibleColumns::HexOnly);
     let show_text = matches!(visible, VisibleColumns::Both | VisibleColumns::TextOnly);
 
@@ -401,12 +433,14 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
 
     // header row
     let header_y = rect.min.y;
-    painter.text(
+    draw_text(
+        &painter,
         Pos2::new(rect.min.x + marker_w, header_y + 2.0),
         Align2::LEFT_TOP,
         format!("Offset({})", offset_letter(offset_base)),
         font.clone(),
-        Color32::from_rgb(0, 0, 180),
+        offset_color,
+        offset_bold,
     );
     if show_hex {
         for c in 0..bpr {
@@ -414,22 +448,26 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
                 continue;
             }
             let x = hex_x + (col_char_start(c, byte_group) - hs_chars) * char_w;
-            painter.text(
+            draw_text(
+                &painter,
                 Pos2::new(x, header_y + 2.0),
                 Align2::LEFT_TOP,
-                format!("{c:02X}"),
+                if hex_upper { format!("{c:02X}") } else { format!("{c:02x}") },
                 font.clone(),
-                Color32::from_rgb(0, 0, 180),
+                offset_color,
+                offset_bold,
             );
         }
     }
     if show_text {
-        painter.text(
+        draw_text(
+            &painter,
             Pos2::new(text_origin - hscroll as f32 * char_w, header_y + 2.0),
             Align2::LEFT_TOP,
             "Decoded text",
             font.clone(),
-            Color32::from_rgb(0, 0, 180),
+            offset_color,
+            offset_bold,
         );
     }
     painter.line_segment(
@@ -446,7 +484,7 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
     let nibble_pos = tab.nibble_pos;
     let column = tab.column;
 
-    let sel_color_active = Color32::from_rgb(66, 140, 255);
+    let sel_color_active = sel_bg;
     let sel_color_idle = Color32::from_rgb(190, 210, 240);
     let band_color = Color32::from_rgb(244, 244, 244);
 
@@ -477,16 +515,24 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
         // offset column
         if row_off < doc_len || (doc_len == 0 && r == 0) {
             let off_text = match offset_base {
-                OffsetBase::Hex => format!("{row_off:0offset_digits$X}"),
+                OffsetBase::Hex => {
+                    if hex_upper {
+                        format!("{row_off:0offset_digits$X}")
+                    } else {
+                        format!("{row_off:0offset_digits$x}")
+                    }
+                }
                 OffsetBase::Decimal => format!("{row_off:0offset_digits$}"),
                 OffsetBase::Octal => format!("{row_off:0offset_digits$o}"),
             };
-            painter.text(
+            draw_text(
+                &painter,
                 Pos2::new(rect.min.x + marker_w, y + 2.0),
                 Align2::LEFT_TOP,
                 off_text,
                 font.clone(),
-                Color32::from_rgb(0, 0, 180),
+                offset_color,
+                offset_bold,
             );
         }
         for c in 0..bpr {
@@ -525,29 +571,35 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
             }
 
             let Some(info) = info else { continue };
-            let text_color = if info.modified {
-                Color32::from_rgb(200, 0, 0)
+            let (text_color, cell_bold) = if info.modified {
+                (modified_color, modified_bold)
             } else if info.undefined {
-                Color32::from_rgb(140, 140, 140)
+                (Color32::from_rgb(140, 140, 140), false)
+            } else if c % 2 == 1 {
+                (odd_color, odd_bold)
             } else {
-                Color32::BLACK
+                (data_color, data_bold)
             };
             if show_hex {
                 let hex_str = if info.undefined {
                     "--".to_string()
-                } else {
+                } else if hex_upper {
                     format!("{:02X}", info.value)
+                } else {
+                    format!("{:02x}", info.value)
                 };
-                painter.text(
+                draw_text(
+                    &painter,
                     Pos2::new(cell_x, y + 2.0),
                     Align2::LEFT_TOP,
                     hex_str,
                     font.clone(),
                     if selected && column == Column::Hex {
-                        Color32::WHITE
+                        sel_fg
                     } else {
                         text_color
                     },
+                    cell_bold && !(selected && column == Column::Hex),
                 );
             }
             if show_text {
@@ -556,16 +608,18 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
                 } else {
                     display_char(info.value, charset)
                 };
-                painter.text(
+                draw_text(
+                    &painter,
                     Pos2::new(text_origin + (c as i64 - hscroll) as f32 * char_w, y + 2.0),
                     Align2::LEFT_TOP,
                     ch.to_string(),
                     font.clone(),
                     if selected && column == Column::Text {
-                        Color32::WHITE
+                        sel_fg
                     } else {
                         text_color
                     },
+                    cell_bold && !(selected && column == Column::Text),
                 );
             }
             if off == caret {

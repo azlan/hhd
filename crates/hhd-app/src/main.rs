@@ -20,15 +20,26 @@ fn main() -> eframe::Result<()> {
         .filter(|p| p.is_file())
         .collect();
 
+    // Options > General "open maximized" (default off: at 200% scaling a
+    // maximized surface is the full monitor in physical pixels).
+    let open_maximized = settings::load_settings(&settings::settings_path()).open_maximized;
+
+    let viewport = egui::ViewportBuilder::default()
+        // Fixed logical size (not maximized by default): at 200% display
+        // scaling a maximized surface is the full monitor in physical
+        // pixels and egui/winit surface sizing is easier to reason about
+        // with an explicit logical size that fits common screens.
+        .with_inner_size([1100.0, 650.0])
+        .with_min_inner_size([700.0, 440.0])
+        .with_title("HHD Hex Editor");
+    let viewport = if open_maximized {
+        viewport.with_maximized(true)
+    } else {
+        viewport
+    };
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            // Fixed logical size (not maximized): at 200% display scaling a
-            // maximized surface is the full monitor in physical pixels and
-            // egui/winit surface sizing is easier to reason about with an
-            // explicit logical size that fits common screens.
-            .with_inner_size([1100.0, 650.0])
-            .with_min_inner_size([700.0, 440.0])
-            .with_title("HHD Hex Editor"),
+        viewport,
         ..Default::default()
     };
 

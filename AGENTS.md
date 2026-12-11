@@ -165,11 +165,13 @@ radios (All/Forward/Backward), UTF-16LE text encoding option,
 case-insensitive default, Search-all results dock (Ctrl+Alt+S).
 Selection follows HxD's caret-position model (end-exclusive:
 extending onto a fresh byte at nibble 0 excludes it).
-Probed in HxD but **not yet implemented** (next batches): Options
-dialog, File tools (Split/Concatenate/Shredder), disk/RAM editors,
-compare (Ctrl+K, F6), printing (Ctrl+P), ETL import, Mac/EBCDIC
-charset tables, Replace dialog split from Find (ours is combined;
-Replace disabled on Integer/Float tabs).
+Also implemented since: separate Replace dialog (prompt-on-replace),
+File tools (Split/Concatenate/Shredder) + best-effort ETL import,
+full DOS/Mac/EBCDIC charset tables, data comparison (Ctrl+K, F6),
+printing (Ctrl+P, Win32 PrintDlg+GDI), and the Options dialog
+(Extras > Options, Ctrl+Alt+O: General/View/Format/Data-inspector/
+Export pages editing a draft Settings copy, persisted to hhd.jsonc).
+Remaining known gap vs HxD: disk/RAM editors (out of scope).
 Known approximations: adapt-width formula includes text column width
 (HxD appears to overflow text under the inspector at 44 cols); Goto
 "end (backwards)" = `len - magnitude` (HxD probe read 21 less than that

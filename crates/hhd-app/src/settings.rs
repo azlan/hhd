@@ -23,6 +23,33 @@ pub struct Settings {
     pub visible_columns: VisibleColumns,
     pub byte_group: usize,
     pub recent_files: Vec<PathBuf>,
+    pub hex_upper: bool,
+    pub create_backup: bool,
+    pub open_maximized: bool,
+    pub parallel_instances: bool,
+    pub config_mode: String,
+    pub theme: String,
+    pub font_family: String,
+    pub font_size: f32,
+    pub font_path: String,
+    pub fmt_offset_fg: [u8; 4],
+    pub fmt_data_fg: [u8; 4],
+    pub fmt_data_odd_fg: [u8; 4],
+    pub fmt_modified_fg: [u8; 4],
+    pub fmt_sel_bg: [u8; 4],
+    pub fmt_sel_fg: [u8; 4],
+    pub fmt_offset_bold: bool,
+    pub fmt_data_bold: bool,
+    pub fmt_data_odd_bold: bool,
+    pub fmt_modified_bold: bool,
+    pub inspector_hidden: Vec<String>,
+    pub inspector_order: Vec<String>,
+    pub inspector_renames: Vec<(String, String)>,
+    pub export_intel_bpl: usize,
+    pub export_srecord_bpl: usize,
+    pub export_src_chars_mode: bool,
+    pub export_src_chars: usize,
+    pub export_src_bytes: usize,
 }
 
 impl Default for Settings {
@@ -37,6 +64,33 @@ impl Default for Settings {
             visible_columns: VisibleColumns::Both,
             byte_group: 1,
             recent_files: Vec::new(),
+            hex_upper: true,
+            create_backup: true,
+            open_maximized: false,
+            parallel_instances: false,
+            config_mode: "preserve".into(),
+            theme: "default".into(),
+            font_family: String::new(),
+            font_size: 0.0,
+            font_path: String::new(),
+            fmt_offset_fg: [0, 0, 180, 255],
+            fmt_data_fg: [0, 0, 0, 255],
+            fmt_data_odd_fg: [0, 0, 0, 255],
+            fmt_modified_fg: [200, 0, 0, 255],
+            fmt_sel_bg: [66, 140, 255, 255],
+            fmt_sel_fg: [255, 255, 255, 255],
+            fmt_offset_bold: false,
+            fmt_data_bold: false,
+            fmt_data_odd_bold: false,
+            fmt_modified_bold: false,
+            inspector_hidden: Vec::new(),
+            inspector_order: Vec::new(),
+            inspector_renames: Vec::new(),
+            export_intel_bpl: 32,
+            export_srecord_bpl: 32,
+            export_src_chars_mode: true,
+            export_src_chars: 80,
+            export_src_bytes: 16,
         }
     }
 }
@@ -127,6 +181,33 @@ fn settings_to_json(s: &Settings) -> serde_json::Value {
         },
         "byte_group": s.byte_group,
         "recent_files": s.recent_files.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+        "hex_upper_case": s.hex_upper,
+        "create_backups": s.create_backup,
+        "open_maximized": s.open_maximized,
+        "parallel_instances": s.parallel_instances,
+        "config_mode": s.config_mode,
+        "theme": s.theme,
+        "font_family": s.font_family,
+        "font_size": s.font_size,
+        "font_path": s.font_path,
+        "fmt_offset_fg": s.fmt_offset_fg,
+        "fmt_data_fg": s.fmt_data_fg,
+        "fmt_data_odd_fg": s.fmt_data_odd_fg,
+        "fmt_modified_fg": s.fmt_modified_fg,
+        "fmt_sel_bg": s.fmt_sel_bg,
+        "fmt_sel_fg": s.fmt_sel_fg,
+        "fmt_offset_bold": s.fmt_offset_bold,
+        "fmt_data_bold": s.fmt_data_bold,
+        "fmt_data_odd_bold": s.fmt_data_odd_bold,
+        "fmt_modified_bold": s.fmt_modified_bold,
+        "inspector_hidden": s.inspector_hidden,
+        "inspector_order": s.inspector_order,
+        "inspector_renames": s.inspector_renames.iter().cloned().collect::<std::collections::HashMap<_, _>>(),
+        "export_intel_bytes_per_line": s.export_intel_bpl,
+        "export_srecord_bytes_per_line": s.export_srecord_bpl,
+        "export_src_chars_mode": s.export_src_chars_mode,
+        "export_src_chars_per_line": s.export_src_chars,
+        "export_src_bytes_per_line": s.export_src_bytes,
     })
 }
 
@@ -179,6 +260,78 @@ fn settings_from_json(v: &serde_json::Value) -> Settings {
             .take(10)
             .collect();
     }
+    // Options-dialog keys (added later; missing keys keep defaults).
+    let bool_key = |k: &str, dst: &mut bool| {
+        if let Some(b) = get(k).and_then(|x| x.as_bool()) {
+            *dst = b;
+        }
+    };
+    bool_key("hex_upper_case", &mut s.hex_upper);
+    bool_key("create_backups", &mut s.create_backup);
+    bool_key("open_maximized", &mut s.open_maximized);
+    bool_key("parallel_instances", &mut s.parallel_instances);
+    bool_key("fmt_offset_bold", &mut s.fmt_offset_bold);
+    bool_key("fmt_data_bold", &mut s.fmt_data_bold);
+    bool_key("fmt_data_odd_bold", &mut s.fmt_data_odd_bold);
+    bool_key("fmt_modified_bold", &mut s.fmt_modified_bold);
+    bool_key("export_src_chars_mode", &mut s.export_src_chars_mode);
+    if let Some(t) = get("config_mode").and_then(|x| x.as_str()) {
+        s.config_mode = t.to_string();
+    }
+    if let Some(t) = get("theme").and_then(|x| x.as_str()) {
+        s.theme = t.to_string();
+    }
+    if let Some(t) = get("font_family").and_then(|x| x.as_str()) {
+        s.font_family = t.to_string();
+    }
+    if let Some(t) = get("font_path").and_then(|x| x.as_str()) {
+        s.font_path = t.to_string();
+    }
+    if let Some(n) = get("font_size").and_then(|x| x.as_f64()) {
+        if (0.0..=72.0).contains(&n) {
+            s.font_size = n as f32;
+        }
+    }
+    let color_key = |k: &str, dst: &mut [u8; 4]| {
+        if let Some(arr) = get(k).and_then(|x| x.as_array()) {
+            if arr.len() == 4 {
+                for (i, v) in arr.iter().enumerate() {
+                    if let Some(n) = v.as_u64().filter(|&n| n <= 255) {
+                        dst[i] = n as u8;
+                    }
+                }
+            }
+        }
+    };
+    color_key("fmt_offset_fg", &mut s.fmt_offset_fg);
+    color_key("fmt_data_fg", &mut s.fmt_data_fg);
+    color_key("fmt_data_odd_fg", &mut s.fmt_data_odd_fg);
+    color_key("fmt_modified_fg", &mut s.fmt_modified_fg);
+    color_key("fmt_sel_bg", &mut s.fmt_sel_bg);
+    color_key("fmt_sel_fg", &mut s.fmt_sel_fg);
+    if let Some(arr) = get("inspector_hidden").and_then(|x| x.as_array()) {
+        s.inspector_hidden = arr.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+    }
+    if let Some(arr) = get("inspector_order").and_then(|x| x.as_array()) {
+        s.inspector_order = arr.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+    }
+    if let Some(obj) = get("inspector_renames").and_then(|x| x.as_object()) {
+        s.inspector_renames = obj
+            .iter()
+            .filter_map(|(k, v)| v.as_str().map(|name| (k.clone(), name.to_string())))
+            .collect();
+    }
+    let usize_key = |k: &str, dst: &mut usize, lo: u64, hi: u64| {
+        if let Some(n) = get(k).and_then(|x| x.as_u64()) {
+            if (lo..=hi).contains(&n) {
+                *dst = n as usize;
+            }
+        }
+    };
+    usize_key("export_intel_bytes_per_line", &mut s.export_intel_bpl, 1, 255);
+    usize_key("export_srecord_bytes_per_line", &mut s.export_srecord_bpl, 1, 250);
+    usize_key("export_src_chars_per_line", &mut s.export_src_chars, 1, 100_000);
+    usize_key("export_src_bytes_per_line", &mut s.export_src_bytes, 1, 4096);
     s
 }
 
@@ -270,6 +423,43 @@ mod tests {
         assert!(text.contains("// HHD settings"));
         let loaded = load_settings(&path);
         assert_eq!(loaded, s);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn options_keys_roundtrip() {
+        let dir = std::env::temp_dir().join("hhd-settings-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("options.jsonc");
+        let _ = std::fs::remove_file(&path);
+        let mut s = Settings::default();
+        s.hex_upper = false;
+        s.create_backup = false;
+        s.open_maximized = true;
+        s.parallel_instances = true;
+        s.config_mode = "reset".into();
+        s.theme = "dark".into();
+        s.font_family = "Consolas".into();
+        s.font_size = 18.0;
+        s.font_path = r"C:\fonts\Hack.ttf".into();
+        s.fmt_offset_fg = [1, 2, 3, 255];
+        s.fmt_data_fg = [10, 20, 30, 255];
+        s.fmt_data_odd_fg = [40, 50, 60, 255];
+        s.fmt_modified_fg = [70, 80, 90, 255];
+        s.fmt_sel_bg = [100, 110, 120, 255];
+        s.fmt_sel_fg = [130, 140, 150, 255];
+        s.fmt_offset_bold = true;
+        s.fmt_modified_bold = true;
+        s.inspector_hidden = vec!["GUID".into()];
+        s.inspector_order = vec!["UInt32".into(), "Int8".into()];
+        s.inspector_renames = vec![("Int8".into(), "Byte".into())];
+        s.export_intel_bpl = 16;
+        s.export_srecord_bpl = 24;
+        s.export_src_chars_mode = false;
+        s.export_src_chars = 120;
+        s.export_src_bytes = 24;
+        save_settings_to(&path, &s).unwrap();
+        assert_eq!(load_settings(&path), s);
         let _ = std::fs::remove_file(&path);
     }
 
