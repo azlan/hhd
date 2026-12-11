@@ -1569,6 +1569,8 @@ dependencies = [
  "cairo-rs",
  "hhd-core",
  "libc",
+ "rfd",
+ "serde_json",
  "wayland-client",
  "wayland-protocols",
  "xkbcommon",
