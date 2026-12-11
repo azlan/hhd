@@ -486,7 +486,6 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
 
     let sel_color_active = sel_bg;
     let sel_color_idle = Color32::from_rgb(190, 210, 240);
-    let band_color = Color32::from_rgb(244, 244, 244);
 
     let mut caret_hex_rect: Option<Rect> = None;
     let mut caret_text_rect: Option<Rect> = None;
@@ -543,16 +542,6 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
             let cell_rect = Rect::from_min_size(Pos2::new(cell_x, y), egui::vec2(cell_w, row_h));
             let text_cell_rect =
                 Rect::from_min_size(Pos2::new(text_origin + (c as i64 - hscroll) as f32 * char_w, y), egui::vec2(char_w, row_h));
-
-            // alternating 8-byte column bands
-            if (c / 8) % 2 == 1 {
-                if show_hex {
-                    painter.rect_filled(cell_rect, 0.0, band_color);
-                }
-                if show_text {
-                    painter.rect_filled(text_cell_rect, 0.0, band_color);
-                }
-            }
 
             let selected = selection
                 .map(|(s, e)| off >= s && off < e)
