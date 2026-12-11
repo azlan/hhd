@@ -200,6 +200,24 @@ pub fn ctx_menu_state(
     }
 }
 
+/// HxD hex-column copy format: `11 22 33 FF` -- uppercase/lowercase
+/// follows the hex-case option, single line, no trailing space.
+pub fn format_copy_hex(data: &[u8], upper: bool) -> String {
+    if upper {
+        data.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")
+    } else {
+        data.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// HxD text-column copy format: the decoded characters as-is
+/// (control characters raw, no row breaks inserted).
+pub fn format_copy_text(data: &[u8], charset: TextCharset) -> String {
+    data.iter()
+        .map(|&b| hhd_core::encoding::decode_char(b, charset))
+        .collect()
+}
+
 /// Whether the system clipboard currently holds (non-empty) text --
 /// HxD enables both Paste items for any text, hex or plain.
 pub(crate) fn clipboard_has_text() -> bool {
@@ -693,6 +711,7 @@ pub struct App {
 
     pub about_open: bool,
     pub error_text: Option<String>,
+    pub warning_text: Option<String>,
     pub confirm: Option<ConfirmKind>,
 
     // data inspector editing
@@ -865,6 +884,7 @@ impl App {
             stats_rx: None,
             about_open: false,
             error_text: None,
+            warning_text: None,
             confirm: None,
             inspector_texts: HashMap::new(),
             inspector_caret: None,
@@ -1593,24 +1613,46 @@ impl App {
 
     fn copy_selection(&mut self, ctx: &egui::Context, as_hex_dump: bool) {
         let Some(tab) = self.active_tab() else { return };
-        let (s, e) = match tab.selection_range() {
-            Some(r) => r,
-            None => (tab.caret, (tab.caret + 1).min(tab.doc.len())),
-        };
+        // HxD: copy acts on the selection only -- with no selection the
+        // clipboard is left untouched (the caret byte is NOT copied).
+        let Some((s, e)) = tab.selection_range() else { return };
         if s >= e {
             return;
         }
         let data = tab.doc.read_range(s, e - s).unwrap_or_default();
+        // HxD: copy format follows the active column -- hex column
+        // copies `11 22 33 FF`, text column copies the decoded text.
         let text = if as_hex_dump {
             format_hex_dump(&data, s, self.bytes_per_row)
+        } else if tab.column == Column::Hex {
+            format_copy_hex(&data, self.hex_upper)
         } else {
-            data.iter()
-                .map(|&b| hhd_core::encoding::decode_char(b, self.charset))
-                .collect::<String>()
+            format_copy_text(&data, self.charset)
         };
-        ctx.copy_text(text.clone());
+        // HxD text-copy NUL filtering: NUL chars in the copied text are
+        // replaced by U+FFFD on the system clipboard, with a warning.
+        let warn_nul = !as_hex_dump
+            && tab.column == Column::Text
+            && data.contains(&0)
+            && text.contains('\0');
+        let clip_text = if warn_nul {
+            text.replace('\0', "\u{FFFD}")
+        } else {
+            text
+        };
+        ctx.copy_text(clip_text.clone());
         if let Ok(mut cb) = arboard::Clipboard::new() {
-            let _ = cb.set_text(text);
+            let _ = cb.set_text(clip_text);
+        }
+        if warn_nul {
+            self.warning_text = Some(
+                "The text copied to the clipboard was filtered. It contained null \
+                 characters (00h), which are interpreted in Windows' clipboard as \
+                 text termination, and therefore they were replaced by \u{FFFD}.\n\n\
+                 This limitation only affects exchange with other applications, \
+                 internally HxD uses its own clipboard that never filters."
+                    .into(),
+            );
         }
         self.status_message = format!("Copied {} byte(s)", e - s);
     }
@@ -2662,6 +2704,34 @@ impl App {
             }
         }
         use egui::{Key, Modifiers};
+        // egui-winit translates Ctrl+C/X/V into semantic Copy/Cut/Paste
+        // events (no Key event is emitted), so the consume() branches
+        // below never see them. Handle the semantic events here --
+        // the focus guard above already let text fields keep theirs.
+        let (ev_copy, ev_cut, ev_paste) = ctx.input(|i| {
+            let (mut c, mut x, mut v) = (false, false, false);
+            for ev in &i.events {
+                match ev {
+                    egui::Event::Copy => c = true,
+                    egui::Event::Cut => x = true,
+                    egui::Event::Paste(_) => v = true,
+                    _ => {}
+                }
+            }
+            (c, x, v)
+        });
+        if ev_copy {
+            self.copy_selection(ctx, false);
+            return;
+        }
+        if ev_cut {
+            self.handle_action(ctx, Action::Cut);
+            return;
+        }
+        if ev_paste {
+            self.paste(true);
+            return;
+        }
         let ctrl_shift = Modifiers {
             ctrl: true,
             shift: true,
@@ -4889,6 +4959,24 @@ impl App {
             }
         }
 
+        // Warning (e.g. clipboard NUL filtering on text copy)
+        if let Some(warn) = self.warning_text.clone() {
+            let mut open = true;
+            egui::Window::new("Warning")
+                .open(&mut open)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.set_max_width(430.0);
+                    ui.label(warn);
+                    if ui.button("OK").clicked() {
+                        self.warning_text = None;
+                    }
+                });
+            if !open {
+                self.warning_text = None;
+            }
+        }
+
         // Confirm close / quit
         if let Some(kind) = self.confirm {
             let mut open = true;
@@ -5506,6 +5594,47 @@ mod tests {
         app.request_close_tab(0);
         // modified? docs are unmodified in memory; close proceeds directly
         assert!(app.compare.is_none() || app.tabs.len() == 1);
+    }
+
+    #[test]
+    fn copy_format_by_column() {
+        assert_eq!(format_copy_hex(&[0xAB, 0x00, 0xFF], true), "AB 00 FF");
+        assert_eq!(format_copy_hex(&[0xAB], false), "ab");
+        assert_eq!(format_copy_hex(&[], true), "");
+        // Text copy: decoded chars raw, controls included as-is.
+        assert_eq!(
+            format_copy_text(&[0x41, 0x01, 0x80], TextCharset::WindowsAnsi),
+            "A\u{1}\u{20AC}"
+        );
+    }
+
+    #[test]
+    fn copy_selection_uses_active_column_and_skips_no_selection() {
+        // Clipboard payload is covered by the format_* unit tests; here
+        // we assert routing side-effects (status / NUL warning) only --
+        // ctx.copy_text retains nothing outside a running egui pass.
+        let ctx = egui::Context::default();
+        let mut app = app_with(&[0xAB, 0xCD, 0x00, 0x41]);
+        // No selection: HxD leaves the clipboard untouched (no caret copy).
+        app.copy_selection(&ctx, false);
+        assert!(app.status_message.is_empty());
+        assert!(app.warning_text.is_none());
+        // Hex column copy of 2 bytes: no warning even though data has
+        // no NUL in range; status reports the byte count.
+        app.tabs[0].select_range(0, 2);
+        app.copy_selection(&ctx, false);
+        assert_eq!(app.status_message, "Copied 2 byte(s)");
+        assert!(app.warning_text.is_none());
+        // Text column including a NUL byte: warning dialog is raised.
+        app.tabs[0].column = Column::Text;
+        app.tabs[0].select_range(0, 4);
+        app.copy_selection(&ctx, false);
+        assert!(app.warning_text.is_some());
+        // Text column without NUL: no warning.
+        app.warning_text = None;
+        app.tabs[0].select_range(3, 4);
+        app.copy_selection(&ctx, false);
+        assert!(app.warning_text.is_none());
     }
 
     #[test]
