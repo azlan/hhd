@@ -172,6 +172,22 @@ printing (Ctrl+P, Win32 PrintDlg+GDI), and the Options dialog
 (Extras > Options, Ctrl+Alt+O: General/View/Format/Data-inspector/
 Export pages editing a draft Settings copy, persisted to hhd.jsonc).
 Remaining known gap vs HxD: disk/RAM editors (out of scope).
+
+**Linux port (planned, not yet done — assessed straightforward):**
+`hhd-core` is already portable (the `FILE_SHARE_*` cfg in
+`FileSource::open` is Windows-gated; `hhd-cli` should build unchanged);
+`hhd-app` eframe/winit targets Wayland/X11 from the same code and
+`windows_subsystem` is a no-op off Windows; settings paths already use
+`$XDG_CONFIG_HOME/hhd/`; `rfd` dialogs use xdg-desktop-portal. Remaining
+work: (1) system dev libs to build eframe on Linux (xkbcommon/Wayland/X11
+pkg-config); (2) printing — `print.rs` is Win32 PrintDlg+GDI, non-Windows
+compiles to an "unsupported" stub; CUPS parity is deferrable;
+(3) clipboard on pure Wayland (arboard is X11-first; may need
+wl-clipboard helpers) — test on a real compositor; (4) target-gate the
+`winresource` build-dep to Windows, plus optional `.desktop` file +
+hicolor icon for packaging. Sequence: Linux CI job (`cargo test` +
+`cargo build`, headless) → fix cfg compile errors → Wayland desktop
+smoke test → optional CUPS/packaging.
 Known approximations: adapt-width formula includes text column width
 (HxD appears to overflow text under the inspector at 44 cols); Goto
 "end (backwards)" = `len - magnitude` (HxD probe read 21 less than that

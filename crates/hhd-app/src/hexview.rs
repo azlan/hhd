@@ -689,7 +689,7 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
                 }
             } else {
                 let shrink = Rect::from_min_size(
-                    Pos2::new(r.min.x - 1.0, r.min.y + 1.0),
+                    Pos2::new(r.min.x, r.min.y + 1.0),
                     egui::vec2(r.width() - char_w - 1.0, r.height() - 2.0),
                 );
                 dashed_rect(&painter, shrink, Color32::from_rgb(150, 150, 150));
@@ -705,7 +705,7 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
                 }
             } else {
                 let shrink = Rect::from_min_size(
-                    Pos2::new(r.min.x - 1.0, r.min.y + 1.0),
+                    Pos2::new(r.min.x, r.min.y + 1.0),
                     egui::vec2(r.width() - 1.0, r.height() - 2.0),
                 );
                 dashed_rect(&painter, shrink, Color32::from_rgb(150, 150, 150));
@@ -731,7 +731,7 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
             );
             let shrink = |rc: Rect| {
                 Rect::from_min_size(
-                    Pos2::new(rc.min.x - 1.0, rc.min.y + 1.0),
+                    Pos2::new(rc.min.x, rc.min.y + 1.0),
                     egui::vec2(rc.width() - 1.0, rc.height() - 2.0),
                 )
             };

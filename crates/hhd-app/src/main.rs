@@ -16,6 +16,20 @@ mod settings;
 use app::App;
 use std::path::PathBuf;
 
+/// Window/taskbar icon from the embedded PNG (the Explorer file icon
+/// comes from the PE resource instead; without this egui shows its
+/// default logo in the title bar).
+fn load_window_icon() -> Option<egui::IconData> {
+    let img = image::load_from_memory(include_bytes!("../hhd-icon.png")).ok()?;
+    let img = img.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn main() -> eframe::Result<()> {
     let initial: Vec<PathBuf> = std::env::args()
         .skip(1)
@@ -39,6 +53,10 @@ fn main() -> eframe::Result<()> {
         viewport.with_maximized(true)
     } else {
         viewport
+    };
+    let viewport = match load_window_icon() {
+        Some(icon) => viewport.with_icon(std::sync::Arc::new(icon)),
+        None => viewport,
     };
 
     let options = eframe::NativeOptions {
