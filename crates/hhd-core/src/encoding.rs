@@ -1,7 +1,7 @@
 //! Single-byte text decoding for the "Decoded text" column and the
-//! inspector's character rows. HxD offers Windows (ANSI), DOS/OEM,
-//! Macintosh and EBCDIC; v1 implements Windows-1252 fully and treats the
-//! others as Latin-1-compatible fallbacks (see docs/ARCHITECTURE.md).
+//! inspector's character rows. Windows-1252 plus full CP437 (DOS/OEM),
+//! MacRoman and EBCDIC tables (`encoding_tables`, cross-checked against
+//! HxD's Editor-view output).
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextCharset {
@@ -45,8 +45,9 @@ pub fn decode_char(byte: u8, charset: TextCharset) -> char {
                 byte as char // Latin-1 agrees with 1252 outside 0x80..0x9F
             }
         }
-        // Fallback tables for now: ASCII + Latin-1 superset behaviour.
-        _ => byte as char,
+        TextCharset::DosOem => crate::encoding_tables::CP437[byte as usize],
+        TextCharset::Macintosh => crate::encoding_tables::MACINTOSH[byte as usize],
+        TextCharset::Ebcdic => crate::encoding_tables::EBCDIC[byte as usize],
     }
 }
 
@@ -58,6 +59,10 @@ pub fn display_char(byte: u8, charset: TextCharset) -> char {
     } else {
         c
     }
+}
+
+fn reverse_lookup(table: &[char; 256], c: char) -> Option<u8> {
+    table.iter().position(|&t| t == c).map(|i| i as u8)
 }
 
 /// Encode a typed character back to a byte, if it is representable.
@@ -75,14 +80,9 @@ pub fn encode_char(c: char, charset: TextCharset) -> Option<u8> {
             }
             None
         }
-        _ => {
-            let v = c as u32;
-            if v < 0x100 {
-                Some(v as u8)
-            } else {
-                None
-            }
-        }
+        TextCharset::DosOem => reverse_lookup(&crate::encoding_tables::CP437, c),
+        TextCharset::Macintosh => reverse_lookup(&crate::encoding_tables::MACINTOSH, c),
+        TextCharset::Ebcdic => reverse_lookup(&crate::encoding_tables::EBCDIC, c),
     }
 }
 
@@ -99,5 +99,26 @@ mod tests {
         assert_eq!(encode_char('é', TextCharset::WindowsAnsi), Some(0xE9));
         assert_eq!(encode_char('€', TextCharset::WindowsAnsi), Some(0x80));
         assert_eq!(encode_char('世', TextCharset::WindowsAnsi), None);
+    }
+
+    #[test]
+    fn dos_mac_ebcdic_tables() {
+        // CP437 (values cross-checked against HxD's DOS Editor-view copy)
+        assert_eq!(decode_char(0x80, TextCharset::DosOem), '\u{00C7}'); // Ç
+        assert_eq!(decode_char(0x01, TextCharset::DosOem), '\u{263A}'); // ☺
+        assert_eq!(decode_char(0xFF, TextCharset::DosOem), '\u{00A0}'); // NBSP
+        assert_eq!(encode_char('\u{00C7}', TextCharset::DosOem), Some(0x80));
+        // MacRoman
+        assert_eq!(decode_char(0x80, TextCharset::Macintosh), '\u{00C4}'); // Ä
+        assert_eq!(decode_char(0xF0, TextCharset::Macintosh), '\u{F8FF}'); // Apple logo
+        assert_eq!(decode_char(0xBD, TextCharset::Macintosh), '\u{2126}'); // Ohm sign
+        assert_eq!(encode_char('\u{00C4}', TextCharset::Macintosh), Some(0x80));
+        // EBCDIC CP037
+        assert_eq!(decode_char(0x81, TextCharset::Ebcdic), 'a');
+        assert_eq!(decode_char(0xC1, TextCharset::Ebcdic), 'A');
+        assert_eq!(decode_char(0x40, TextCharset::Ebcdic), ' ');
+        assert_eq!(decode_char(0xF0, TextCharset::Ebcdic), '0');
+        assert_eq!(encode_char('a', TextCharset::Ebcdic), Some(0x81));
+        assert_eq!(encode_char('A', TextCharset::Ebcdic), Some(0xC1));
     }
 }

@@ -11,6 +11,7 @@ pub mod checksum;
 pub mod copyas;
 pub mod document;
 pub mod encoding;
+pub mod encoding_tables;
 pub mod formats;
 pub mod inspector;
 pub mod search;
