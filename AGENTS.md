@@ -120,6 +120,15 @@ logical `Key` names (`Equals`, `OpenBracket`, `Exclamationmark`, … — see
   screenshot, not UIA text. Shortcuts (Ctrl+Alt+C, Ctrl+Shift+S) are
   swallowed while a text field has focus (focus guard) — press Esc first
   (returns focus to the editor; note Esc also clears the hex selection).
+- egui `clicked()`/`double_clicked()` fire on the *release* frame, when
+  `is_pointer_button_down_on()` is already false — gating caret placement
+  on it silently broke plain clicks (only drags moved the caret; the
+  user-reported "can't click to place cursor" bug). Place caret/anchor on
+  mouse-down (`pointer.button_pressed(Primary)`) and check
+  `double_clicked()` before `pressed` (egui may flag both on the second
+  press frame). Verify click placement by asserting the status-bar Offset
+  *changed* — typing after a click proves nothing when the caret starts
+  at 0 anyway (false confidence twice).
 - egui only delivers `Event::Text` to focused text widgets, so the custom
   hexview reads **Key events** (`key_to_char` maps logical keys). Reintroducing
   Event::Text-based typing will silently break editing.

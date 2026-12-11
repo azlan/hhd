@@ -328,6 +328,11 @@ pub fn show_hex_view(app: &mut App, ui: &mut egui::Ui) {
     // scrollbar interaction takes precedence over cell picking
     let pointer = ui.input(|i| i.pointer.interact_pos());
     let shift_held = ui.input(|i| i.modifiers.shift);
+    // egui reports clicked()/double_clicked() on the RELEASE frame, when
+    // is_pointer_button_down_on() is already false -- gating caret placement
+    // on it made plain clicks never move the caret. Place caret/anchor on
+    // mouse-down instead (HxD does the same); drags then extend from there.
+    let pressed = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
     let on_scrollbar = pointer
         .map(|p| p.x > rect.max.x - scrollbar_w && p.y > rect.min.y + header_h)
         .unwrap_or(false);
@@ -340,16 +345,19 @@ pub fn show_hex_view(app: &mut App, ui: &mut egui::Ui) {
                 tab.scroll_row = max_scroll;
             }
         }
-    } else if response.is_pointer_button_down_on() && !confirm_open {
+    } else if !confirm_open {
         if let Some(p) = pointer {
             if let Some((off, nib, column)) = pos_to_offset(
                 p, rect.min, header_h, row_h, bpr, scroll_row, offset_w, char_w, doc_len, hscroll, byte_group, visible,
             ) {
+                // double_clicked first: egui may flag it on the second press
+                // frame (same frame as `pressed`) or on its release; either
+                // way it must win over plain caret placement.
                 if response.double_clicked() {
                     let (s, e) = word_range_at(&tab.doc, off, charset);
                     tab.select_range(s, e);
                     tab.column = column;
-                } else if response.clicked() {
+                } else if pressed && response.hovered() && !on_scrollbar {
                     tab.close_nibble_group();
                     if shift_held {
                         if tab.anchor.is_none() {
