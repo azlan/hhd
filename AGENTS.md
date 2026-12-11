@@ -106,9 +106,11 @@ logical `Key` names (`Equals`, `OpenBracket`, `Exclamationmark`, … — see
 ## GUI testing lessons (hard-won — read before probing either app)
 
 - **Unit tests bypass egui's event system** and gave false confidence twice.
-  Always verify GUI behaviour live with PyAutoGUI/pywinauto (installed
-  user-level: pyautogui 0.9.54, pywinauto 0.6.9, Pillow) driving the real
-  binary, and assert on saved file bytes where possible.
+  Always verify GUI behaviour live with PyAutoGUI/pywinauto (Windows;
+  installed user-level: pyautogui 0.9.54, pywinauto 0.6.9, Pillow)
+  driving the real binary, and assert on saved file bytes where
+  possible. (Linux equivalents: wdotool/xdotool/Pillow — see the
+  Linux automation bullet below.)
 - Screen is 3840×2160 physical @200% scaling. PyAutoGUI uses physical
   pixels; compute clicks as fractions of the pywinauto window rect.
   PrintWindow/PowerShell captures under DPI virtualization are unreliable
@@ -142,20 +144,25 @@ logical `Key` names (`Equals`, `OpenBracket`, `Exclamationmark`, … — see
   event-carried modifiers, not the end-of-frame snapshot (batched
   keydown+keyup loses them), and never early-return after movement
   handling (batched character keys in the same frame get dropped).
-- **Linux automation (wdotool + Pillow):** native Wayland windows
-  cannot be driven by xdotool/pyautogui (KDE Remote Control gate;
-  pygetwindow does not support Linux at all). Use `wdotool` (KDE libei
+- **Linux automation (wdotool + Pillow; xdotool for X11 only):**
+  tools on this machine: wdotool 0.5.3, xdotool 4.20260303.1, Pillow
+  12.3.0 (pip --user, installed alongside pyautogui 0.9.54 — but
+  pyautogui is gated on native Wayland, see below; don't retry it).
+  Native Wayland windows cannot be driven by xdotool/pyautogui (KDE
+  Remote Control gate; pygetwindow does not support Linux at all).
+  Use `wdotool` (KDE libei
   portal; token cached after first Allow) for `key`/`type`/`mousemove`/
   `click`/`windowactivate`/`search`/`getwindowgeometry` in *logical*
   coordinates, and Pillow `ImageGrab.grab()` for screenshots in
   *physical* pixels — at 200% scaling logical = physical/2, and the
   status-bar Offset can be read from a physical crop while clicks use
   logical coords (calibrate the row band once per layout: reset with
-  Ctrl+Home, click, read Offset). xdotool/PyAutoGUI still work for the
-  X11 backend (`WINIT_UNIX_BACKEND=x11`, WAYLAND_DISPLAY unset) but
-  XWayland coordinate scaling makes clicks there unreliable — prefer
-  native Wayland + wdotool. Assert on saved file bytes + wl-paste
-  output, as on Windows.
+  Ctrl+Home, click, read Offset). xdotool (and PyAutoGUI) still work
+  for the X11 backend (`WINIT_UNIX_BACKEND=x11`, WAYLAND_DISPLAY
+  unset) — window list/activate and keyboard are fine there, but
+  XWayland coordinate scaling makes clicks unreliable, so prefer
+  native Wayland + wdotool and keep xdotool to X11-backend tests.
+  Assert on saved file bytes + wl-paste output, as on Windows.
 - The user works on this machine concurrently; foreground can be stolen
   mid-test. Verify with ctypes AttachThreadInput + `GetForegroundWindow`
   before each step and retry; expect occasional flakes, re-run before
