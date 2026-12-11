@@ -5,6 +5,9 @@
 //! driven by a different frontend on Linux (Wayland) later. See
 //! `docs/ARCHITECTURE.md`.
 
+// GUI subsystem on Windows: launch without a console window.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod app;
 mod hexview;
 mod print;
