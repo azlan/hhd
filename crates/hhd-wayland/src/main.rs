@@ -10,6 +10,7 @@
 use std::fs::File;
 use std::io::{Read, Seek};
 use std::os::unix::fs::FileExt;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::io::AsFd;
 
 use hhd_core::document::HexDocument;
@@ -17,8 +18,9 @@ use hhd_core::encoding::{decode_char, encode_char, TextCharset};
 use wayland_client::{
     delegate_noop,
     protocol::{
-        wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat,
-        wl_shm, wl_shm_pool, wl_surface,
+        wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+        wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
+        wl_shm_pool, wl_surface,
     },
     Connection, Dispatch, QueueHandle, WEnum,
 };
@@ -476,6 +478,19 @@ struct App {
     pointer_proxy: Option<wl_pointer::WlPointer>,
     pointer_pos: Option<(f64, f64)>,
     serial: u32,
+    // clipboard (wl_data_device_manager)
+    seat: Option<wl_seat::WlSeat>,
+    data_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
+    data_device: Option<wl_data_device::WlDataDevice>,
+    data_source: Option<wl_data_source::WlDataSource>,
+    clipboard_text: String,
+    own_clipboard: bool,
+    // (offer, mime types, is_our_own_offer)
+    data_offer: Option<(wl_data_offer::WlDataOffer, Vec<String>, bool)>,
+    // Offer events arrive before the selection event that adopts
+    // the offer, so mime types are collected here first.
+    pending_offer: Option<(wl_data_offer::WlDataOffer, Vec<String>)>,
+    expect_own_offer: bool,
 }
 
 impl App {
@@ -626,7 +641,160 @@ impl App {
         });
     }
 
-    fn on_key(&mut self, sym: u32, ctrl: bool, shift: bool, utf8: &str) {
+    fn ensure_data_device(&mut self, qh: &QueueHandle<Self>) {
+        if self.data_device.is_some() {
+            return;
+        }
+        if let (Some(mgr), Some(seat)) = (self.data_manager.as_ref(), self.seat.as_ref()) {
+            self.data_device = Some(mgr.get_data_device(seat, qh, ()));
+        }
+    }
+
+    fn copy_selection(&mut self, qh: &QueueHandle<Self>) {
+        let Some((lo, hi)) = self.editor.selection() else {
+            return;
+        };
+        let start = lo / 2;
+        let end = ((hi + 1) / 2).min(self.editor.len());
+        if start >= end {
+            return;
+        }
+        let Ok(bytes) = self.editor.doc.read_range(start, end - start) else {
+            return;
+        };
+        let text = if self.editor.text_col {
+            bytes
+                .iter()
+                .map(|b| decode_char(*b, self.editor.charset))
+                .collect()
+        } else {
+            bytes
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        self.clipboard_text = text;
+        self.own_clipboard = true;
+        if std::env::var_os("HHD_WL_DEBUG").is_some() {
+            eprintln!(
+                "copy serial={} dev={} mgr={}",
+                self.serial,
+                self.data_device.is_some(),
+                self.data_manager.is_some()
+            );
+        }
+        let (Some(mgr), Some(dev)) = (self.data_manager.as_ref(), self.data_device.as_ref())
+        else {
+            return;
+        };
+        if let Some(old) = self.data_source.take() {
+            old.destroy();
+        }
+        let src = mgr.create_data_source(qh, ());
+        src.offer("text/plain;charset=utf-8".to_string());
+        src.offer("text/plain".to_string());
+        dev.set_selection(Some(&src), self.serial);
+        self.expect_own_offer = true;
+        self.data_source = Some(src);
+    }
+
+    fn receive_clipboard_text(&mut self, conn: &Connection) -> Option<String> {
+        // Own copy: reading it back would deadlock (we are the
+        // source and cannot dispatch our own Send event while
+        // blocked on the pipe), so serve it from memory.
+        if self.own_clipboard
+            && self.data_offer.as_ref().is_some_and(|(_, _, own)| *own)
+        {
+            return Some(self.clipboard_text.clone());
+        }
+        let (offer, mimes, _) = self.data_offer.as_ref()?;
+        if std::env::var_os("HHD_WL_DEBUG").is_some() {
+            eprintln!("receive: mimes={mimes:?} own={}", self.own_clipboard);
+        }
+        let mime = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING"]
+            .iter()
+            .find(|m| mimes.iter().any(|x| x == *m))?
+            .to_string();
+        let mut fds = [0i32; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        // O_NONBLOCK on the read end; poll below bounds the wait.
+        unsafe {
+            let flags = libc::fcntl(fds[0], libc::F_GETFL);
+            libc::fcntl(fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+        offer.receive(mime.clone(), unsafe { std::os::fd::BorrowedFd::borrow_raw(fds[1]) });
+        unsafe { libc::close(fds[1]) };
+        // We're blocked inside dispatch polling the pipe: flush now
+        // or the request never reaches the compositor.
+        let _ = conn.flush();
+        let mut rd = unsafe { File::from_raw_fd(fds[0]) };
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        for _ in 0..200 {
+            let mut pfd = libc::pollfd {
+                fd: rd.as_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let r = unsafe { libc::poll(&mut pfd, 1, 10) };
+            if r > 0 {
+                match rd.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => out.extend_from_slice(&buf[..n]),
+                    Err(_) => break,
+                }
+            }
+        }
+        if std::env::var_os("HHD_WL_DEBUG").is_some() {
+            eprintln!("receive: mime={mime} bytes={}", out.len());
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some(String::from_utf8_lossy(&out).into_owned())
+        }
+    }
+
+    fn paste_clipboard(&mut self, conn: &Connection) {
+        let Some(text) = self.receive_clipboard_text(conn) else {
+            return;
+        };
+        let bytes: Vec<u8> = if self.editor.text_col {
+            text.chars()
+                .filter_map(|c| encode_char(c, self.editor.charset))
+                .collect()
+        } else {
+            let mut v = hhd_core::search::parse_hex_dump(&text);
+            if v.is_empty() {
+                v = hhd_core::search::parse_hex_pattern(text.trim()).unwrap_or_default();
+            }
+            v
+        };
+        if bytes.is_empty() {
+            return;
+        }
+        self.editor.delete_selection();
+        let at = self.editor.caret.min(self.editor.len());
+        if self.editor.doc.insert(at, &bytes).is_ok() {
+            self.editor.caret = at + bytes.len() as u64;
+            self.editor.slot = 0;
+            self.editor.ensure_visible();
+            self.dirty = true;
+        }
+    }
+
+    fn on_key(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        conn: &Connection,
+        sym: u32,
+        ctrl: bool,
+        shift: bool,
+        utf8: &str,
+    ) {
         use xkbcommon::xkb::keysyms::*;
         if ctrl {
             match sym {
@@ -666,6 +834,14 @@ impl App {
                     self.editor.caret = self.editor.len();
                     self.editor.slot = 0;
                     self.dirty = true;
+                    return;
+                }
+                s if s == KEY_c => {
+                    self.copy_selection(qh);
+                    return;
+                }
+                s if s == KEY_v => {
+                    self.paste_clipboard(conn);
                     return;
                 }
                 s if s == KEY_Home => {
@@ -774,6 +950,7 @@ delegate_noop!(App: ignore wl_compositor::WlCompositor);
 delegate_noop!(App: ignore wl_surface::WlSurface);
 delegate_noop!(App: ignore wl_shm::WlShm);
 delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(App: ignore wl_data_device_manager::WlDataDeviceManager);
 delegate_noop!(App: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
 delegate_noop!(App: ignore zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1);
 
@@ -810,7 +987,21 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
                     state.shm = Some(registry.bind::<wl_shm::WlShm, _, _>(name, 1, qh, ()));
                 }
                 "wl_seat" => {
-                    registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(7), qh, ());
+                    state.seat = Some(registry.bind::<wl_seat::WlSeat, _, _>(
+                        name,
+                        version.min(7),
+                        qh,
+                        (),
+                    ));
+                    state.ensure_data_device(qh);
+                }
+                "wl_data_device_manager" => {
+                    state.data_manager = Some(registry.bind::<
+                        wl_data_device_manager::WlDataDeviceManager,
+                        _,
+                        _,
+                    >(name, version.min(3), qh, ()));
+                    state.ensure_data_device(qh);
                 }
                 "wl_output" => {
                     registry.bind::<wl_output::WlOutput, _, _>(name, version.min(2), qh, ());
@@ -989,8 +1180,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
         _: &wl_keyboard::WlKeyboard,
         event: wl_keyboard::Event,
         _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
     ) {
         match event {
             wl_keyboard::Event::Keymap { format, fd, size } => {
@@ -1052,10 +1243,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                 }
             }
             wl_keyboard::Event::Key {
+                serial,
                 key,
                 state: key_state,
                 ..
             } => {
+                // Fresh serials for set_selection (enter serials go stale).
+                state.serial = serial;
                 if let WEnum::Value(wl_keyboard::KeyState::Pressed) = key_state {
                     let Some(kbd) = state.keyboard.as_mut() else {
                         return;
@@ -1074,7 +1268,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                     if std::env::var_os("HHD_WL_DEBUG").is_some() {
                         eprintln!("key {key} sym {:#x} ctrl={ctrl} shift={shift} utf8={utf8:?} mods={mods:#x} cmask={:#x}", sym.raw(), kbd.ctrl_mask);
                     }
-                    state.on_key(sym.raw(), ctrl, shift, &utf8);
+                    state.on_key(qh, conn, sym.raw(), ctrl, shift, &utf8);
                 } else if let Some(kbd) = state.keyboard.as_mut() {
                     kbd.state.update_key((key + 8).into(), KeyDirection::Up);
                 }
@@ -1111,10 +1305,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 state.pointer_pos = Some((surface_x, surface_y));
             }
             wl_pointer::Event::Button {
+                serial,
                 button,
                 state: btn_state,
                 ..
             } => {
+                state.serial = serial;
                 if button == 0x110 {
                     if let WEnum::Value(wl_pointer::ButtonState::Pressed) = btn_state {
                         if let Some((x, y)) = state.pointer_pos {
@@ -1142,6 +1338,113 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                     let _ = rows;
                     state.dirty = true;
                 }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
+    // data_offer events create WlDataOffer children.
+    wayland_client::event_created_child!(App, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ())
+    ]);
+
+    fn event(
+        state: &mut Self,
+        _: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_device::Event::DataOffer { id } => {
+                if let Some((old, _)) = state.pending_offer.take() {
+                    old.destroy();
+                }
+                state.pending_offer = Some((id, Vec::new()));
+            }
+            wl_data_device::Event::Selection { id } => {
+                if std::env::var_os("HHD_WL_DEBUG").is_some() {
+                    eprintln!("selection event: present={}", id.is_some());
+                }
+                if let Some((old, _, _)) = state.data_offer.take() {
+                    old.destroy();
+                }
+                // The first selection event after our own set_selection
+                // is our own offer; any later one is another client's.
+                let own = id.is_some() && state.expect_own_offer;
+                state.expect_own_offer = false;
+                if !own {
+                    state.own_clipboard = false;
+                }
+                state.data_offer = id.map(|offer| {
+                    let mimes = match state.pending_offer.take() {
+                        Some((pending, mimes)) if pending == offer => mimes,
+                        Some((stale, _)) => {
+                            stale.destroy();
+                            Vec::new()
+                        }
+                        None => Vec::new(),
+                    };
+                    (offer, mimes, own)
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_data_offer::WlDataOffer, ()> for App {
+    fn event(
+        state: &mut Self,
+        offer: &wl_data_offer::WlDataOffer,
+        event: wl_data_offer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_offer::Event::Offer { mime_type } => {
+                if let Some((pending, mimes)) = state.pending_offer.as_mut() {
+                    if pending == offer {
+                        mimes.push(mime_type);
+                        return;
+                    }
+                }
+                if let Some((stored, mimes, _)) = state.data_offer.as_mut() {
+                    if stored == offer {
+                        mimes.push(mime_type);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_data_source::WlDataSource, ()> for App {
+    fn event(
+        state: &mut Self,
+        _: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_source::Event::Send { fd, .. } => {
+                // fd is a pipe: stream the text, then drop (close)
+                // to signal EOF to the receiver.
+                use std::io::Write as _;
+                let mut file = File::from(fd);
+                let _ = file.write_all(state.clipboard_text.as_bytes());
+                let _ = file.flush();
+            }
+            wl_data_source::Event::Cancelled => {
+                state.data_source = None;
+                state.own_clipboard = false;
             }
             _ => {}
         }
@@ -1200,6 +1503,15 @@ fn main() {
         pointer_proxy: None,
         pointer_pos: None,
         serial: 0,
+        seat: None,
+        data_manager: None,
+        data_device: None,
+        data_source: None,
+        clipboard_text: String::new(),
+        own_clipboard: false,
+        data_offer: None,
+        pending_offer: None,
+        expect_own_offer: false,
     };
 
     while state.running {

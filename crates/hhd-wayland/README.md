@@ -24,12 +24,15 @@ colours, caret + ghost caret, keyboard navigation (arrows by byte,
 Ctrl+arrows by nibble, Home/End/PgUp/PgDn, Ctrl+Home/End), hex
 typing per nibble with per-nibble undo, text-column typing,
 Delete/Backspace, Ctrl+S save, Ctrl+Z/Y undo/redo, Ctrl+A select
-all, mouse click-to-place, wheel scrolling, window resize, output
-scaling (HiDPI via `wl_output.scale` + buffer scale).
+all, Ctrl+C/V clipboard (wl_data_device source + pipe receive;
+hex paste parses via hhd-core's hex-dump/pattern parsers), mouse
+click-to-place, wheel scrolling, window resize, output scaling
+(HiDPI via `wl_output.scale` + buffer scale), server-side window
+decorations.
 
 Not yet: menus/dialogs (open/save-as/find/inspector/checksums),
-clipboard copy/paste, size-change confirmation prompts, insert
-mode (except typing at EOF), caret blinking, scrolling by drag,
-adapt-width (fixed 16 bytes/row), settings persistence. The egui
-frontend (`hhd-app`) remains the full-featured one; this crate is
-the proof that the backend needs nothing but Wayland + Cairo.
+size-change confirmation prompts, insert mode (except typing at
+EOF), caret blinking, scrolling by drag, adapt-width (fixed 16
+bytes/row), settings persistence. The egui frontend (`hhd-app`)
+remains the full-featured one; this crate is the proof that the
+backend needs nothing but Wayland + Cairo.

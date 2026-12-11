@@ -11,6 +11,7 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 cairo-rs = "0.22"
 xkbcommon = "0.9"
+libc = "0.2"
 
 [[bin]]
 name = "hhd-wayland"
