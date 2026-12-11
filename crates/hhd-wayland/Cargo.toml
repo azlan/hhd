@@ -1,0 +1,17 @@
+[package]
+name = "hhd-wayland"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HHD hex editor frontend (direct Wayland + Cairo, no egui/winit)"
+
+[dependencies]
+hhd-core.workspace = true
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+cairo-rs = "0.22"
+xkbcommon = "0.9"
+
+[[bin]]
+name = "hhd-wayland"
+path = "src/main.rs"

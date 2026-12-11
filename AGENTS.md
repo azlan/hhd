@@ -26,6 +26,9 @@ crates/hhd-app/    FRONTEND (egui/eframe), binary name `hhd`
   hexview.rs       custom virtualized hex widget (paint + mouse)
   settings.rs      JSONC persistence (see below)
 crates/hhd-cli/    headless CLI over hhd-core (info/checksum/find/stats/dump)
+crates/hhd-wayland/ ALT FRONTEND (Linux-only prototype): raw Wayland protocol
+                   + Cairo SHM painting, no egui/winit; hex view + editing
+                   only (see its README for scope). Binary `hhd-wayland`.
 ```
 
 Rules: frontend never parses formats or interprets bytes itself — it only
