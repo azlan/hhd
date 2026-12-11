@@ -434,6 +434,7 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
                     app.ctx_menu_pos = p;
                     app.ctx_menu_rect = Rect::ZERO;
                     app.ctx_menu_open = true;
+                    app.ctx_menu_highlight = None;
                     app.insp_ctx_open = false;
                 }
                 // double_clicked first: egui may flag it on the second press
@@ -845,9 +846,11 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
 
 /// One row of the editor context menu: label left, shortcut right.
 /// Returns via `app.ctx_menu_action` (consumed in update()).
+/// `idx` is the keyboard-highlight row (HxD popup navigation).
 fn ctx_item(
     app: &mut App,
     ui: &mut egui::Ui,
+    idx: usize,
     enabled: bool,
     label: &str,
     shortcut: &str,
@@ -860,6 +863,17 @@ fn ctx_item(
                 ui.label(shortcut);
             }
         });
+        if r.hovered() {
+            app.ctx_menu_highlight = Some(idx);
+        }
+        if app.ctx_menu_highlight == Some(idx) {
+            ui.painter().rect_stroke(
+                r.rect.expand(1.5),
+                3.0,
+                Stroke::new(1.0, ui.visuals().selection.stroke.color),
+                egui::StrokeKind::Inside,
+            );
+        }
         if r.clicked() {
             app.ctx_menu_action = Some(action);
             app.ctx_menu_open = false;
@@ -874,7 +888,6 @@ fn show_ctx_menu(app: &mut App, ui: &mut egui::Ui) {
     if !app.ctx_menu_open {
         return;
     }
-    use crate::app::Action;
     let ctx = ui.ctx().clone();
     let screen = ctx.screen_rect();
     let mut pos = app.ctx_menu_pos;
@@ -887,19 +900,16 @@ fn show_ctx_menu(app: &mut App, ui: &mut egui::Ui) {
         .show(&ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_width(215.0);
-                ctx_item(app, ui, st.undo, "Undo", "Ctrl+Z", Action::Undo);
-                ui.separator();
-                ctx_item(app, ui, st.cut, "Cut", "Ctrl+X", Action::Cut);
-                ctx_item(app, ui, st.copy, "Copy", "Ctrl+C", Action::CopyText);
-                ctx_item(app, ui, st.paste_insert, "Paste insert", "Ctrl+V", Action::PasteInsert);
-                ctx_item(app, ui, st.paste_write, "Paste write", "Ctrl+B", Action::PasteOverwrite);
-                ctx_item(app, ui, st.delete, "Delete", "Del", Action::DeleteByteForward);
-                ui.separator();
-                ctx_item(app, ui, st.fill, "Fill selection...", "", Action::FillSelection);
-                ui.separator();
-                ctx_item(app, ui, true, "Select block...", "Ctrl+E", Action::SelectBlock);
-                ctx_item(app, ui, true, "Select all", "Ctrl+A", Action::SelectAll);
-                ctx_item(app, ui, true, "Copy offset", "Alt+Ins", Action::CopyOffset);
+                for (idx, (label, shortcut, enabled, action)) in
+                    crate::app::ctx_menu_items(st).iter().enumerate()
+                {
+                    if matches!(idx, 1 | 6 | 7) {
+                        ui.separator();
+                    }
+                    if let Some(action) = action {
+                        ctx_item(app, ui, idx, *enabled, label, shortcut, *action);
+                    }
+                }
             });
         });
     app.ctx_menu_rect = area.response.rect;

@@ -67,6 +67,14 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "HHD Hex Editor",
         options,
-        Box::new(move |_cc| Ok(Box::new(App::new(initial)))),
+        Box::new(move |cc| {
+            // Symbol-font fallback (e.g. U+FFFD in dialogs) on top of
+            // the default definitions; the custom-font option reapplies
+            // it together with the user font (ensure_custom_font).
+            let mut defs = egui::FontDefinitions::default();
+            app::install_symbol_fallback(&mut defs);
+            cc.egui_ctx.set_fonts(defs);
+            Ok(Box::new(App::new(initial)))
+        }),
     )
 }

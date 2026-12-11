@@ -257,6 +257,64 @@ pub fn format_copy_text(data: &[u8], charset: TextCharset) -> String {
 
 /// Whether the system clipboard currently holds (non-empty) text --
 /// HxD enables both Paste items for any text, hex or plain.
+/// Add a system symbol font (Segoe UI Symbol on Windows) as the last
+/// fallback family so glyphs missing from the bundled fonts (e.g.
+/// U+FFFD in warning dialogs) render instead of tofu. Best-effort.
+pub fn install_symbol_fallback(defs: &mut egui::FontDefinitions) {
+    #[cfg(windows)]
+    {
+        let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+        let fonts_dir = std::path::PathBuf::from(windir).join("Fonts");
+        // Segoe UI Symbol first, DejaVu Sans second (the latter is not
+        // stock Windows, but present on many dev machines and its
+        // coverage certainly includes U+FFFD).
+        for (i, file) in ["seguisym.ttf", "DejaVuSans.ttf"].iter().enumerate() {
+            let path = fonts_dir.join(file);
+            if let Ok(bytes) = std::fs::read(&path) {
+                let name = format!("sys-symbol-{i}");
+                defs.font_data.insert(
+                    name.clone(),
+                    std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+                );
+                for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                    defs.families.entry(fam).or_default().push(name.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Editor context-menu rows in HxD order: (label, shortcut, enabled,
+/// action). Separators sit before indices 1, 6 and 7 when painted.
+pub fn ctx_menu_items(st: CtxMenuState) -> [(&'static str, &'static str, bool, Option<Action>); 10] {
+    [
+        ("Undo", "Ctrl+Z", st.undo, Some(Action::Undo)),
+        ("Cut", "Ctrl+X", st.cut, Some(Action::Cut)),
+        ("Copy", "Ctrl+C", st.copy, Some(Action::CopyText)),
+        ("Paste insert", "Ctrl+V", st.paste_insert, Some(Action::PasteInsert)),
+        ("Paste write", "Ctrl+B", st.paste_write, Some(Action::PasteOverwrite)),
+        ("Delete", "Del", st.delete, Some(Action::DeleteByteForward)),
+        ("Fill selection...", "", st.fill, Some(Action::FillSelection)),
+        ("Select block...", "Ctrl+E", true, Some(Action::SelectBlock)),
+        ("Select all", "Ctrl+A", true, Some(Action::SelectAll)),
+        ("Copy offset", "Alt+Ins", true, Some(Action::CopyOffset)),
+    ]
+}
+
+pub const CTX_MENU_COUNT: usize = 10;
+
+/// Arrow-key highlight movement in the context menu (wraps; greyed
+/// items stay focusable like HxD's owner-drawn popup).
+pub fn ctx_menu_move(current: Option<usize>, delta: i32, count: usize) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    match current {
+        None => Some(if delta < 0 { count - 1 } else { 0 }),
+        Some(i) => Some(((i as i32 + delta).rem_euclid(count as i32)) as usize),
+    }
+}
+
 pub(crate) fn clipboard_has_text() -> bool {
     match arboard::Clipboard::new() {
         Ok(mut cb) => cb.get_text().map(|t| !t.is_empty()).unwrap_or(false),
@@ -835,12 +893,15 @@ pub struct App {
     pub ctx_menu_rect: egui::Rect,
     pub ctx_menu_state: CtxMenuState,
     pub ctx_menu_action: Option<Action>,
+    pub ctx_menu_highlight: Option<usize>,
     pub insp_ctx_open: bool,
     pub insp_ctx_pos: egui::Pos2,
     pub insp_ctx_rect: egui::Rect,
     /// Screen position of the active caret (updated while painting);
     /// Shift+F10 opens the context menu there.
     pub caret_screen_pos: Option<egui::Pos2>,
+    /// Last frame's OS-window focus state (refocus editor on regain).
+    pub viewport_was_focused: bool,
 
     styled: bool,
     /// Theme string last applied via `ctx.set_visuals` (runtime).
@@ -993,10 +1054,12 @@ impl App {
             ctx_menu_rect: egui::Rect::ZERO,
             ctx_menu_state: CtxMenuState::default(),
             ctx_menu_action: None,
+            ctx_menu_highlight: None,
             insp_ctx_open: false,
             insp_ctx_pos: egui::Pos2::ZERO,
             insp_ctx_rect: egui::Rect::ZERO,
             caret_screen_pos: None,
+            viewport_was_focused: false,
             styled: false,
             applied_theme: String::new(),
         };
@@ -1420,6 +1483,7 @@ impl App {
         // egui 0.31 has no fonts_mut; set_fonts replaces the definitions
         // wholesale, so start from the defaults and add our font.
         let mut defs = egui::FontDefinitions::default();
+        install_symbol_fallback(&mut defs);
         defs.font_data.insert(
             "hhd-custom".into(),
             std::sync::Arc::new(egui::FontData::from_owned(bytes)),
@@ -1455,6 +1519,7 @@ impl App {
         );
         self.ctx_menu_pos = pos;
         self.ctx_menu_open = true;
+        self.ctx_menu_highlight = None;
         self.insp_ctx_open = false;
     }
 
@@ -1731,6 +1796,17 @@ impl App {
                 if let Ok(v2) = parse_hex_pattern(text.trim()) {
                     v = v2;
                 }
+            }
+            if v.is_empty() {
+                // HxD: plain text pasted from the hex column is an error
+                // dialog (verbatim wording probed live).
+                self.error_text = Some(
+                    "Pasting is not possible, as the text in the clipboard contains \
+                     invalid hex-values.\n\n\
+                     If you want to paste text, move to the text-column."
+                        .into(),
+                );
+                return;
             }
             v
         };
@@ -2743,6 +2819,16 @@ impl App {
         if self.confirm_size_open {
             return; // modal size-change confirmation owns the keyboard
         }
+        // Regaining OS-window focus after alt-tab/steal: egui focus may
+        // have landed on a toolbar/menu widget, which would dead-end
+        // all editor shortcuts below. Hand focus back to the hex view.
+        let vw_focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+        if vw_focused && !self.viewport_was_focused {
+            if let Some(id) = self.hexview_id {
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
+        }
+        self.viewport_was_focused = vw_focused;
         // A focused text field (inspector editor, dialog input) owns the
         // keyboard; the hex view widget itself does not count.
         if let Some(fid) = ctx.memory(|m| m.focused()) {
@@ -2782,6 +2868,36 @@ impl App {
         if ev_paste {
             self.paste(true);
             return;
+        }
+        // Context-menu arrow navigation (HxD popup: Up/Down move the
+        // highlight incl. greyed items, Enter/Space activates).
+        if self.ctx_menu_open {
+            if consume(ctx, Modifiers::NONE, Key::ArrowDown) {
+                self.ctx_menu_highlight =
+                    ctx_menu_move(self.ctx_menu_highlight, 1, CTX_MENU_COUNT);
+                return;
+            }
+            if consume(ctx, Modifiers::NONE, Key::ArrowUp) {
+                self.ctx_menu_highlight =
+                    ctx_menu_move(self.ctx_menu_highlight, -1, CTX_MENU_COUNT);
+                return;
+            }
+            if consume(ctx, Modifiers::NONE, Key::Enter)
+                || consume(ctx, Modifiers::NONE, Key::Space)
+            {
+                if let Some(i) = self.ctx_menu_highlight {
+                    let items = ctx_menu_items(self.ctx_menu_state);
+                    if let Some((_, _, enabled, action)) = items.get(i) {
+                        if *enabled {
+                            if let Some(a) = *action {
+                                self.ctx_menu_action = Some(a);
+                            }
+                            self.ctx_menu_open = false;
+                        }
+                    }
+                }
+                return;
+            }
         }
         let ctrl_shift = Modifiers {
             ctrl: true,
@@ -5112,7 +5228,7 @@ impl App {
         // Error
         if let Some(err) = self.error_text.clone() {
             let mut open = true;
-            egui::Window::new("Error")
+            egui::Window::new("HxD")
                 .open(&mut open)
                 .collapsible(false)
                 .show(ctx, |ui| {
@@ -5950,6 +6066,36 @@ mod tests {
         app.tabs[0].select_range(3, 4);
         app.copy_selection(&ctx, false);
         assert!(app.warning_text.is_none());
+    }
+
+    #[test]
+    fn ctx_menu_move_wraps_and_items_map() {
+        assert_eq!(ctx_menu_move(None, 1, 10), Some(0));
+        assert_eq!(ctx_menu_move(None, -1, 10), Some(9));
+        assert_eq!(ctx_menu_move(Some(0), -1, 10), Some(9));
+        assert_eq!(ctx_menu_move(Some(9), 1, 10), Some(0));
+        assert_eq!(ctx_menu_move(Some(3), 1, 10), Some(4));
+        assert_eq!(ctx_menu_move(Some(3), -1, 10), Some(2));
+        assert_eq!(ctx_menu_move(None, 1, 0), None);
+        let st = CtxMenuState {
+            undo: true,
+            cut: false,
+            copy: true,
+            paste_insert: false,
+            paste_write: true,
+            delete: true,
+            fill: false,
+        };
+        let items = ctx_menu_items(st);
+        assert_eq!(items.len(), CTX_MENU_COUNT);
+        assert_eq!(items[0].0, "Undo");
+        assert!(items[0].2);
+        assert!(!items[1].2); // Cut disabled
+        assert!(items[2].2); // Copy enabled
+        assert!(!items[3].2 && items[4].2); // paste flags independent
+        assert_eq!(items[5].0, "Delete");
+        assert!(!items[6].2); // Fill disabled
+        assert!(items[7].2 && items[8].2 && items[9].2);
     }
 
     #[test]
