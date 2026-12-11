@@ -57,11 +57,13 @@ logical `Key` names (`Equals`, `OpenBracket`, `Exclamationmark`, … — see
   plain **vertical bar** at the slot (no box around the byte — user
   requirement); ghost caret in the inactive column = steady dashed outline.
   Active caret blinks ~530 ms, resets on any caret movement; ghost steady.
-  EOF caret = hollow cell outline (active, blinking) + dashed ghost.
+  EOF caret = same blinking vertical bar (no box) + dashed ghost.
   Inspector-range highlight (blue outline) only for types with `byte_len > 1`.
 - **Clicks** round to nearest nibble slot; offset-column clicks are no-ops;
   clicks clamp to EOF slot. Shift+click extends selection. Double-click
-  selects a document-wide run of non-control decoded bytes.
+  word-selects an identifier run ([A-Za-z0-9_]) in the TEXT column only
+  (re-probed: hex-column double-click just places the caret; caret ends
+  at the word start); on a non-word char it leaves just the caret.
 - **Arrows:** plain ←/→ by byte (→ always next byte slot 0; ← from slot 1 →
   slot 0 same byte); **Ctrl+←/→ by nibble slot**; ↑/↓ and PgUp/PgDn preserve
   slot; Home = row start; **End = after the row's last byte**; Ctrl+Home/End
@@ -184,18 +186,20 @@ pkg-config); (2) printing — `print.rs` is Win32 PrintDlg+GDI, non-Windows
 compiles to an "unsupported" stub; CUPS parity is deferrable;
 (3) clipboard on pure Wayland (arboard is X11-first; may need
 wl-clipboard helpers) — test on a real compositor; (4) target-gate the
-`winresource` build-dep to Windows, plus optional `.desktop` file +
-hicolor icon for packaging. Sequence: Linux CI job (`cargo test` +
+`winresource` build-dep to Windows (done, target-gated), plus optional
+`.desktop` file + hicolor icon for packaging. Status: `cargo check
+--target x86_64-unknown-linux-gnu` passes for all crates (core, cli,
+app); linking/running still needs distro system libs + a desktop smoke
+test. Sequence: Linux CI job (`cargo test` +
 `cargo build`, headless) → fix cfg compile errors → Wayland desktop
 smoke test → optional CUPS/packaging.
 Known approximations: adapt-width formula includes text column width
-(HxD appears to overflow text under the inspector at 44 cols); Goto
-"end (backwards)" = `len - magnitude` (HxD probe read 21 less than that
-for an unexplained reason); double-click word = non-control run (±`~`);
+(HxD appears to overflow text under the inspector at 44 cols);
+double-click word = identifier run in text column only (one HxD probe
+had a left boundary one byte later than the identifier rule predicts);
 float Extended/Real search uses standard x87/TP encodings — HxD 2.5
 matched neither standard encoding in probing (Single/Double verified
-byte-exact); Search results dock has no Checksum tab (checksums remain
-a floating window).
+byte-exact).
 
 ## Conventions
 

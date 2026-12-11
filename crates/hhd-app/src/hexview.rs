@@ -109,17 +109,22 @@ fn pos_to_offset(
     Some(((slot / 2) as u64, (slot % 2) as u8, column))
 }
 
-/// Expand a double-click "word" selection over the whole document:
-/// contiguous bytes whose decoded character is not a control character.
+/// Expand a double-click "word" selection (text column only; HxD
+/// hex-column double-click just places the caret) over the whole
+/// document: the identifier run (alphanumeric or '_') around `off`.
+/// Returns an empty range when the clicked byte is not a word char.
 fn word_range_at(doc: &hhd_core::document::HexDocument, off: u64, charset: hhd_core::encoding::TextCharset) -> (u64, u64) {
     let len = doc.len();
     if off >= len {
         return (off, off);
     }
-    let is_word = |b: u8| !decode_char(b, charset).is_control();
+    let is_word = |b: u8| {
+        let c = decode_char(b, charset);
+        c.is_alphanumeric() || c == '_'
+    };
     let first = doc.byte_at(off).ok().flatten().unwrap_or(0);
     if !is_word(first) {
-        return (off, (off + 1).min(len));
+        return (off, off);
     }
     // expand left in chunks
     let mut start = off;
@@ -417,11 +422,9 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
                 // moving the caret or touching the selection. Fields are
                 // assigned directly (tab is borrowed) instead of via a
                 // whole-App method call.
-                if tab_idx == app.active
-                    && !on_scrollbar
-                    && response.clicked_by(PointerButton::Secondary)
-                {
+                if !on_scrollbar && response.clicked_by(PointerButton::Secondary) {
                     response.request_focus();
+                    app.active = tab_idx;
                     let sel = tab.selection_range();
                     let inside = sel.map(|(s, e)| off >= s && off < e).unwrap_or(false);
                     app.ctx_menu_state = crate::app::ctx_menu_state(
@@ -439,10 +442,24 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
                 }
                 // double_clicked first: egui may flag it on the second press
                 // frame (same frame as `pressed`) or on its release; either
-                // way it must win over plain caret placement.
-                else if response.double_clicked() {
+                // way it must win over plain caret placement. HxD word
+                // selection exists only in the text column; hex-column
+                // double-click falls through to plain caret placement.
+                else if response.double_clicked() && column == Column::Text {
                     let (s, e) = word_range_at(&tab.doc, off, charset);
-                    tab.select_range(s, e);
+                    if s == e {
+                        // Non-word char: HxD leaves just the caret.
+                        tab.anchor = None;
+                        tab.caret = off;
+                        tab.nibble_pos = 0;
+                    } else {
+                        tab.select_range(s, e);
+                        // HxD leaves the caret at the word start.
+                        tab.anchor = Some(e);
+                        tab.anchor_nibble = 0;
+                        tab.caret = s;
+                        tab.nibble_pos = 0;
+                    }
                     tab.column = column;
                 } else if pressed && response.hovered() && !on_scrollbar {
                     tab.close_nibble_group();
@@ -918,6 +935,23 @@ fn show_ctx_menu(app: &mut App, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_range_identifier_runs() {
+        let doc = hhd_core::document::HexDocument::from_memory(
+            b"ab cd_ef gh\x00ij  kl".to_vec(),
+        );
+        let cs = hhd_core::encoding::TextCharset::WindowsAnsi;
+        // letters + underscore form one identifier run
+        assert_eq!(word_range_at(&doc, 6, cs), (3, 8));
+        assert_eq!(word_range_at(&doc, 5, cs), (3, 8));
+        assert_eq!(word_range_at(&doc, 0, cs), (0, 2));
+        assert_eq!(word_range_at(&doc, 10, cs), (9, 11));
+        // control byte and space: no word (empty range)
+        assert_eq!(word_range_at(&doc, 11, cs), (11, 11));
+        assert_eq!(word_range_at(&doc, 2, cs), (2, 2));
+        assert_eq!(word_range_at(&doc, 12, cs), (12, 14));
+    }
 
     #[test]
     fn hex_pitch_matches_hxd_three_advances_at_group_one() {

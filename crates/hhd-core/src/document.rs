@@ -732,20 +732,29 @@ impl HexDocument {
     }
 
     /// Write to `path` and adopt it as this document's file (Save As).
+    /// Undo history is preserved across the save (buffers/pieces stay
+    /// valid; only the saved-state snapshot and path move).
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> DocResult<()> {
         let path = path.as_ref().to_path_buf();
+        if self.path.as_deref() == Some(path.as_path()) {
+            return self.save();
+        }
         {
             let mut f = File::create(&path)?;
             self.write_to(&mut f)?;
             f.flush()?;
         }
-        self.adopt_file(path)
+        self.path = Some(path);
+        self.saved_pieces = self.pieces.clone();
+        Ok(())
     }
 
     /// Save over the associated path, via a temp file + rename so a crash
-    /// mid-save cannot truncate the original. On Windows the temp file is
-    /// renamed over the target after our own handle to it is dropped.
-    /// Undo history is cleared by a save (pieces are re-based on the file).
+    /// mid-save cannot truncate the original. Undo history survives the
+    /// save (like HxD): pieces/buffers are kept, so base-piece reads keep
+    /// hitting the pre-save file handle (opened with FILE_SHARE_DELETE,
+    /// which also permits the rename over it). If the rename still fails,
+    /// fall back to re-basing on whatever is at dest (undo cleared).
     pub fn save(&mut self) -> DocResult<()> {
         let dest = self.path.clone().ok_or(DocError::NoPath)?;
         let mut tmp_name = dest.clone().into_os_string();
@@ -756,16 +765,20 @@ impl HexDocument {
             self.write_to(&mut f)?;
             f.flush()?;
         }
-        // Drop our handle to dest before renaming over it (Windows).
-        self.buffers = vec![Buffer::Base(Arc::new(MemorySource::empty()))];
-        self.pieces = Vec::new();
-        if let Err(e) = std::fs::rename(&tmp, &dest) {
-            let _ = std::fs::remove_file(&tmp);
-            // Re-open whatever is currently at dest so the doc stays usable.
-            let _ = self.adopt_file(dest.clone());
-            return Err(DocError::Io(e));
+        match std::fs::rename(&tmp, &dest) {
+            Ok(()) => {
+                self.saved_pieces = self.pieces.clone();
+                Ok(())
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                // Re-open whatever is currently at dest so the doc stays usable.
+                self.buffers = vec![Buffer::Base(Arc::new(MemorySource::empty()))];
+                self.pieces = Vec::new();
+                let _ = self.adopt_file(dest.clone());
+                Err(DocError::Io(e))
+            }
         }
-        self.adopt_file(dest)
     }
 }
 
@@ -948,6 +961,39 @@ mod tests {
         let mut buf = Vec::new();
         d2.write_to(&mut Cursor::new(&mut buf)).unwrap();
         assert_eq!(buf, b"aZc");
+    }
+
+    #[test]
+    fn save_preserves_undo_history() {
+        let dir = std::env::temp_dir().join("hhd-core-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("undo-save.bin");
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, b"abc").unwrap();
+        let mut d = HexDocument::open_path(&path).unwrap();
+        d.overwrite(1, b"Z").unwrap();
+        assert!(d.is_modified());
+        d.save().unwrap();
+        assert!(!d.is_modified());
+        assert_eq!(std::fs::read(&path).unwrap(), b"aZc");
+        // Undo after save: back to pre-edit bytes, modified again.
+        assert!(d.undo().is_some());
+        assert_eq!(d.read_range(0, 3).unwrap(), b"abc");
+        assert!(d.is_modified());
+        // Redo returns to the saved state (unmodified again).
+        assert!(d.redo().is_some());
+        assert_eq!(d.read_range(0, 3).unwrap(), b"aZc");
+        assert!(!d.is_modified());
+        // Save As to a new path also preserves undo.
+        let path2 = dir.join("undo-save-as.bin");
+        let _ = std::fs::remove_file(&path2);
+        d.overwrite(0, b"Y").unwrap();
+        d.save_as(&path2).unwrap();
+        assert_eq!(std::fs::read(&path2).unwrap(), b"YZc");
+        assert!(d.undo().is_some());
+        assert_eq!(d.read_range(0, 3).unwrap(), b"aZc");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&path2);
     }
 
     #[test]

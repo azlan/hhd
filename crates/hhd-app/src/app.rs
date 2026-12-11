@@ -315,6 +315,24 @@ pub fn ctx_menu_move(current: Option<usize>, delta: i32, count: usize) -> Option
     }
 }
 
+/// Known font-family -> font-file mapping for the Options font-family
+/// name when no font file was picked (best-effort, by Windows Fonts
+/// filenames). Returns the file name inside the Fonts directory.
+pub fn font_file_name_for_family(name: &str) -> Option<&'static str> {
+    let n = name.to_lowercase();
+    const MAP: [(&str, &str); 8] = [
+        ("consolas", "consola.ttf"),
+        ("courier new", "cour.ttf"),
+        ("lucida console", "lucon.ttf"),
+        ("cascadia mono", "CascadiaMono.ttf"),
+        ("cascadia code", "CascadiaCode.ttf"),
+        ("jetbrains mono", "JetBrainsMono-Regular.ttf"),
+        ("fira code", "FiraCode-Regular.ttf"),
+        ("dejavu sans mono", "DejaVuSansMono.ttf"),
+    ];
+    MAP.iter().find(|(pat, _)| n.contains(pat)).map(|(_, f)| *f)
+}
+
 pub(crate) fn clipboard_has_text() -> bool {
     match arboard::Clipboard::new() {
         Ok(mut cb) => cb.get_text().map(|t| !t.is_empty()).unwrap_or(false),
@@ -841,6 +859,9 @@ pub struct App {
     pub search_results_open: bool,
     pub search_row: Option<usize>,
     pub search_results: Vec<(Offset, usize)>,
+    // Results dock tab: 0 = Checksum, 1 = Search (HxD dock order)
+    pub search_dock_tab: usize,
+    pub checksum_expected: String,
 
     pub select_block_open: bool,
     pub block_from: String,
@@ -862,6 +883,9 @@ pub struct App {
     pub font_path: String,
     /// Path whose font bytes are already registered with egui (runtime).
     pub font_loaded_path: String,
+    /// Memoised family->file resolution for `font_family` (runtime).
+    pub font_resolved_path: String,
+    pub font_resolved_for: String,
     pub fmt_offset_fg: [u8; 4],
     pub fmt_data_fg: [u8; 4],
     pub fmt_data_odd_fg: [u8; 4],
@@ -1012,6 +1036,8 @@ impl App {
             search_results_open: false,
             search_row: None,
             search_results: Vec::new(),
+            search_dock_tab: 1,
+            checksum_expected: String::new(),
             select_block_open: false,
             block_from: String::new(),
             block_to: String::new(),
@@ -1028,6 +1054,8 @@ impl App {
             font_size: saved.font_size,
             font_path: saved.font_path.clone(),
             font_loaded_path: String::new(),
+            font_resolved_path: String::new(),
+            font_resolved_for: String::new(),
             fmt_offset_fg: saved.fmt_offset_fg,
             fmt_data_fg: saved.fmt_data_fg,
             fmt_data_odd_fg: saved.fmt_data_odd_fg,
@@ -1458,12 +1486,43 @@ impl App {
         self.inspector_texts.clear();
     }
 
+    /// Effective custom-font file: the picked file, else the system
+    /// font resolved from the configured family name (memoised).
+    fn effective_font_path(&mut self) -> String {
+        if !self.font_path.is_empty() {
+            return self.font_path.clone();
+        }
+        if self.font_resolved_for != self.font_family {
+            self.font_resolved_for = self.font_family.clone();
+            self.font_resolved_path = font_file_name_for_family(&self.font_family)
+                .and_then(|_file| {
+                    #[cfg(windows)]
+                    {
+                        let windir =
+                            std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+                        let p = std::path::PathBuf::from(windir).join("Fonts").join(_file);
+                        if p.is_file() {
+                            return Some(p.display().to_string());
+                        }
+                    }
+                    None
+                })
+                .unwrap_or_default();
+        }
+        self.font_resolved_path.clone()
+    }
+
     /// Editor font: configured size (0 = default 15) and family. A custom
     /// TTF/OTF from Options > Format is registered as "hhd-custom" by
     /// `ensure_custom_font`; without one we fall back to egui monospace.
     pub fn mono_font(&self) -> egui::FontId {
         let size = if self.font_size > 0.0 { self.font_size } else { 15.0 };
-        if !self.font_path.is_empty() && self.font_loaded_path == self.font_path {
+        let eff = if !self.font_path.is_empty() {
+            self.font_path.as_str()
+        } else {
+            self.font_resolved_path.as_str()
+        };
+        if !eff.is_empty() && self.font_loaded_path == eff {
             egui::FontId::new(size, egui::FontFamily::Name("hhd-custom".into()))
         } else {
             egui::FontId::monospace(size)
@@ -1472,7 +1531,7 @@ impl App {
 
     /// Register the configured custom font file with egui (once per path).
     fn ensure_custom_font(&mut self, ctx: &egui::Context) {
-        let path = self.font_path.clone();
+        let path = self.effective_font_path();
         if path.is_empty() || path == self.font_loaded_path {
             return;
         }
@@ -2114,6 +2173,7 @@ impl App {
         self.search_results = hits.clone();
         self.search_row = None;
         self.search_results_open = true;
+        self.search_dock_tab = 1;
         if let Some(&(h, l)) = hits.last() {
             if let Some(tab) = self.active_tab_mut() {
                 tab.select_range(h, h + l as u64);
@@ -3848,7 +3908,21 @@ impl eframe::App for App {
                 .default_height(190.0)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(format!("Search ({} hits)", results.len()));
+                        if ui.selectable_label(self.search_dock_tab == 0, "Checksum").clicked() {
+                            self.search_dock_tab = 0;
+                            if self.checksum_results.is_empty() && self.checksum_rx.is_none() {
+                                self.spawn_checksums();
+                            }
+                        }
+                        if ui
+                            .selectable_label(
+                                self.search_dock_tab == 1,
+                                format!("Search ({} hits)", results.len()),
+                            )
+                            .clicked()
+                        {
+                            self.search_dock_tab = 1;
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button("x").clicked() {
                                 self.search_results_open = false;
@@ -3856,6 +3930,60 @@ impl eframe::App for App {
                         });
                     });
                     ui.separator();
+                    if self.search_dock_tab == 0 {
+                        ui.horizontal(|ui| {
+                            ui.label(if self.checksum_scope.is_empty() {
+                                "Selection, or whole file if nothing is selected"
+                            } else {
+                                &self.checksum_scope
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("Refresh").clicked() {
+                                    self.spawn_checksums();
+                                }
+                            });
+                        });
+                        if self.checksum_rx.is_some() {
+                            ui.label("Calculating...");
+                        }
+                        egui::ScrollArea::both().show(ui, |ui| {
+                            egui::Grid::new("dock_checksums").num_columns(2).striped(true).show(ui, |ui| {
+                                ui.label("Algorithm");
+                                ui.label("Checksum");
+                                ui.end_row();
+                                for (algo, val) in self.checksum_results.clone() {
+                                    ui.label(algo);
+                                    ui.add(egui::Label::new(val).selectable(true));
+                                    ui.end_row();
+                                }
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Expected result:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.checksum_expected)
+                                    .desired_width(300.0),
+                            );
+                            let exp = self.checksum_expected.trim().to_string();
+                            if !exp.is_empty() {
+                                match self
+                                    .checksum_results
+                                    .iter()
+                                    .find(|(_, v)| v.eq_ignore_ascii_case(&exp))
+                                {
+                                    Some((algo, _)) => {
+                                        ui.label(format!("Matches {algo}"));
+                                    }
+                                    None if self.checksum_rx.is_none()
+                                        && !self.checksum_results.is_empty() =>
+                                    {
+                                        ui.label("No match");
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        });
+                    } else {
                     egui::ScrollArea::both().show(ui, |ui| {
                         egui::Grid::new("search_results_grid").num_columns(3).striped(true).show(ui, |ui| {
                             ui.label("Offset");
@@ -3919,6 +4047,7 @@ impl eframe::App for App {
                             }
                         });
                     });
+                    }
                 });
         }
 
@@ -5404,7 +5533,9 @@ impl App {
                     mag as i128
                 }
                 GotoRelative::Current => caret as i128 + sign * mag as i128,
-                GotoRelative::End => len as i128 - mag as i128,
+                // HxD probed: end-relative counts back from the LAST
+                // byte (End+0 -> len-1, End+0x10 -> len-1-0x10).
+                GotoRelative::End => len as i128 - 1 - mag as i128,
             };
             if !(0..=len as i128).contains(&t) {
                 return Err(format!(
@@ -5573,7 +5704,8 @@ impl App {
                     }
                 }
                 tab.doc.end_group();
-                tab.caret = s;
+                // HxD probed: selection cleared, caret at the range end.
+                tab.caret = e.min(tab.doc.len());
                 tab.anchor = None;
                 tab.nibble_pos = 0;
                 self.fill_open = false;
@@ -5963,6 +6095,38 @@ mod tests {
     }
 
     #[test]
+    fn goto_end_counts_back_from_last_byte() {
+        // HxD probed on a 512-byte file: End+0 -> 0x1FF, End+0x10 ->
+        // 0x1EF, End+0x20 -> 0x1DF (i.e. (len-1) - magnitude).
+        let mut app = app_with(&vec![0u8; 512]);
+        app.goto_base = OffsetBase::Hex;
+        app.goto_relative = GotoRelative::End;
+        app.goto_text = "0".into();
+        app.do_goto();
+        assert_eq!(app.tabs[0].caret, 511);
+        app.goto_text = "10".into();
+        app.do_goto();
+        assert_eq!(app.tabs[0].caret, 495);
+        app.goto_relative = GotoRelative::Begin;
+        app.goto_text = "10".into();
+        app.do_goto();
+        assert_eq!(app.tabs[0].caret, 16);
+    }
+
+    #[test]
+    fn font_family_mapping() {
+        assert_eq!(font_file_name_for_family("Consolas"), Some("consola.ttf"));
+        assert_eq!(font_file_name_for_family("Courier New"), Some("cour.ttf"));
+        assert_eq!(font_file_name_for_family("Lucida Console"), Some("lucon.ttf"));
+        assert_eq!(
+            font_file_name_for_family("Cascadia Code"),
+            Some("CascadiaCode.ttf")
+        );
+        assert_eq!(font_file_name_for_family(""), None);
+        assert_eq!(font_file_name_for_family("No Such Font XYZ"), None);
+    }
+
+    #[test]
     fn fill_presets_and_field_commit() {
         assert_eq!(fill_preset_passes(false), vec![WipePass::Hex(vec![0x00])]);
         assert_eq!(
@@ -6010,7 +6174,7 @@ mod tests {
         app.do_fill_passes();
         assert!(!app.fill_open);
         assert_eq!(app.tabs[0].doc.read_range(0, 5).unwrap(), vec![0, 0, 0, 0, 5]);
-        assert_eq!(app.tabs[0].caret, 0);
+        assert_eq!(app.tabs[0].caret, 4); // range end, selection cleared (HxD)
         assert!(app.tabs[0].selection_range().is_none());
         // One undo restores the original bytes (single group).
         let _ = app.tabs[0].doc.undo();
