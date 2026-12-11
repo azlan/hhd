@@ -362,6 +362,7 @@ pub fn show_hex_view(app: &mut App, ui: &mut egui::Ui) {
                     if shift_held {
                         if tab.anchor.is_none() {
                             tab.anchor = Some(tab.caret);
+                            tab.anchor_nibble = tab.nibble_pos;
                         }
                         tab.drag_anchor = tab.anchor;
                     } else {
@@ -374,6 +375,7 @@ pub fn show_hex_view(app: &mut App, ui: &mut egui::Ui) {
                 } else if response.dragged() {
                     if tab.anchor.is_none() {
                         tab.anchor = tab.drag_anchor;
+                        tab.anchor_nibble = 0;
                     }
                     tab.caret = off;
                     tab.column = column;

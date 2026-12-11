@@ -71,9 +71,12 @@ cargo test --workspace                     # 30 backend + frontend-logic tests
   (Checksum-8/16/32/64, CRC-16, CRC-16/CCITT-FALSE, CRC-32, CRC-32C,
   MD5, SHA-1/256/384/512; custom-width checksum in the backend),
   statistics histogram + Shannon entropy.
-- Tools: Insert bytes, Fill selection, import Intel HEX / Motorola
-  S-Record (sparse, gaps become undefined regions), export Intel HEX /
-  S-Record / C array (gaps preserved as record breaks).
+- File/Edit: Insert bytes, Fill selection, recent files, Save all /
+  Save selection, import Intel HEX / Motorola S-Record (sparse, gaps
+  become undefined regions), export Intel HEX / S-Record / C array
+  (gaps preserved as record breaks), Edit > Copy as (Pascal, C, C#,
+  Java, Visual Basic .NET and PureBasic source arrays, plus Editor
+  view / HTML / RTF / TeX formatted copies of the selection).
 - Status bar like HxD: `Offset(h)` (click → Go to), `Block(h): a-b` +
   `Length(h)` when selected (click → Select block dialog: From/To or
   Length), `* Modified *`, Insert/Overwrite.
@@ -96,7 +99,7 @@ cargo test --workspace                     # 30 backend + frontend-logic tests
 | Up/Down, PgUp/PgDn | Row / page (nibble slot preserved) |
 | Home / End | Row start / after the row's last byte |
 | Ctrl+Home / Ctrl+End | Start / EOF position |
-| Esc | Clear selection; from a text field, back to the editor |
+| Esc | Clear selection; close Find dialog; from a text field, back to editor |
 
 ## Platform plan (Windows now, Linux/Wayland later)
 
@@ -113,7 +116,7 @@ Deliberately not yet implemented (HxD has them; see its readme):
 disk editor, RAM/process-memory editor, file compare, split/concatenate,
 shredder (secure delete), printing, data-type-converter plugins,
 custom-checksum settings UI (backend supports it), ETL import,
-export to Pascal/Java/VB/C#/PureBasic/HTML/RTF/TeX, preferences dialog,
+preferences dialog,
 multiple floating windows. Also: charsets beyond Windows (ANSI) currently
 fall back to Latin-1 behaviour in the text column; saving clears undo
 history; double-click word boundaries approximate HxD's

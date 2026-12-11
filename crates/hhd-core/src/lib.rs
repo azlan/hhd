@@ -8,6 +8,7 @@
 //! reuses this crate unchanged.
 
 pub mod checksum;
+pub mod copyas;
 pub mod document;
 pub mod encoding;
 pub mod formats;
@@ -15,6 +16,7 @@ pub mod inspector;
 pub mod search;
 
 pub use checksum::{ChecksumAlgo};
+pub use copyas::CopyAsFormat;
 pub use document::{ByteInfo, DocError, HexDocument, Offset, OffsetBase};
 pub use encoding::TextCharset;
 pub use inspector::{Endian, InspectorRow, ValueKind};

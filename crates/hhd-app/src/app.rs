@@ -8,6 +8,7 @@ use hhd_core::document::{HexDocument, Offset, OffsetBase};
 use hhd_core::encoding::{encode_char, TextCharset};
 use hhd_core::formats::{export_c_array, export_intel_hex, export_srecord, import_intel_hex, import_srecord};
 use hhd_core::inspector::{encode_value, inspect, Endian, ValueKind};
+use hhd_core::copyas::{format_copy_as, CopyAsFormat};
 use hhd_core::search::{find_all_from, format_hex_dump, parse_hex_dump, parse_hex_pattern, replace_all};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -55,6 +56,56 @@ pub fn offset_width(len: Offset, base: OffsetBase) -> usize {
     fmt_offset(len, base).len().max(8)
 }
 
+/// Local wall-clock stamp for Copy-as headers ("11/12/2026 3:04:06 PM",
+/// HxD's format). Windows uses GetLocalTime; other platforms currently
+/// fall back to UTC.
+fn local_stamp_now() -> String {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+        extern "system" {
+            fn GetLocalTime(st: *mut SystemTime);
+        }
+        let mut st = SystemTime {
+            year: 0,
+            month: 0,
+            day_of_week: 0,
+            day: 0,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            milliseconds: 0,
+        };
+        unsafe { GetLocalTime(&mut st) };
+        hhd_core::copyas::format_stamp(
+            st.year as i64,
+            st.month as u32,
+            st.day as u32,
+            st.hour as u32,
+            st.minute as u32,
+            st.second as u32,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        hhd_core::copyas::format_stamp_from_unix(secs, 0)
+    }
+}
+
 /// Parse an unsigned magnitude in `base` (optional 0x / h suffix for hex).
 pub fn parse_base_value(text: &str, base: OffsetBase) -> Result<u64, String> {
     let t = text.trim();
@@ -78,6 +129,8 @@ pub struct Tab {
     pub caret: Offset,
     /// Selection anchor; selection is anchor..=caret (inclusive byte caret).
     pub anchor: Option<Offset>,
+    /// Nibble slot (0 or 1) of the anchor caret position.
+    pub anchor_nibble: u8,
     /// Caret position within the byte: 0 = before high nibble, 1 = between
     /// the nibbles (HxD's nibble-caret model; applies in both columns).
     pub nibble_pos: u8,
@@ -103,6 +156,7 @@ impl Tab {
             doc,
             caret: 0,
             anchor: None,
+            anchor_nibble: 0,
             nibble_pos: 0,
             edit_group_open: false,
             column: Column::Hex,
@@ -130,13 +184,24 @@ impl Tab {
             None => "Untitled".into(),
         }
     }
-    /// (start, end_exclusive) of the current selection, if any.
+    /// (start, end_exclusive) of the current selection, if any. HxD's
+    /// caret-position model: the selection covers the bytes overlapped by
+    /// the interval between anchor and caret slot positions, so extending
+    /// onto a fresh byte at nibble 0 does not include that byte yet
+    /// (Shift+Right once from a fresh caret selects exactly one byte).
     pub fn selection_range(&self) -> Option<(Offset, Offset)> {
         let a = self.anchor?;
-        let (lo, hi) = if a <= self.caret { (a, self.caret) } else { (self.caret, a) };
-        let hi = (hi + 1).min(self.doc.len());
-        if lo < hi {
-            Some((lo, hi))
+        let apos = a as i128 * 2 + self.anchor_nibble as i128;
+        let cpos = self.slot();
+        let (lo, hi) = if apos <= cpos { (apos, cpos) } else { (cpos, apos) };
+        if lo == hi {
+            return None;
+        }
+        let lo_byte = (lo / 2) as u64;
+        let hi_byte = ((hi - 1) / 2 + 1) as u64;
+        let hi_byte = hi_byte.min(self.doc.len());
+        if lo_byte < hi_byte {
+            Some((lo_byte, hi_byte))
         } else {
             None
         }
@@ -144,8 +209,15 @@ impl Tab {
     pub fn select_range(&mut self, start: Offset, end_exclusive: Offset) {
         self.close_nibble_group();
         self.anchor = Some(start);
-        self.caret = end_exclusive.saturating_sub(1).max(start);
-        self.nibble_pos = 0;
+        self.anchor_nibble = 0;
+        if end_exclusive > start {
+            // caret at nibble 1 of the last byte = selection end position
+            self.caret = end_exclusive - 1;
+            self.nibble_pos = 1;
+        } else {
+            self.caret = start;
+            self.nibble_pos = 0;
+        }
     }
     /// Commit an in-progress nibble-pair undo group (typing a byte).
     pub fn close_nibble_group(&mut self) {
@@ -163,6 +235,7 @@ impl Tab {
         if extend {
             if self.anchor.is_none() {
                 self.anchor = Some(self.caret);
+                self.anchor_nibble = self.nibble_pos;
             }
         } else {
             self.anchor = None;
@@ -251,6 +324,7 @@ impl Tab {
 pub(crate) enum ConfirmKind {
     Tab(usize),
     All,
+    CloseAll,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,7 +339,7 @@ enum Action {
     Redo,
     Cut,
     CopyText,
-    CopyHex,
+    CopyAs(CopyAsFormat),
     PasteInsert,
     PasteOverwrite,
     SelectAll,
@@ -277,7 +351,6 @@ enum Action {
     FindPrev,
     ReplaceOpen,
     Goto,
-    ToggleInspector,
     Checksums,
     Statistics,
     ExportIntel,
@@ -288,6 +361,12 @@ enum Action {
     SelectBlock,
     Refresh,
     About,
+    SaveAll,
+    CloseAll,
+    SaveSelection,
+    SwitchTab(usize),
+    OpenRecent(usize),
+    CopyOffset,
 }
 
 pub struct App {
@@ -567,6 +646,100 @@ impl App {
         }
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
+        }
+    }
+
+    /// Save every modified tab (untitled ones go through Save As, like the
+    /// quit-confirmation loop). Returns false on the first failure.
+    fn save_all_tabs(&mut self) -> bool {
+        let mut all = true;
+        for i in 0..self.tabs.len() {
+            if self.tabs[i].doc.is_modified() {
+                let prev = self.active;
+                self.active = i;
+                if !self.save_active() {
+                    all = false;
+                }
+                self.active = prev;
+            }
+        }
+        all
+    }
+
+    fn request_close_all(&mut self) {
+        if self.tabs.iter().any(|t| t.doc.is_modified()) {
+            self.confirm = Some(ConfirmKind::CloseAll);
+        } else {
+            self.close_all_now();
+        }
+    }
+
+    fn close_all_now(&mut self) {
+        self.tabs.clear();
+        self.active = 0;
+        self.untitled_counter += 1;
+        self.new_tab(HexDocument::new_empty(), None);
+    }
+
+    /// Save just the selected bytes to a new file (HxD: Save selection).
+    fn save_selection(&mut self) {
+        let Some(tab) = self.active_tab() else { return };
+        let Some((s, e)) = tab.selection_range() else {
+            self.status_message = "No selection to save".into();
+            return;
+        };
+        let data = tab.doc.read_range(s, e - s).unwrap_or_default();
+        let stem = tab
+            .doc
+            .path()
+            .and_then(|p| p.file_stem())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "untitled".into());
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Save selection")
+            .set_file_name(format!("{stem}-selection.bin"))
+            .save_file()
+        else {
+            return;
+        };
+        match std::fs::write(&path, &data) {
+            Ok(()) => self.status_message = format!("Saved selection to {}", path.display()),
+            Err(e) => self.error_text = Some(format!("Cannot save selection:\n{e}")),
+        }
+    }
+
+    /// Copy the selection (or the caret byte) in a Copy-as format.
+    fn copy_selection_as(&mut self, ctx: &egui::Context, fmt: CopyAsFormat) {
+        let Some(tab) = self.active_tab() else { return };
+        let (s, e) = match tab.selection_range() {
+            Some(r) => r,
+            None => (tab.caret, (tab.caret + 1).min(tab.doc.len())),
+        };
+        if s >= e {
+            return;
+        }
+        let data = tab.doc.read_range(s, e - s).unwrap_or_default();
+        let title = tab
+            .doc
+            .path()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| tab.title());
+        let text = format_copy_as(fmt, &data, s, &title, &local_stamp_now(), self.bytes_per_row, self.charset);
+        ctx.copy_text(text.clone());
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.set_text(text);
+        }
+        self.status_message = format!("Copied {} byte(s)", e - s);
+    }
+
+    /// Alt+Ins / Edit > Copy offset: caret offset in the current base.
+    fn copy_caret_offset(&mut self, ctx: &egui::Context) {
+        if let Some(t) = self.active_tab() {
+            let s = fmt_offset(t.caret, self.offset_base);
+            ctx.copy_text(s.clone());
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                let _ = cb.set_text(s);
+            }
         }
     }
 
@@ -1236,6 +1409,23 @@ impl App {
             Action::SaveAs => {
                 self.save_as_active();
             }
+            Action::SaveAll => {
+                if self.save_all_tabs() {
+                    self.status_message = "Saved all".into();
+                }
+            }
+            Action::SaveSelection => self.save_selection(),
+            Action::CloseAll => self.request_close_all(),
+            Action::SwitchTab(i) => {
+                if i < self.tabs.len() {
+                    self.active = i;
+                }
+            }
+            Action::OpenRecent(i) => {
+                if let Some(p) = self.recent_files.get(i).cloned() {
+                    self.open_path(p, None);
+                }
+            }
             Action::CloseTab => {
                 let i = self.active;
                 self.request_close_tab(i);
@@ -1286,7 +1476,8 @@ impl App {
                 self.delete_selection();
             }
             Action::CopyText => self.copy_selection(ctx, false),
-            Action::CopyHex => self.copy_selection(ctx, true),
+            Action::CopyAs(fmt) => self.copy_selection_as(ctx, fmt),
+            Action::CopyOffset => self.copy_caret_offset(ctx),
             Action::PasteOverwrite => self.paste(false),
             Action::PasteInsert => self.paste(true),
             Action::SelectAll => {
@@ -1294,8 +1485,9 @@ impl App {
                     t.close_nibble_group();
                     if t.doc.len() > 0 {
                         t.anchor = Some(0);
+                        t.anchor_nibble = 0;
                         t.caret = t.doc.len() - 1;
-                        t.nibble_pos = 0;
+                        t.nibble_pos = 1;
                     }
                 }
             }
@@ -1319,9 +1511,6 @@ impl App {
                 self.goto_base = self.offset_base;
                 self.goto_error.clear();
                 self.goto_open = true;
-            }
-            Action::ToggleInspector => {
-                self.show_inspector = !self.show_inspector;
             }
             Action::Checksums => {
                 self.checksums_open = true;
@@ -1602,13 +1791,7 @@ impl App {
         }
         // Alt+Ins: copy current offset (in the offset base, e.g. "2A")
         if consume(ctx, Modifiers::ALT, Key::Insert) {
-            if let Some(t) = self.active_tab() {
-                let s = fmt_offset(t.caret, self.offset_base);
-                ctx.copy_text(s.clone());
-                if let Ok(mut cb) = arboard::Clipboard::new() {
-                    let _ = cb.set_text(s);
-                }
-            }
+            self.copy_caret_offset(ctx);
             return;
         }
 
@@ -1648,6 +1831,12 @@ impl App {
             return;
         }
         if consume(ctx, Modifiers::NONE, Key::Escape) {
+            if self.find_open {
+                // HxD: Esc closes the Find dialog (one Esc first blurs a
+                // focused text field back to the editor, via the focus guard)
+                self.find_open = false;
+                return;
+            }
             if let Some(t) = self.active_tab_mut() {
                 t.close_nibble_group();
                 t.anchor = None;
@@ -1876,59 +2065,135 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
                 let a = &mut actions;
+                let can_undo = self
+                    .tabs
+                    .get(self.active)
+                    .map(|t| t.doc.can_undo())
+                    .unwrap_or(false);
                 ui.menu_button("File", |ui| {
                     if ui.button("New").clicked() { a.push(Action::New); ui.close_menu(); }
                     if ui.button("Open...").clicked() { a.push(Action::Open); ui.close_menu(); }
+                    ui.menu_button("Recent files", |ui| {
+                        if self.recent_files.is_empty() {
+                            ui.label("(none)");
+                        }
+                        for (i, p) in self.recent_files.iter().enumerate() {
+                            if ui.button(p.display().to_string()).clicked() {
+                                a.push(Action::OpenRecent(i));
+                                ui.close_menu();
+                            }
+                        }
+                    });
                     ui.separator();
                     if ui.button("Save").clicked() { a.push(Action::Save); ui.close_menu(); }
                     if ui.button("Save as...").clicked() { a.push(Action::SaveAs); ui.close_menu(); }
+                    if ui.button("Save all").clicked() { a.push(Action::SaveAll); ui.close_menu(); }
+                    if ui.button("Save selection...").clicked() { a.push(Action::SaveSelection); ui.close_menu(); }
+                    ui.separator();
+                    ui.menu_button("Import", |ui| {
+                        if ui.button("Intel HEX...").clicked() { a.push(Action::ImportIntel); ui.close_menu(); }
+                        if ui.button("Motorola S-Record...").clicked() { a.push(Action::ImportSRecord); ui.close_menu(); }
+                    });
+                    ui.menu_button("Export", |ui| {
+                        if ui.button("Intel HEX...").clicked() { a.push(Action::ExportIntel); ui.close_menu(); }
+                        if ui.button("Motorola S-Record...").clicked() { a.push(Action::ExportSRecord); ui.close_menu(); }
+                        if ui.button("C array...").clicked() { a.push(Action::ExportC); ui.close_menu(); }
+                    });
                     ui.separator();
                     if ui.button("Close").clicked() { a.push(Action::CloseTab); ui.close_menu(); }
+                    if ui.button("Close all").clicked() { a.push(Action::CloseAll); ui.close_menu(); }
+                    ui.separator();
                     if ui.button("Exit").clicked() { a.push(Action::Quit); ui.close_menu(); }
                 });
                 ui.menu_button("Edit", |ui| {
-                    if ui.button("Undo").clicked() { a.push(Action::Undo); ui.close_menu(); }
-                    if ui.button("Redo").clicked() { a.push(Action::Redo); ui.close_menu(); }
-                    ui.separator();
+                    if ui.add_enabled(can_undo, egui::Button::new("Undo")).clicked() { a.push(Action::Undo); ui.close_menu(); }
                     if ui.button("Cut").clicked() { a.push(Action::Cut); ui.close_menu(); }
                     if ui.button("Copy").clicked() { a.push(Action::CopyText); ui.close_menu(); }
-                    if ui.button("Copy as hex dump").clicked() { a.push(Action::CopyHex); ui.close_menu(); }
-                    if ui.button("Paste (overwrite)").clicked() { a.push(Action::PasteOverwrite); ui.close_menu(); }
-                    if ui.button("Paste (insert)").clicked() { a.push(Action::PasteInsert); ui.close_menu(); }
+                    if ui.button("Paste insert").clicked() { a.push(Action::PasteInsert); ui.close_menu(); }
+                    if ui.button("Paste write").clicked() { a.push(Action::PasteOverwrite); ui.close_menu(); }
+                    if ui.button("Delete").clicked() { a.push(Action::DeleteSel); ui.close_menu(); }
                     ui.separator();
-                    if ui.button("Select all").clicked() { a.push(Action::SelectAll); ui.close_menu(); }
-                    if ui.button("Select block...").clicked() { a.push(Action::SelectBlock); ui.close_menu(); }
+                    ui.menu_button("Copy as", |ui| {
+                        for (label, fmt) in [
+                            ("Pascal", CopyAsFormat::Pascal),
+                            ("C", CopyAsFormat::C),
+                            ("C#", CopyAsFormat::CSharp),
+                            ("Java", CopyAsFormat::Java),
+                            ("Visual Basic .NET", CopyAsFormat::VbNet),
+                            ("PureBasic", CopyAsFormat::PureBasic),
+                        ] {
+                            if ui.button(label).clicked() { a.push(Action::CopyAs(fmt)); ui.close_menu(); }
+                        }
+                        ui.separator();
+                        for (label, fmt) in [
+                            ("Editor view", CopyAsFormat::EditorView),
+                            ("HTML", CopyAsFormat::Html),
+                            ("Richtext", CopyAsFormat::Rtf),
+                            ("TeX", CopyAsFormat::Tex),
+                        ] {
+                            if ui.button(label).clicked() { a.push(Action::CopyAs(fmt)); ui.close_menu(); }
+                        }
+                    });
                     if ui.button("Insert bytes...").clicked() { a.push(Action::InsertBytes); ui.close_menu(); }
                     if ui.button("Fill selection...").clicked() { a.push(Action::FillSelection); ui.close_menu(); }
-                    if ui.button("Delete selection").clicked() { a.push(Action::DeleteSel); ui.close_menu(); }
+                    ui.separator();
+                    if ui.button("Select block...").clicked() { a.push(Action::SelectBlock); ui.close_menu(); }
+                    if ui.button("Select all").clicked() { a.push(Action::SelectAll); ui.close_menu(); }
+                    if ui.button("Copy offset").clicked() { a.push(Action::CopyOffset); ui.close_menu(); }
                 });
                 ui.menu_button("Search", |ui| {
                     if ui.button("Find...").clicked() { a.push(Action::FindOpen); ui.close_menu(); }
+                    if ui.button("Replace...").clicked() { a.push(Action::ReplaceOpen); ui.close_menu(); }
+                    ui.separator();
                     if ui.button("Find next").clicked() { a.push(Action::FindNext); ui.close_menu(); }
                     if ui.button("Find previous").clicked() { a.push(Action::FindPrev); ui.close_menu(); }
-                    if ui.button("Replace...").clicked() { a.push(Action::ReplaceOpen); ui.close_menu(); }
                     ui.separator();
                     if ui.button("Go to offset...").clicked() { a.push(Action::Goto); ui.close_menu(); }
                 });
                 ui.menu_button("View", |ui| {
-                    ui.label("Bytes per row is in the toolbar");
+                    ui.checkbox(&mut self.show_inspector, "Data inspector");
+                    ui.checkbox(&mut self.adapt_width, "Adapt to window width");
                     ui.separator();
-                    let mut show = self.show_inspector;
-                    if ui.checkbox(&mut show, "Data inspector").clicked() {
-                        a.push(Action::ToggleInspector);
-                    }
+                    ui.menu_button("Bytes per row", |ui| {
+                        for v in [8usize, 16, 32, 48, 64, 128] {
+                            ui.radio_value(&mut self.bytes_per_row, v, format!("{v}"));
+                        }
+                    });
+                    ui.menu_button("Text encoding", |ui| {
+                        for cs in TextCharset::ALL {
+                            ui.radio_value(&mut self.charset, cs, cs.label());
+                        }
+                    });
+                    ui.menu_button("Offset base", |ui| {
+                        ui.radio_value(&mut self.offset_base, OffsetBase::Hex, "Hexadecimal");
+                        ui.radio_value(&mut self.offset_base, OffsetBase::Decimal, "Decimal");
+                        ui.radio_value(&mut self.offset_base, OffsetBase::Octal, "Octal");
+                    });
+                    ui.menu_button("Visible columns", |ui| {
+                        ui.radio_value(&mut self.visible_columns, VisibleColumns::Both, "Hex and text");
+                        ui.radio_value(&mut self.visible_columns, VisibleColumns::HexOnly, "Hex only");
+                        ui.radio_value(&mut self.visible_columns, VisibleColumns::TextOnly, "Text only");
+                    });
+                    ui.menu_button("Byte group size", |ui| {
+                        for v in [1usize, 2, 4, 8, 16] {
+                            ui.radio_value(&mut self.byte_group, v, format!("{v}"));
+                        }
+                    });
+                    ui.separator();
+                    if ui.button("Refresh").clicked() { a.push(Action::Refresh); ui.close_menu(); }
                 });
                 ui.menu_button("Analysis", |ui| {
                     if ui.button("Checksums...").clicked() { a.push(Action::Checksums); ui.close_menu(); }
                     if ui.button("Statistics...").clicked() { a.push(Action::Statistics); ui.close_menu(); }
                 });
-                ui.menu_button("Tools", |ui| {
-                    if ui.button("Export Intel HEX...").clicked() { a.push(Action::ExportIntel); ui.close_menu(); }
-                    if ui.button("Export Motorola S-Record...").clicked() { a.push(Action::ExportSRecord); ui.close_menu(); }
-                    if ui.button("Export C array...").clicked() { a.push(Action::ExportC); ui.close_menu(); }
-                    ui.separator();
-                    if ui.button("Import Intel HEX...").clicked() { a.push(Action::ImportIntel); ui.close_menu(); }
-                    if ui.button("Import Motorola S-Record...").clicked() { a.push(Action::ImportSRecord); ui.close_menu(); }
+                ui.menu_button("Window", |ui| {
+                    for i in 0..self.tabs.len() {
+                        let title = self.tabs[i].title();
+                        if ui.selectable_label(i == self.active, title).clicked() {
+                            a.push(Action::SwitchTab(i));
+                            ui.close_menu();
+                        }
+                    }
                 });
                 ui.menu_button("Help", |ui| {
                     if ui.button("About HHD").clicked() { a.push(Action::About); ui.close_menu(); }
@@ -2576,10 +2841,12 @@ impl App {
             let title = match kind {
                 ConfirmKind::Tab(_) => "Save changes?",
                 ConfirmKind::All => "Exit HHD?",
+                ConfirmKind::CloseAll => "Close all documents?",
             };
             let msg = match kind {
                 ConfirmKind::Tab(_) => "This document has unsaved changes. Save before closing?",
                 ConfirmKind::All => "Some documents have unsaved changes. Save before exiting?",
+                ConfirmKind::CloseAll => "Some documents have unsaved changes. Save before closing all?",
             };
             egui::Window::new(title)
                 .open(&mut open)
@@ -2608,19 +2875,14 @@ impl App {
                                         false
                                     }
                                 }
-                                ConfirmKind::All => {
-                                    let mut all = true;
-                                    for i in 0..self.tabs.len() {
-                                        if self.tabs[i].doc.is_modified() {
-                                            let prev = self.active;
-                                            self.active = i;
-                                            if !self.save_active() {
-                                                all = false;
-                                            }
-                                            self.active = prev;
-                                        }
+                                ConfirmKind::All => self.save_all_tabs(),
+                                ConfirmKind::CloseAll => {
+                                    if self.save_all_tabs() {
+                                        self.close_all_now();
+                                        true
+                                    } else {
+                                        false
                                     }
-                                    all
                                 }
                             };
                             if ok && matches!(kind, ConfirmKind::All) {
@@ -2632,6 +2894,7 @@ impl App {
                             match kind {
                                 ConfirmKind::Tab(i) => self.close_tab_now(i),
                                 ConfirmKind::All => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                                ConfirmKind::CloseAll => self.close_all_now(),
                             }
                         }
                         if ui.button("Cancel").clicked() {
@@ -2953,12 +3216,14 @@ mod tests {
 
     #[test]
     fn shift_movement_selects() {
+        // HxD caret-position semantics: extending onto byte 9 at nibble 0
+        // selects bytes 5..9 (the caret byte is not included yet).
         let mut app = app_with(&[0u8; 64]);
         app.tabs[0].move_to(5, 16, false);
         app.tabs[0].move_to(9, 16, true);
-        assert_eq!(app.tabs[0].selection_range(), Some((5, 10)));
+        assert_eq!(app.tabs[0].selection_range(), Some((5, 9)));
         app.tabs[0].move_to(2, 16, true);
-        assert_eq!(app.tabs[0].selection_range(), Some((2, 6)));
+        assert_eq!(app.tabs[0].selection_range(), Some((2, 5)));
         app.tabs[0].move_to(0, 16, false);
         assert_eq!(app.tabs[0].selection_range(), None);
     }

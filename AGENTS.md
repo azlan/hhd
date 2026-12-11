@@ -155,16 +155,18 @@ logical `Key` names (`Equals`, `OpenBracket`, `Exclamationmark`, … — see
 
 Implemented: full core editor (tabs, hex/text editing, inspector,
 find/replace basic, goto/select-block, checksums/stats, import/export
-Intel/S-Record/C, insert/fill, bookmarks, paste modes, settings).
-Probed in HxD but **not yet implemented** (next batches): menu restructure
-to HxD layout (File Import/Export submenus, Edit Copy-as submenu with
-Pascal/C#/Java/VB/PureBasic/HTML/RTF/TeX, View-menu items for
-adapt/bytes-per-row/encoding/offset-base/visible-columns/byte-group —
-fields already exist), Find dialog tabs (Integer/Float search),
-search-direction radios + text-encoding combo + Search-all results window
-(`search_results` field exists, Ctrl+Alt+S toggles `search_results_open`),
-case-sensitive-default inversion (HxD default is case-insensitive),
-Save selection/all, Close all, Options dialog, File tools
+Intel/S-Record/C, insert/fill, bookmarks, paste modes, settings),
+HxD-layout menus (File with Recent/Import/Export submenus, Edit with
+Copy-as submenu, View setting submenus, Window doc list), Copy-as
+formats (Pascal/C/C#/Java/VB.NET/PureBasic/Editor view/HTML/RTF/TeX —
+probed byte-exact from HxD, core `copyas.rs`), Save all/selection,
+Close all. Selection follows HxD's caret-position model (end-exclusive:
+extending onto a fresh byte at nibble 0 excludes it).
+Probed in HxD but **not yet implemented** (next batches): Find dialog
+tabs (Integer/Float search), search-direction radios + text-encoding
+combo + Search-all results window (`search_results` field exists,
+Ctrl+Alt+S toggles `search_results_open`), case-sensitive-default
+inversion (HxD default is case-insensitive), Options dialog, File tools
 (Split/Concatenate/Shredder), disk/RAM editors, compare (Ctrl+K, F6),
 printing (Ctrl+P), ETL import, Mac/EBCDIC charset tables.
 Known approximations: adapt-width formula includes text column width
