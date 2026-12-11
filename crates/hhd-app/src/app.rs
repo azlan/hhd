@@ -460,6 +460,9 @@ pub struct App {
     pub find_float_text: String,
     pub find_float_kind: FloatKind,
     pub find_status: String,
+    pub replace_open: bool,
+    pub replace_prompt: bool,
+    pub replace_pending: Option<(Offset, Offset, Vec<u8>)>,
 
     // goto dialog
     pub goto_open: bool,
@@ -556,6 +559,9 @@ impl App {
             find_float_text: String::new(),
             find_float_kind: FloatKind::F32,
             find_status: String::new(),
+            replace_open: false,
+            replace_prompt: false,
+            replace_pending: None,
             goto_open: false,
             goto_text: String::new(),
             goto_base: OffsetBase::Hex,
@@ -1195,22 +1201,39 @@ impl App {
         }
     }
 
-    fn replacement_bytes(&self) -> Result<Vec<u8>, String> {
-        let t = self.replace_text.trim_end_matches(['\r', '\n']);
-        if self.find_tab == FindTab::Hex {
-            if t.trim().is_empty() {
-                Ok(Vec::new())
-            } else {
-                parse_hex_pattern(t)
+    /// Replacement bytes for a match of `sel_len` bytes (integer widths
+    /// follow the matched width).
+    fn replacement_bytes_for(&self, sel_len: usize) -> Result<Vec<u8>, String> {
+        match self.find_tab {
+            FindTab::Hex => {
+                let t = self.replace_text.trim_end_matches(['\r', '\n']);
+                if t.trim().is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    parse_hex_pattern(t)
+                }
             }
-        } else if self.find_tab == FindTab::Text && self.find_utf16 {
-            let mut out = Vec::new();
-            for u in t.encode_utf16() {
-                out.extend_from_slice(&u.to_le_bytes());
+            FindTab::Text => {
+                let t = self.replace_text.trim_end_matches(['\r', '\n']);
+                if self.find_utf16 {
+                    let mut out = Vec::new();
+                    for u in t.encode_utf16() {
+                        out.extend_from_slice(&u.to_le_bytes());
+                    }
+                    Ok(out)
+                } else {
+                    Ok(t.bytes().collect())
+                }
             }
-            Ok(out)
-        } else {
-            Ok(t.bytes().collect())
+            FindTab::Integer => {
+                let bits = sel_len as u32 * 8;
+                if ![8, 16, 24, 32, 64].contains(&bits) {
+                    return Err("selection size does not match an integer width".into());
+                }
+                let pats = encode_int_patterns(self.replace_text.trim(), Some(bits), self.find_endian)?;
+                Ok(pats.into_iter().next().unwrap_or_default())
+            }
+            FindTab::Float => encode_float_pattern(self.find_float_kind, &self.replace_text, self.find_endian),
         }
     }
 
@@ -1288,7 +1311,7 @@ impl App {
         }
     }
 
-    fn finish_find(&mut self, found: Option<(Offset, usize)>) {
+    fn finish_find(&mut self, found: Option<(Offset, usize)>) -> bool {
         match found {
             Some((hit, len)) => {
                 let bpr = self.bytes_per_row;
@@ -1297,10 +1320,12 @@ impl App {
                     tab.ensure_visible(bpr);
                 }
                 self.find_status = format!("Found at offset 0x{hit:X}");
+                true
             }
             None => {
                 let disp = self.find_display_text().to_string();
                 self.find_status = format!("Can't find \"{disp}\"");
+                false
             }
         }
     }
@@ -1323,21 +1348,28 @@ impl App {
     }
 
     /// Find honoring the dialog's direction radios (All = from doc start).
-    fn do_find_direction(&mut self) {
+    /// Returns true when a hit was selected; on failure also raises the
+    /// HxD-style info popup (`Can't find "…".`).
+    fn do_find_direction(&mut self) -> bool {
         let pats = match self.find_patterns() {
             Ok(p) => p,
             Err(e) => {
                 self.find_status = e;
-                return;
+                return false;
             }
         };
         let ci = self.find_case_insensitive && self.find_tab == FindTab::Text;
         let dir = self.find_direction;
         let found = {
-            let Some(tab) = self.active_tab() else { return };
+            let Some(tab) = self.active_tab() else { return false };
             self.search_hit(tab, &pats, ci, dir, true)
         };
-        self.finish_find(found);
+        let ok = self.finish_find(found);
+        if !ok {
+            let disp = self.find_display_text().to_string();
+            self.error_text = Some(format!("Can't find \"{disp}\"."));
+        }
+        ok
     }
 
     /// HxD "Search all": collect every hit, open the results dock, and
@@ -1378,52 +1410,59 @@ impl App {
         };
     }
 
-    fn do_replace(&mut self) {
-        if matches!(self.find_tab, FindTab::Integer | FindTab::Float) {
-            self.find_status = "Replace is only available for text/hex search".into();
-            return;
-        }
-        let pat = match self.find_patterns() {
-            Ok(mut p) => p.remove(0),
+    /// Replace the current selection if it matches the search pattern.
+    /// Returns true when a replacement was applied (or queued behind the
+    /// size-change confirmation).
+    fn do_replace(&mut self) -> bool {
+        let pats = match self.find_patterns() {
+            Ok(p) => p,
             Err(e) => {
                 self.find_status = e;
-                return;
-            }
-        };
-        let repl = match self.replacement_bytes() {
-            Ok(r) => r,
-            Err(e) => {
-                self.find_status = e;
-                return;
+                return false;
             }
         };
         let ci = self.find_case_insensitive && self.find_tab == FindTab::Text;
-        let bpr = self.bytes_per_row;
         let sel = self.active_tab().and_then(|t| t.selection_range());
         let sel_ok = match sel {
             Some((s, e)) => {
-                if e - s != pat.len() as u64 {
-                    false
-                } else {
-                    let cur = self
-                        .active_tab()
-                        .map(|t| t.doc.read_range(s, pat.len() as u64).unwrap_or_default())
-                        .unwrap_or_default();
-                    if ci {
-                        cur.iter().zip(&pat).all(|(a, b)| a.eq_ignore_ascii_case(b))
-                    } else {
-                        cur == pat
-                    }
-                }
+                let cur = self
+                    .active_tab()
+                    .map(|t| t.doc.read_range(s, e - s).unwrap_or_default())
+                    .unwrap_or_default();
+                pats.iter().any(|p| {
+                    p.len() as u64 == e - s
+                        && if ci {
+                            cur.iter().zip(p).all(|(a, b)| a.eq_ignore_ascii_case(b))
+                        } else {
+                            &cur == p
+                        }
+                })
             }
             None => false,
         };
         if !sel_ok {
             self.find_status = "Nothing to replace here (find first)".into();
             self.do_find(true, false);
-            return;
+            return false;
         }
         let (s, e) = sel.unwrap();
+        let repl = match self.replacement_bytes_for((e - s) as usize) {
+            Ok(r) => r,
+            Err(err) => {
+                self.find_status = err;
+                return false;
+            }
+        };
+        if self.replace_prompt {
+            self.replace_pending = Some((s, e, repl));
+            return false;
+        }
+        self.apply_replace_range(s, e, repl);
+        true
+    }
+
+    fn apply_replace_range(&mut self, s: Offset, e: Offset, repl: Vec<u8>) {
+        let bpr = self.bytes_per_row;
         if repl.len() as u64 != e - s {
             // replacement changes the file size: HxD confirmation
             self.find_status = "Confirm the size change to proceed".into();
@@ -1447,31 +1486,32 @@ impl App {
     }
 
     fn do_replace_all(&mut self) {
-        if matches!(self.find_tab, FindTab::Integer | FindTab::Float) {
-            self.find_status = "Replace is only available for text/hex search".into();
-            return;
+        let pats = match self.find_patterns() {
+            Ok(p) => p,
+            Err(e) => {
+                self.find_status = e;
+                return;
+            }
+        };
+        let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for p in &pats {
+            match self.replacement_bytes_for(p.len()) {
+                Ok(r) => pairs.push((p.clone(), r)),
+                Err(e) => {
+                    self.find_status = e;
+                    return;
+                }
+            }
         }
-        let pat = match self.find_patterns() {
-            Ok(mut p) => p.remove(0),
-            Err(e) => {
-                self.find_status = e;
-                return;
-            }
-        };
-        let repl = match self.replacement_bytes() {
-            Ok(r) => r,
-            Err(e) => {
-                self.find_status = e;
-                return;
-            }
-        };
         let ci = self.find_case_insensitive && self.find_tab == FindTab::Text;
-        if repl.len() != pat.len() {
+        if pairs.iter().any(|(p, r)| r.len() != p.len()) {
             // replacement changes the file size: HxD confirmation
             self.find_status = "Confirm the size change to replace all".into();
             let op: Box<dyn FnOnce(&mut Tab)> = Box::new(move |t: &mut Tab| {
                 t.doc.set_edit_hint(0, 0);
-                let _ = replace_all(&mut t.doc, &pat, &repl, ci);
+                for (p, r) in &pairs {
+                    let _ = replace_all(&mut t.doc, p, r, ci);
+                }
                 t.anchor = None;
                 t.caret = t.caret.min(t.doc.len());
                 t.nibble_pos = 0;
@@ -1481,14 +1521,21 @@ impl App {
         }
         let Some(tab) = self.active_tab_mut() else { return };
         tab.doc.set_edit_hint(0, 0);
-        match replace_all(&mut tab.doc, &pat, &repl, ci) {
-            Ok(n) => {
-                tab.anchor = None;
-                tab.caret = tab.caret.min(tab.doc.len());
-                tab.nibble_pos = 0;
-                self.find_status = format!("Replaced {n} occurrence(s)");
+        let mut total = 0usize;
+        let mut last_err: Option<String> = None;
+        for (p, r) in &pairs {
+            match replace_all(&mut tab.doc, p, r, ci) {
+                Ok(n) => total += n,
+                Err(e) => last_err = Some(e.to_string()),
             }
-            Err(e) => self.find_status = format!("Replace failed: {e}"),
+        }
+        tab.anchor = None;
+        tab.caret = tab.caret.min(tab.doc.len());
+        tab.nibble_pos = 0;
+        if let Some(e) = last_err {
+            self.find_status = format!("Replace failed: {e}");
+        } else {
+            self.find_status = format!("Replaced {total} occurrence(s)");
         }
     }
 
@@ -1725,8 +1772,11 @@ impl App {
                 self.pattern_error.clear();
                 self.fill_open = true;
             }
-            Action::FindOpen | Action::ReplaceOpen => {
+            Action::FindOpen => {
                 self.find_open = true;
+            }
+            Action::ReplaceOpen => {
+                self.replace_open = true;
             }
             Action::FindNext => self.do_find(true, false),
             Action::FindPrev => self.do_find(false, false),
@@ -1968,8 +2018,12 @@ impl App {
             self.handle_action(ctx, Action::Redo);
             return;
         }
-        if consume(ctx, Modifiers::CTRL, Key::F) || consume(ctx, Modifiers::CTRL, Key::R) {
+        if consume(ctx, Modifiers::CTRL, Key::F) {
             self.find_open = true;
+            return;
+        }
+        if consume(ctx, Modifiers::CTRL, Key::R) {
+            self.replace_open = true;
             return;
         }
         if consume(ctx, Modifiers::CTRL, Key::G) {
@@ -2058,6 +2112,10 @@ impl App {
                 // HxD: Esc closes the Find dialog (one Esc first blurs a
                 // focused text field back to the editor, via the focus guard)
                 self.find_open = false;
+                return;
+            }
+            if self.replace_open {
+                self.replace_open = false;
                 return;
             }
             if let Some(t) = self.active_tab_mut() {
@@ -2833,133 +2891,133 @@ impl Tab {
 }
 
 impl App {
+    /// Shared tab/options UI for the Find and Replace windows (HxD layout).
+    fn find_tabs_ui(&mut self, ui: &mut egui::Ui, with_replace_field: bool) {
+        ui.horizontal(|ui| {
+            for (label, tab) in [
+                ("Text-string", FindTab::Text),
+                ("Hex-values", FindTab::Hex),
+                ("Integer number", FindTab::Integer),
+                ("Floating point number", FindTab::Float),
+            ] {
+                if ui.selectable_label(self.find_tab == tab, label).clicked() {
+                    self.find_tab = tab;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Search for:");
+            match self.find_tab {
+                FindTab::Integer => {
+                    ui.add(egui::TextEdit::singleline(&mut self.find_int_text).desired_width(260.0));
+                }
+                FindTab::Float => {
+                    ui.add(egui::TextEdit::singleline(&mut self.find_float_text).desired_width(260.0));
+                }
+                _ => {
+                    ui.add(egui::TextEdit::singleline(&mut self.find_text).desired_width(260.0));
+                }
+            }
+        });
+        if self.find_tab == FindTab::Hex {
+            ui.label("Hex pattern e.g. DE AD BE EF");
+        }
+        if with_replace_field {
+            ui.horizontal(|ui| {
+                ui.label("Replace with:");
+                ui.add(egui::TextEdit::singleline(&mut self.replace_text).desired_width(240.0));
+            });
+        }
+        match self.find_tab {
+            FindTab::Text => {
+                ui.horizontal(|ui| {
+                    ui.label("Text encoding:");
+                    egui::ComboBox::from_id_salt("find_enc")
+                        .selected_text(if self.find_utf16 {
+                            "Unicode (UTF-16 little endian)"
+                        } else {
+                            "(Editor encoding)"
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.find_utf16, false, "(Editor encoding)");
+                            ui.selectable_value(&mut self.find_utf16, true, "Unicode (UTF-16 little endian)");
+                        });
+                    let mut case_sensitive = !self.find_case_insensitive;
+                    if ui.checkbox(&mut case_sensitive, "Case sensitive").clicked() {
+                        self.find_case_insensitive = !case_sensitive;
+                    }
+                });
+            }
+            FindTab::Integer => {
+                ui.horizontal(|ui| {
+                    ui.label("Bitwidth:");
+                    egui::ComboBox::from_id_salt("find_bits")
+                        .selected_text(if self.find_int_bits == 0 {
+                            "(any)".to_string()
+                        } else {
+                            format!("(U)Int{}", self.find_int_bits)
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.find_int_bits, 0, "(any)");
+                            for b in [8u32, 16, 24, 32, 64] {
+                                ui.selectable_value(&mut self.find_int_bits, b, format!("(U)Int{b}"));
+                            }
+                        });
+                    ui.label("Byte order:");
+                    egui::ComboBox::from_id_salt("find_endian")
+                        .selected_text(if self.find_endian == Endian::Little {
+                            "Little endian (Intel, AMD64, ...)"
+                        } else {
+                            "Big endian (Motorola, SPARC, ...)"
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.find_endian, Endian::Little, "Little endian (Intel, AMD64, ...)");
+                            ui.selectable_value(&mut self.find_endian, Endian::Big, "Big endian (Motorola, SPARC, ...)");
+                        });
+                });
+            }
+            FindTab::Float => {
+                ui.horizontal(|ui| {
+                    ui.label("Floating point type:");
+                    for (kind, label) in [
+                        (FloatKind::F32, "Single (float32), 4 bytes"),
+                        (FloatKind::Real48, "Real, 6 bytes"),
+                        (FloatKind::F64, "Double (float64), 8 bytes"),
+                        (FloatKind::Float80, "Extended (float80), 10 bytes"),
+                    ] {
+                        ui.radio_value(&mut self.find_float_kind, kind, label);
+                    }
+                });
+            }
+            FindTab::Hex => {}
+        }
+        ui.horizontal(|ui| {
+            ui.label("Search direction:");
+            ui.radio_value(&mut self.find_direction, FindDirection::All, "All");
+            ui.radio_value(&mut self.find_direction, FindDirection::Forward, "Forward");
+            ui.radio_value(&mut self.find_direction, FindDirection::Backward, "Backward");
+        });
+    }
+
     fn show_dialogs(&mut self, ctx: &egui::Context) {
         // Find / Replace
         if self.find_open {
             let mut open = true;
-            egui::Window::new("Find / Replace")
+            egui::Window::new("Find")
                 .open(&mut open)
                 .show(ctx, |ui| {
+                    self.find_tabs_ui(ui, false);
                     ui.horizontal(|ui| {
-                        for (label, tab) in [
-                            ("Text-string", FindTab::Text),
-                            ("Hex-values", FindTab::Hex),
-                            ("Integer number", FindTab::Integer),
-                            ("Floating point number", FindTab::Float),
-                        ] {
-                            if ui.selectable_label(self.find_tab == tab, label).clicked() {
-                                self.find_tab = tab;
+                        if ui.button("OK").clicked() {
+                            if self.do_find_direction() {
+                                self.find_open = false;
                             }
-                        }
-                    });
-                    let is_text_hex = matches!(self.find_tab, FindTab::Text | FindTab::Hex);
-                    ui.horizontal(|ui| {
-                        ui.label("Search for:");
-                        match self.find_tab {
-                            FindTab::Integer => {
-                                ui.add(egui::TextEdit::singleline(&mut self.find_int_text).desired_width(260.0));
-                            }
-                            FindTab::Float => {
-                                ui.add(egui::TextEdit::singleline(&mut self.find_float_text).desired_width(260.0));
-                            }
-                            _ => {
-                                ui.add(egui::TextEdit::singleline(&mut self.find_text).desired_width(260.0));
-                            }
-                        }
-                    });
-                    if self.find_tab == FindTab::Hex {
-                        ui.label("Hex pattern e.g. DE AD BE EF");
-                    }
-                    if is_text_hex {
-                        ui.horizontal(|ui| {
-                            ui.label("Replace:");
-                            ui.add(egui::TextEdit::singleline(&mut self.replace_text).desired_width(240.0));
-                        });
-                    }
-                    match self.find_tab {
-                        FindTab::Text => {
-                            ui.horizontal(|ui| {
-                                ui.label("Text encoding:");
-                                egui::ComboBox::from_id_salt("find_enc")
-                                    .selected_text(if self.find_utf16 {
-                                        "Unicode (UTF-16 little endian)"
-                                    } else {
-                                        "(Editor encoding)"
-                                    })
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut self.find_utf16, false, "(Editor encoding)");
-                                        ui.selectable_value(&mut self.find_utf16, true, "Unicode (UTF-16 little endian)");
-                                    });
-                                let mut case_sensitive = !self.find_case_insensitive;
-                                if ui.checkbox(&mut case_sensitive, "Case sensitive").clicked() {
-                                    self.find_case_insensitive = !case_sensitive;
-                                }
-                            });
-                        }
-                        FindTab::Integer => {
-                            ui.horizontal(|ui| {
-                                ui.label("Bitwidth:");
-                                egui::ComboBox::from_id_salt("find_bits")
-                                    .selected_text(if self.find_int_bits == 0 {
-                                        "(any)".to_string()
-                                    } else {
-                                        format!("(U)Int{}", self.find_int_bits)
-                                    })
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut self.find_int_bits, 0, "(any)");
-                                        for b in [8u32, 16, 24, 32, 64] {
-                                            ui.selectable_value(&mut self.find_int_bits, b, format!("(U)Int{b}"));
-                                        }
-                                    });
-                                ui.label("Byte order:");
-                                egui::ComboBox::from_id_salt("find_endian")
-                                    .selected_text(if self.find_endian == Endian::Little {
-                                        "Little endian (Intel, AMD64, ...)"
-                                    } else {
-                                        "Big endian (Motorola, SPARC, ...)"
-                                    })
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut self.find_endian, Endian::Little, "Little endian (Intel, AMD64, ...)");
-                                        ui.selectable_value(&mut self.find_endian, Endian::Big, "Big endian (Motorola, SPARC, ...)");
-                                    });
-                            });
-                        }
-                        FindTab::Float => {
-                            ui.horizontal(|ui| {
-                                ui.label("Floating point type:");
-                                for (kind, label) in [
-                                    (FloatKind::F32, "Single (float32), 4 bytes"),
-                                    (FloatKind::Real48, "Real, 6 bytes"),
-                                    (FloatKind::F64, "Double (float64), 8 bytes"),
-                                    (FloatKind::Float80, "Extended (float80), 10 bytes"),
-                                ] {
-                                    ui.radio_value(&mut self.find_float_kind, kind, label);
-                                }
-                            });
-                        }
-                        FindTab::Hex => {}
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label("Search direction:");
-                        ui.radio_value(&mut self.find_direction, FindDirection::All, "All");
-                        ui.radio_value(&mut self.find_direction, FindDirection::Forward, "Forward");
-                        ui.radio_value(&mut self.find_direction, FindDirection::Backward, "Backward");
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.button("Find Next").clicked() {
-                            self.do_find_direction();
-                        }
-                        if ui.button("Find Previous").clicked() {
-                            self.do_find(false, false);
                         }
                         if ui.button("Search all").clicked() {
                             self.do_search_all();
                         }
-                        if ui.add_enabled(is_text_hex, egui::Button::new("Replace")).clicked() {
-                            self.do_replace();
-                        }
-                        if ui.add_enabled(is_text_hex, egui::Button::new("Replace All")).clicked() {
-                            self.do_replace_all();
+                        if ui.button("Cancel").clicked() {
+                            self.find_open = false;
                         }
                     });
                     if !self.find_status.is_empty() {
@@ -2969,6 +3027,58 @@ impl App {
             if !open {
                 self.find_open = false;
             }
+        }
+
+        // Replace
+        if self.replace_open {
+            let mut open = true;
+            egui::Window::new("Replace")
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    self.find_tabs_ui(ui, true);
+                    ui.checkbox(&mut self.replace_prompt, "Prompt on replace");
+                    ui.horizontal(|ui| {
+                        if ui.button("OK").clicked() {
+                            if self.do_replace() {
+                                self.replace_open = false;
+                            }
+                        }
+                        if ui.button("Replace all").clicked() {
+                            self.do_replace_all();
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.replace_open = false;
+                        }
+                    });
+                    if !self.find_status.is_empty() {
+                        ui.label(&self.find_status);
+                    }
+                });
+            if !open {
+                self.replace_open = false;
+            }
+        }
+
+        // Prompt-on-replace confirmation
+        if let Some((s, e, repl)) = self.replace_pending.clone() {
+            egui::Window::new("Replace?")
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label(format!("Replace the occurrence at offset 0x{s:X}?"));
+                    ui.horizontal(|ui| {
+                        if ui.button("Replace").clicked() {
+                            self.replace_pending = None;
+                            self.apply_replace_range(s, e, repl.clone());
+                        }
+                        if ui.button("Skip").clicked() {
+                            self.replace_pending = None;
+                            self.do_find_direction();
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.replace_pending = None;
+                        }
+                    });
+                });
         }
 
         // Go to offset
@@ -3683,6 +3793,54 @@ mod tests {
         app.find_float_kind = FloatKind::F64;
         app.do_find(true, true);
         assert_eq!(app.tabs[0].selection_range(), Some((256, 264)));
+    }
+
+    #[test]
+    fn replace_prompt_defers_until_confirmed() {
+        let mut app = app_with(b"the quick brown");
+        app.find_tab = FindTab::Text;
+        app.find_text = "quick".into();
+        app.replace_text = "slow".into();
+        app.replace_prompt = true;
+        app.do_find(true, true);
+        assert_eq!(app.tabs[0].selection_range(), Some((4, 9)));
+        // Prompt on: do_replace defers instead of applying
+        assert!(!app.do_replace());
+        let (s, e, repl) = app.replace_pending.take().unwrap();
+        assert_eq!((s, e), (4, 9));
+        app.apply_replace_range(s, e, repl);
+        // 5->4 byte replacement goes through the size-change confirmation
+        app.apply_pending_size();
+        assert_eq!(app.tabs[0].doc.read_range(0, 15).unwrap(), b"the slow brown");
+    }
+
+    #[test]
+    fn replace_integer_and_float_tabs() {
+        // Integer (any): 10 -> 20 at offset 0x0A (pattern 0..=255)
+        let mut app = app_with(&(0u8..=255).collect::<Vec<u8>>());
+        app.find_tab = FindTab::Integer;
+        app.find_int_text = "10".into();
+        app.replace_text = "20".into();
+        app.do_find(true, true);
+        assert_eq!(app.tabs[0].selection_range(), Some((10, 11)));
+        assert!(app.do_replace());
+        assert_eq!(app.tabs[0].doc.byte_at(10).unwrap(), Some(20));
+
+        // Float64: 1.5 -> 2.5
+        let mut data: Vec<u8> = (0u8..=255).collect();
+        data.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x3F]);
+        let mut app = app_with(&data);
+        app.find_tab = FindTab::Float;
+        app.find_float_text = "1.5".into();
+        app.find_float_kind = FloatKind::F64;
+        app.replace_text = "2.5".into();
+        app.do_find(true, true);
+        assert_eq!(app.tabs[0].selection_range(), Some((256, 264)));
+        assert!(app.do_replace());
+        assert_eq!(
+            app.tabs[0].doc.read_range(256, 8).unwrap(),
+            vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x40]
+        );
     }
 
     #[test]
