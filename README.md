@@ -140,51 +140,6 @@ inspector visibility, adapt-width, visible columns, byte group, recent
 files, hex case, backups, theme, font, format colours and inspector
 visibility/order/renames, and export record lengths.
 
-## Implementation notes
-
-HHD is an independent reimplementation written from scratch in Rust. Its
-behavior was matched against the publicly available HxD documentation
-(readme/changelog/license in the HxD install folder) and by observing the
-original program's screens and keyboard interaction — black-box UI probing
-the way any user would compare two editors side by side (caret model,
-prompt wording, dialog layouts, colour defaults, byte spacing: all measured
-from the real thing). No HxD source code was used, and no assets (icons,
-fonts, help text) from the original are included.
-
-Internal layout (strict backend/frontend split):
-
-```
-crates/
-  hhd-core/   BACKEND — platform-agnostic, zero GUI deps
-              document.rs    piece-table HexDocument (ByteSource: File/Memory),
-                             undo groups + caret hints, save via temp+rename
-              search.rs      streaming find/replace, pattern & hex-dump parsing
-              inspector.rs   data-inspector types, dates, LEB128, iced-x86 disasm
-              checksum.rs    CRCs (own tables), MD5/SHA via digest crates, statistics
-              formats.rs     Intel HEX / S-Record / ETL import, Intel/S-Record/C export
-              encoding.rs    Windows-1252; CP437/MacRoman/EBCDIC tables alongside
-              copyas.rs      Copy-as formatters (Pascal/C/C#/Java/VB/PureBasic/HTML/RTF/TeX/Editor view)
-              filetools.rs   Split / Concatenate / Shredder core operations
-  hhd-app/    FRONTEND — egui/eframe editor (binary `hhd`): menus, dialogs,
-              virtualized hex view, inspector pane, Options, printing
-  hhd-cli/    headless CLI over hhd-core (info/checksum/find/stats/dump)
-```
-
-The frontend never parses formats or interprets bytes itself — it renders
-core `ByteInfo`/inspector rows and calls `HexDocument` operations, so future
-disk/RAM editors would be new `ByteSource` implementations with the core
-unchanged. Pinned dependencies: eframe/egui 0.31.1, rfd 0.15, iced-x86 1.21+,
-serde_json 1 (settings only), arboard 3 (clipboard), digest crates.
-
-Known approximations: ETL import is a best-effort parser from the deduced
-record grammar (no public spec was found; checksums are not verified);
-float Extended/Real search patterns use standard x87 encodings (HxD 2.5
-matched neither standard encoding when probed; Single/Double are
-byte-exact); adapt-width and double-click word boundaries approximate
-HxD's; the Search results dock has no Checksum tab (checksums remain a
-floating window). Disk and RAM/process-memory editors are deliberately
-out of scope.
-
 ## License
 
 MIT OR Apache-2.0 (see `Cargo.toml`).
