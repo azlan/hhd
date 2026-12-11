@@ -3335,9 +3335,17 @@ impl eframe::App for App {
                 .map(|r| (caret_now.unwrap_or(0), r.byte_len));
             egui::SidePanel::right("inspector")
                 .default_width(360.0)
-                .width_range(egui::Rangef::new(300.0, 560.0))
+                // HxD lets the inspector shrink far below its content
+                // width (values simply clip); keep the floor low.
+                .width_range(egui::Rangef::new(110.0, 1600.0))
                 .resizable(true)
                 .show(ctx, |ui| {
+                    // egui stores the frame response rect as the panel
+                    // width; seed it to the full panel rect so a dragged
+                    // width persists instead of snapping back to the
+                    // (wider) content width on mouse release.
+                    let full = ui.max_rect();
+                    ui.expand_to_include_rect(full);
                     ui.heading("Data inspector");
                     ui.horizontal(|ui| {
                         let step = rows
@@ -3361,7 +3369,10 @@ impl eframe::App for App {
                             pending_inspector_nav = Some(doc_len);
                         }
                     });
-                    egui::ScrollArea::vertical().show(ui, |ui| {
+                    // Both-directions scroll: when the pane is dragged
+                    // narrower than the grid, values scroll instead of
+                    // widening the frame (which snapped the pane back).
+                    egui::ScrollArea::both().show(ui, |ui| {
                         egui::Grid::new("inspector_grid")
                             .num_columns(3)
                             .striped(true)
