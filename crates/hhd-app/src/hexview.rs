@@ -384,6 +384,21 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
     let on_scrollbar = pointer
         .map(|p| p.x > rect.max.x - scrollbar_w && p.y > rect.min.y + header_h)
         .unwrap_or(false);
+    // Context menu open: a press outside it closes the menu and is
+    // consumed (HxD/Win32 popup behaviour -- no caret placement).
+    let suppress_click = if app.ctx_menu_open {
+        let any_pressed = pressed
+            || ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary));
+        let outside = pointer.map(|p| !app.ctx_menu_rect.contains(p)).unwrap_or(false);
+        if any_pressed && outside {
+            app.ctx_menu_open = false;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     if on_scrollbar && response.is_pointer_button_down_on() && max_scroll > 0 {
         if let Some(p) = pointer {
             let track_h = rect.height() - header_h;
@@ -393,15 +408,38 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
                 tab.scroll_row = max_scroll;
             }
         }
-    } else if !confirm_open {
+    } else if !confirm_open && !suppress_click {
         if let Some(p) = pointer {
             if let Some((off, nib, column)) = pos_to_offset(
                 p, rect.min, header_h, row_h, bpr, scroll_row, offset_w, char_w, doc_len, hscroll, byte_group, visible,
             ) {
+                // HxD context menu: secondary click opens it without
+                // moving the caret or touching the selection. Fields are
+                // assigned directly (tab is borrowed) instead of via a
+                // whole-App method call.
+                if tab_idx == app.active
+                    && !on_scrollbar
+                    && response.clicked_by(PointerButton::Secondary)
+                {
+                    response.request_focus();
+                    let sel = tab.selection_range();
+                    let inside = sel.map(|(s, e)| off >= s && off < e).unwrap_or(false);
+                    app.ctx_menu_state = crate::app::ctx_menu_state(
+                        tab.doc.can_undo(),
+                        sel.is_some(),
+                        inside,
+                        tab.nibble_pos,
+                        crate::app::clipboard_has_text(),
+                    );
+                    app.ctx_menu_pos = p;
+                    app.ctx_menu_rect = Rect::ZERO;
+                    app.ctx_menu_open = true;
+                    app.insp_ctx_open = false;
+                }
                 // double_clicked first: egui may flag it on the second press
                 // frame (same frame as `pressed`) or on its release; either
                 // way it must win over plain caret placement.
-                if response.double_clicked() {
+                else if response.double_clicked() {
                     let (s, e) = word_range_at(&tab.doc, off, charset);
                     tab.select_range(s, e);
                     tab.column = column;
@@ -631,6 +669,16 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
                 if show_text {
                     caret_text_rect = Some(text_cell_rect);
                 }
+                if tab_idx == app.active {
+                    app.caret_screen_pos = Some(if column == Column::Text {
+                        Pos2::new(text_cell_rect.min.x, text_cell_rect.min.y)
+                    } else {
+                        Pos2::new(
+                            cell_rect.min.x + nibble_pos as f32 * char_w,
+                            cell_rect.min.y,
+                        )
+                    });
+                }
             }
         }
     }
@@ -751,6 +799,16 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
                     Column::Text => show_text,
                 };
                 if active_shown {
+                    if tab_idx == app.active {
+                        app.caret_screen_pos = Some(Pos2::new(
+                            active_rect.min.x
+                                + match column {
+                                    Column::Hex => nibble_pos as f32 * char_w,
+                                    Column::Text => 0.0,
+                                },
+                            active_rect.min.y,
+                        ));
+                    }
                     let x = match column {
                         Column::Hex => active_rect.min.x + nibble_pos as f32 * char_w - 0.5,
                         Column::Text => active_rect.min.x - 1.0,
@@ -780,6 +838,71 @@ pub fn show_hex_view_for(app: &mut App, ui: &mut egui::Ui, tab_idx: usize) {
         );
         painter.rect_filled(thumb, 3.0, Color32::from_rgb(170, 170, 170));
     }
+
+    // Context menu paints last (foreground Area, above the scrollbar).
+    show_ctx_menu(app, ui);
+}
+
+/// One row of the editor context menu: label left, shortcut right.
+/// Returns via `app.ctx_menu_action` (consumed in update()).
+fn ctx_item(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    enabled: bool,
+    label: &str,
+    shortcut: &str,
+    action: crate::app::Action,
+) {
+    ui.horizontal(|ui| {
+        let r = ui.add_enabled(enabled, egui::Button::new(label));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if !shortcut.is_empty() {
+                ui.label(shortcut);
+            }
+        });
+        if r.clicked() {
+            app.ctx_menu_action = Some(action);
+            app.ctx_menu_open = false;
+        }
+    });
+}
+
+/// Paint the HxD editor context menu (foreground Area at the stored
+/// position; item clicks queue `ctx_menu_action`). Outside-press close
+/// is handled where the click is processed (suppress_click).
+fn show_ctx_menu(app: &mut App, ui: &mut egui::Ui) {
+    if !app.ctx_menu_open {
+        return;
+    }
+    use crate::app::Action;
+    let ctx = ui.ctx().clone();
+    let screen = ctx.screen_rect();
+    let mut pos = app.ctx_menu_pos;
+    pos.x = pos.x.min(screen.max.x - 230.0).max(screen.min.x);
+    pos.y = pos.y.min(screen.max.y - 360.0).max(screen.min.y);
+    let st = app.ctx_menu_state;
+    let area = egui::Area::new(egui::Id::new("hhd_hex_ctx_menu"))
+        .fixed_pos(pos)
+        .order(egui::Order::Foreground)
+        .show(&ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_width(215.0);
+                ctx_item(app, ui, st.undo, "Undo", "Ctrl+Z", Action::Undo);
+                ui.separator();
+                ctx_item(app, ui, st.cut, "Cut", "Ctrl+X", Action::Cut);
+                ctx_item(app, ui, st.copy, "Copy", "Ctrl+C", Action::CopyText);
+                ctx_item(app, ui, st.paste_insert, "Paste insert", "Ctrl+V", Action::PasteInsert);
+                ctx_item(app, ui, st.paste_write, "Paste write", "Ctrl+B", Action::PasteOverwrite);
+                ctx_item(app, ui, st.delete, "Delete", "Del", Action::DeleteByteForward);
+                ui.separator();
+                ctx_item(app, ui, st.fill, "Fill selection...", "", Action::FillSelection);
+                ui.separator();
+                ctx_item(app, ui, true, "Select block...", "Ctrl+E", Action::SelectBlock);
+                ctx_item(app, ui, true, "Select all", "Ctrl+A", Action::SelectAll);
+                ctx_item(app, ui, true, "Copy offset", "Alt+Ins", Action::CopyOffset);
+            });
+        });
+    app.ctx_menu_rect = area.response.rect;
 }
 
 #[cfg(test)]

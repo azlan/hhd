@@ -165,6 +165,50 @@ pub fn src_bytes_per_line(chars_mode: bool, chars: usize, bytes: usize) -> usize
     }
 }
 
+/// Enablement of the editor context menu items, probed from HxD:
+/// Cut/Copy/Fill need a selection *at the click point* (right-click
+/// outside a selection greys them but preserves the selection);
+/// Delete also works at a byte boundary without a selection, but is
+/// disabled between nibbles (mirrors the keyboard rule).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CtxMenuState {
+    pub undo: bool,
+    pub cut: bool,
+    pub copy: bool,
+    pub paste_insert: bool,
+    pub paste_write: bool,
+    pub delete: bool,
+    pub fill: bool,
+}
+
+pub fn ctx_menu_state(
+    can_undo: bool,
+    has_selection: bool,
+    click_inside_selection: bool,
+    nibble_pos: u8,
+    clipboard_has_text: bool,
+) -> CtxMenuState {
+    let sel_active = has_selection && click_inside_selection;
+    CtxMenuState {
+        undo: can_undo,
+        cut: sel_active,
+        copy: sel_active,
+        paste_insert: clipboard_has_text,
+        paste_write: clipboard_has_text,
+        delete: sel_active || nibble_pos == 0,
+        fill: sel_active,
+    }
+}
+
+/// Whether the system clipboard currently holds (non-empty) text --
+/// HxD enables both Paste items for any text, hex or plain.
+pub(crate) fn clipboard_has_text() -> bool {
+    match arboard::Clipboard::new() {
+        Ok(mut cb) => cb.get_text().map(|t| !t.is_empty()).unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
 pub fn offset_letter(base: OffsetBase) -> &'static str {
     match base {
         OffsetBase::Hex => "h",
@@ -508,7 +552,7 @@ pub(crate) enum ConfirmKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Action {
+pub enum Action {
     New,
     Open,
     Save,
@@ -524,6 +568,7 @@ enum Action {
     PasteOverwrite,
     SelectAll,
     DeleteSel,
+    DeleteByteForward,
     InsertBytes,
     FillSelection,
     FindOpen,
@@ -718,6 +763,21 @@ pub struct App {
     /// Working copy edited by the Options dialog; applied on OK.
     pub options_draft: Option<crate::settings::Settings>,
 
+    // Editor/inspector context menus (HxD right-click menus): painted as
+    // foreground Areas by hexview.rs / the inspector panel; item clicks
+    // land in `ctx_menu_action`, consumed in update().
+    pub ctx_menu_open: bool,
+    pub ctx_menu_pos: egui::Pos2,
+    pub ctx_menu_rect: egui::Rect,
+    pub ctx_menu_state: CtxMenuState,
+    pub ctx_menu_action: Option<Action>,
+    pub insp_ctx_open: bool,
+    pub insp_ctx_pos: egui::Pos2,
+    pub insp_ctx_rect: egui::Rect,
+    /// Screen position of the active caret (updated while painting);
+    /// Shift+F10 opens the context menu there.
+    pub caret_screen_pos: Option<egui::Pos2>,
+
     styled: bool,
     /// Theme string last applied via `ctx.set_visuals` (runtime).
     applied_theme: String,
@@ -857,6 +917,15 @@ impl App {
             options_open: false,
             options_page: 0,
             options_draft: None,
+            ctx_menu_open: false,
+            ctx_menu_pos: egui::Pos2::ZERO,
+            ctx_menu_rect: egui::Rect::ZERO,
+            ctx_menu_state: CtxMenuState::default(),
+            ctx_menu_action: None,
+            insp_ctx_open: false,
+            insp_ctx_pos: egui::Pos2::ZERO,
+            insp_ctx_rect: egui::Rect::ZERO,
+            caret_screen_pos: None,
             styled: false,
             applied_theme: String::new(),
         };
@@ -1295,6 +1364,27 @@ impl App {
             &crate::settings::settings_path(),
             &self.current_settings(),
         );
+    }
+
+    /// Open the editor context menu at `pos` (screen coords). HxD:
+    /// right-click never moves the caret or collapses the selection;
+    /// `click_inside` is whether the click landed in the selection
+    /// (keyboard-open passes `has_selection`).
+    pub fn open_ctx_menu(&mut self, pos: egui::Pos2, click_inside: bool) {
+        let (can_undo, has_sel, nibble_pos) = match self.active_tab() {
+            Some(t) => (t.doc.can_undo(), t.selection_range().is_some(), t.nibble_pos),
+            None => (false, false, 0),
+        };
+        self.ctx_menu_state = ctx_menu_state(
+            can_undo,
+            has_sel,
+            click_inside,
+            nibble_pos,
+            clipboard_has_text(),
+        );
+        self.ctx_menu_pos = pos;
+        self.ctx_menu_open = true;
+        self.insp_ctx_open = false;
     }
 
     /// Open Extras > Options with a draft copy; OK applies + persists,
@@ -2369,6 +2459,11 @@ impl App {
             Action::DeleteSel => {
                 self.delete_selection();
             }
+            Action::DeleteByteForward => {
+                if !self.delete_selection() {
+                    self.delete_byte_fallback(true);
+                }
+            }
             Action::InsertBytes => {
                 self.pattern_error.clear();
                 self.insert_open = true;
@@ -2733,7 +2828,21 @@ impl App {
             self.do_find_direction();
             return;
         }
+        if consume(ctx, Modifiers::SHIFT, Key::F10) {
+            // HxD: context menu at the caret (selection counts as
+            // clicked-inside for keyboard-opened menus).
+            if let Some(pos) = self.caret_screen_pos {
+                let inside = self.active_tab().map(|t| t.selection_range().is_some()).unwrap_or(false);
+                self.open_ctx_menu(pos, inside);
+            }
+            return;
+        }
         if consume(ctx, Modifiers::NONE, Key::Escape) {
+            if self.ctx_menu_open || self.insp_ctx_open {
+                self.ctx_menu_open = false;
+                self.insp_ctx_open = false;
+                return;
+            }
             if self.find_open {
                 // HxD: Esc closes the Find dialog (one Esc first blurs a
                 // focused text field back to the editor, via the focus guard)
@@ -3428,6 +3537,55 @@ impl eframe::App for App {
                         ui.radio_value(&mut self.endian, Endian::Big, "Big endian");
                     });
                     ui.checkbox(&mut self.hex_basis, "Hexadecimal basis (for integral numbers)");
+
+                    // HxD inspector context menu: single "Options..."
+                    // item (opens Options at the Data inspector page).
+                    // Right-click anywhere in the pane opens it; a press
+                    // outside closes it (same pattern as the editor menu).
+                    let panel_rect = ui.max_rect();
+                    let (sec_pressed, ptr_pos) = ui.input(|i| {
+                        (
+                            i.pointer.button_pressed(egui::PointerButton::Secondary),
+                            i.pointer.interact_pos(),
+                        )
+                    });
+                    if self.insp_ctx_open {
+                        let any_pressed = sec_pressed
+                            || ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
+                        let outside = ptr_pos.map(|p| !self.insp_ctx_rect.contains(p)).unwrap_or(false);
+                        if any_pressed && outside {
+                            self.insp_ctx_open = false;
+                        }
+                    }
+                    if sec_pressed {
+                        if let Some(p) = ptr_pos {
+                            if panel_rect.contains(p) {
+                                self.insp_ctx_open = true;
+                                self.insp_ctx_pos = p;
+                                self.ctx_menu_open = false;
+                            }
+                        }
+                    }
+                    if self.insp_ctx_open {
+                        let screen = ui.ctx().screen_rect();
+                        let mut pos = self.insp_ctx_pos;
+                        pos.x = pos.x.min(screen.max.x - 180.0).max(screen.min.x);
+                        pos.y = pos.y.min(screen.max.y - 90.0).max(screen.min.y);
+                        let area = egui::Area::new(egui::Id::new("hhd_insp_ctx_menu"))
+                            .fixed_pos(pos)
+                            .order(egui::Order::Foreground)
+                            .show(ui.ctx(), |ui| {
+                                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                    ui.set_min_width(130.0);
+                                    if ui.button("Options...").clicked() {
+                                        self.options_page = 3;
+                                        self.ctx_menu_action = Some(Action::Options);
+                                        self.insp_ctx_open = false;
+                                    }
+                                });
+                            });
+                        self.insp_ctx_rect = area.response.rect;
+                    }
                 });
         }
 
@@ -3574,6 +3732,9 @@ impl eframe::App for App {
         }
         if let Some((kind, text, caret, byte_len)) = pending_edit {
             self.apply_inspector_edit(kind, text, caret, byte_len);
+        }
+        if let Some(a) = self.ctx_menu_action.take() {
+            self.handle_action(ctx, a);
         }
 
         for a in actions {
@@ -5345,6 +5506,26 @@ mod tests {
         app.request_close_tab(0);
         // modified? docs are unmodified in memory; close proceeds directly
         assert!(app.compare.is_none() || app.tabs.len() == 1);
+    }
+
+    #[test]
+    fn ctx_menu_enablement_matches_hxd_matrix() {
+        // No selection, nibble 0, empty clipboard, nothing to undo.
+        let s = ctx_menu_state(false, false, false, 0, false);
+        assert!(!s.undo && !s.cut && !s.copy && !s.paste_insert && !s.paste_write && !s.fill);
+        assert!(s.delete);
+        // Between nibbles: Delete disabled (mirrors keyboard rule).
+        let s = ctx_menu_state(false, false, false, 1, false);
+        assert!(!s.delete);
+        // Selection clicked inside: Cut/Copy/Fill/Delete on.
+        let s = ctx_menu_state(true, true, true, 1, true);
+        assert!(s.undo && s.cut && s.copy && s.fill && s.delete && s.paste_insert && s.paste_write);
+        // Selection exists but click outside it: Cut/Copy/Fill off,
+        // Delete still on (byte at caret / selection anchor rules).
+        let s = ctx_menu_state(true, true, false, 0, false);
+        assert!(!s.cut && !s.copy && !s.fill && s.delete);
+        let s = ctx_menu_state(true, true, false, 1, false);
+        assert!(!s.delete);
     }
 
     #[test]
