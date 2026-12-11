@@ -1361,6 +1361,24 @@ impl App {
         }
     }
 
+    /// Backspace/Delete without a selection delete one byte before/at
+    /// the caret -- but only at a byte boundary: HxD ignores both keys
+    /// while the caret sits between the nibbles of a byte.
+    fn delete_byte_fallback(&mut self, forward: bool) {
+        let Some(t) = self.active_tab() else { return };
+        if t.nibble_pos != 0 {
+            return;
+        }
+        let (caret, len) = (t.caret, t.doc.len());
+        if forward {
+            if caret < len {
+                self.request_delete(caret, 1, caret);
+            }
+        } else if caret > 0 {
+            self.request_delete(caret - 1, 1, caret - 1);
+        }
+    }
+
     fn type_byte(&mut self, byte: u8) {
         let (caret, insert_mode, sel, len) = match self.active_tab() {
             Some(t) => (t.caret, t.insert_mode, t.selection_range(), t.doc.len()),
@@ -2834,22 +2852,12 @@ impl App {
         } else if consume(ctx, Modifiers::NONE, Key::Delete) {
             handled = true;
             if !self.delete_selection() {
-                let c = self.active_tab().map(|t| (t.caret, t.doc.len()));
-                if let Some((caret, len)) = c {
-                    if caret < len {
-                        self.request_delete(caret, 1, caret);
-                    }
-                }
+                self.delete_byte_fallback(true);
             }
         } else if consume(ctx, Modifiers::NONE, Key::Backspace) {
             handled = true;
             if !self.delete_selection() {
-                let c = self.active_tab().map(|t| t.caret);
-                if let Some(caret) = c {
-                    if caret > 0 {
-                        self.request_delete(caret - 1, 1, caret - 1);
-                    }
-                }
+                self.delete_byte_fallback(false);
             }
         }
         // Fall through (no early return): character keys batched in the
@@ -5037,6 +5045,32 @@ mod tests {
         app.apply_pending_size();
         assert_eq!(app.tabs[0].doc.read_range(0, 2).unwrap(), b"ac");
         assert_eq!(app.tabs[0].caret, 1);
+    }
+
+    #[test]
+    fn backspace_delete_ignored_between_nibbles() {
+        // HxD: with the caret between the nibbles of a byte, plain
+        // Backspace/Delete (no selection) do nothing.
+        let mut app = app_with(b"abcd");
+        app.tabs[0].caret = 1;
+        app.tabs[0].nibble_pos = 1;
+        app.delete_byte_fallback(true);
+        app.delete_byte_fallback(false);
+        assert!(!app.confirm_size_open);
+        assert_eq!(app.tabs[0].doc.read_range(0, 4).unwrap(), b"abcd");
+        assert_eq!(app.tabs[0].caret, 1);
+        // At a byte boundary both keys delete (size-change gated).
+        app.tabs[0].nibble_pos = 0;
+        app.delete_byte_fallback(true);
+        assert!(app.confirm_size_open);
+        app.apply_pending_size();
+        assert_eq!(app.tabs[0].doc.read_range(0, 3).unwrap(), b"acd");
+        app.tabs[0].caret = 1;
+        app.tabs[0].nibble_pos = 0;
+        app.delete_byte_fallback(false);
+        assert!(app.confirm_size_open);
+        app.apply_pending_size();
+        assert_eq!(app.tabs[0].doc.read_range(0, 2).unwrap(), b"cd");
     }
 
     #[test]
