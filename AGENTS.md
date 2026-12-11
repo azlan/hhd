@@ -160,19 +160,24 @@ HxD-layout menus (File with Recent/Import/Export submenus, Edit with
 Copy-as submenu, View setting submenus, Window doc list), Copy-as
 formats (Pascal/C/C#/Java/VB.NET/PureBasic/Editor view/HTML/RTF/TeX —
 probed byte-exact from HxD, core `copyas.rs`), Save all/selection,
-Close all. Selection follows HxD's caret-position model (end-exclusive:
+Close all, Find dialog with Text/Hex/Integer/Float tabs, direction
+radios (All/Forward/Backward), UTF-16LE text encoding option,
+case-insensitive default, Search-all results dock (Ctrl+Alt+S).
+Selection follows HxD's caret-position model (end-exclusive:
 extending onto a fresh byte at nibble 0 excludes it).
-Probed in HxD but **not yet implemented** (next batches): Find dialog
-tabs (Integer/Float search), search-direction radios + text-encoding
-combo + Search-all results window (`search_results` field exists,
-Ctrl+Alt+S toggles `search_results_open`), case-sensitive-default
-inversion (HxD default is case-insensitive), Options dialog, File tools
-(Split/Concatenate/Shredder), disk/RAM editors, compare (Ctrl+K, F6),
-printing (Ctrl+P), ETL import, Mac/EBCDIC charset tables.
+Probed in HxD but **not yet implemented** (next batches): Options
+dialog, File tools (Split/Concatenate/Shredder), disk/RAM editors,
+compare (Ctrl+K, F6), printing (Ctrl+P), ETL import, Mac/EBCDIC
+charset tables, Replace dialog split from Find (ours is combined;
+Replace disabled on Integer/Float tabs).
 Known approximations: adapt-width formula includes text column width
 (HxD appears to overflow text under the inspector at 44 cols); Goto
 "end (backwards)" = `len - magnitude` (HxD probe read 21 less than that
-for an unexplained reason); double-click word = non-control run (±`~`).
+for an unexplained reason); double-click word = non-control run (±`~`);
+float Extended/Real search uses standard x87/TP encodings — HxD 2.5
+matched neither standard encoding in probing (Single/Double verified
+byte-exact); Search results dock has no Checksum tab (checksums remain
+a floating window).
 
 ## Conventions
 

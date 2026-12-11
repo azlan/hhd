@@ -17,6 +17,7 @@ pub mod search;
 
 pub use checksum::{ChecksumAlgo};
 pub use copyas::CopyAsFormat;
+pub use search::FloatKind;
 pub use document::{ByteInfo, DocError, HexDocument, Offset, OffsetBase};
 pub use encoding::TextCharset;
 pub use inspector::{Endian, InspectorRow, ValueKind};

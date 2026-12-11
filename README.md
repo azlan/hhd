@@ -88,7 +88,8 @@ cargo test --workspace                     # 30 backend + frontend-logic tests
 | Ctrl+O / Ctrl+S / Ctrl+Shift+S / Ctrl+N | Open / Save / Save As / New |
 | Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) | Undo / Redo |
 | Ctrl+F or Ctrl+H | Find & replace dialog |
-| F3 / Shift+F3 | Find next / previous |
+| F3 / Shift+F3 | Find next / previous (honors the dialog's direction) |
+| Ctrl+Alt+S | Toggle Search results dock |
 | Ctrl+G | Go to offset |
 | Ctrl+A / Ctrl+C / Ctrl+X / Ctrl+V | Select all / Copy / Cut / Paste |
 | Ctrl+Insert / Shift+Insert / Shift+Delete | Copy / Paste-insert / Cut (HxD) |

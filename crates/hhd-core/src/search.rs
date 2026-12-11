@@ -3,6 +3,7 @@
 //! byte slices; the frontend turns text/hex input into bytes.
 
 use crate::document::{DocResult, HexDocument, Offset};
+use crate::inspector::{encode_value, Endian, ValueKind};
 
 const CHUNK: u64 = 64 * 1024;
 
@@ -191,6 +192,152 @@ pub fn parse_hex_dump(text: &str) -> Vec<u8> {
     out
 }
 
+// -- integer / float search patterns (HxD Find dialog tabs) ----------------
+
+/// Floating-point search shapes (HxD "Floating point number" tab).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatKind {
+    F32,
+    Real48,
+    F64,
+    Float80,
+}
+
+/// Encode a decimal integer search value into byte patterns. `bits = None`
+/// is HxD's "(any)": one pattern per width (8/16/24/32/64). Signed and
+/// unsigned interpretations share two's-complement bytes, so a value in
+/// range for either yields one pattern per width.
+pub fn encode_int_patterns(
+    text: &str,
+    bits: Option<u32>,
+    endian: Endian,
+) -> Result<Vec<Vec<u8>>, String> {
+    let widths: Vec<u32> = match bits {
+        Some(b) => vec![b],
+        None => vec![8, 16, 24, 32, 64],
+    };
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for w in widths {
+        for signed in [true, false] {
+            if let Ok(bytes) = encode_value(ValueKind::Int { bits: w, signed }, text, endian, false) {
+                if !out.contains(&bytes) {
+                    out.push(bytes);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        Err(format!("invalid integer: {text}"))
+    } else {
+        Ok(out)
+    }
+}
+
+/// Encode a decimal float search value into its byte pattern.
+pub fn encode_float_pattern(
+    kind: FloatKind,
+    text: &str,
+    endian: Endian,
+) -> Result<Vec<u8>, String> {
+    match kind {
+        FloatKind::F32 => encode_value(ValueKind::Float32, text, endian, false),
+        FloatKind::F64 => encode_value(ValueKind::Float64, text, endian, false),
+        FloatKind::Real48 => {
+            let v: f64 = text.trim().parse().map_err(|_| format!("invalid float: {text}"))?;
+            let mut b = encode_real48(v);
+            if endian == Endian::Big {
+                b.reverse();
+            }
+            Ok(b.to_vec())
+        }
+        FloatKind::Float80 => {
+            let v: f64 = text.trim().parse().map_err(|_| format!("invalid float: {text}"))?;
+            let mut b = encode_float80(v);
+            if endian == Endian::Big {
+                b.reverse();
+            }
+            Ok(b.to_vec())
+        }
+    }
+}
+
+/// Split a positive finite f64 into (fraction, exp) with value = f * 2^e
+/// and f in [0.5, 1).
+fn frexp_norm(v: f64) -> (f64, i32) {
+    let mut f = v;
+    let mut e: i32 = 0;
+    while f >= 1.0 {
+        f *= 0.5;
+        e += 1;
+    }
+    while f < 0.5 {
+        f *= 2.0;
+        e -= 1;
+    }
+    (f, e)
+}
+
+/// Turbo Pascal / Delphi 48-bit Real (little-endian bit layout): mantissa
+/// 39 bits (integer bit explicit), exponent 8 bits at bit 39 (bias 129),
+/// sign at bit 47. Note: HxD's Real search did not match these standard
+/// bytes in probing (nor standard x87 for Extended); encodings kept
+/// standard as the best available approximation.
+fn encode_real48(v: f64) -> [u8; 6] {
+    if v == 0.0 {
+        return [0u8; 6];
+    }
+    let sign: u64 = if v.is_sign_negative() { 1 } else { 0 };
+    if !v.is_finite() {
+        let mant: u64 = if v.is_nan() { 1 << 38 } else { 0 };
+        let bits = mant | (0xFFu64 << 39) | (sign << 47);
+        return bits.to_le_bytes()[..6].try_into().unwrap();
+    }
+    let (f, e) = frexp_norm(v.abs());
+    let mut mant = (f * 549755813888.0 /* 2^39 */).round() as u64;
+    let mut exp = e + 128;
+    if mant >= (1u64 << 39) {
+        mant >>= 1;
+        exp += 1;
+    }
+    if exp < 0 {
+        return [0u8; 6];
+    }
+    if exp > 255 {
+        let bits: u64 = (0xFFu64 << 39) | (sign << 47);
+        return bits.to_le_bytes()[..6].try_into().unwrap();
+    }
+    let bits = mant | ((exp as u64) << 39) | (sign << 47);
+    bits.to_le_bytes()[..6].try_into().unwrap()
+}
+
+/// x87 80-bit extended precision (little-endian): 64-bit mantissa with
+/// explicit integer bit, then sign|exponent (bias 16383) as u16 LE.
+fn encode_float80(v: f64) -> [u8; 10] {
+    let mut out = [0u8; 10];
+    let sign: u16 = if v.is_sign_negative() { 0x8000 } else { 0 };
+    if v == 0.0 {
+        out[9] = (sign >> 8) as u8;
+        return out;
+    }
+    if !v.is_finite() {
+        let mant: u64 = if v.is_nan() {
+            0xC000_0000_0000_0000
+        } else {
+            0x8000_0000_0000_0000
+        };
+        out[..8].copy_from_slice(&mant.to_le_bytes());
+        out[8..10].copy_from_slice(&(sign | 0x7FFF).to_le_bytes());
+        return out;
+    }
+    let (f, e) = frexp_norm(v.abs());
+    // value = (2f) * 2^(e-1); mantissa64 = 2f * 2^63 = f * 2^64 (exact)
+    let mant = (f * 18446744073709551616.0 /* 2^64 */) as u64;
+    let exp = (e - 1 + 16383) as u16;
+    out[..8].copy_from_slice(&mant.to_le_bytes());
+    out[8..10].copy_from_slice(&(sign | exp).to_le_bytes());
+    out
+}
+
 /// Format bytes as a hex dump (offset column, hex bytes, ASCII gutter),
 /// for clipboard "copy as hex dump" and CLI use.
 pub fn format_hex_dump(data: &[u8], base_offset: Offset, bytes_per_row: usize) -> String {
@@ -266,5 +413,31 @@ mod tests {
         let dump = format_hex_dump(b"Hello!", 0x10, 4);
         assert!(dump.contains("00000010"));
         assert!(dump.contains("48 65 6C 6C"));
+    }
+
+    #[test]
+    fn int_patterns_any_and_signed() {
+        let any = encode_int_patterns("10", None, Endian::Little).unwrap();
+        assert!(any.contains(&vec![0x0A]), "{any:?}");
+        assert!(any.contains(&vec![0x0A, 0x00, 0x00, 0x00]), "{any:?}");
+        assert_eq!(encode_int_patterns("-1", Some(8), Endian::Little).unwrap(), vec![vec![0xFF]]);
+        assert_eq!(encode_int_patterns("200", Some(8), Endian::Little).unwrap(), vec![vec![0xC8]]);
+        assert!(encode_int_patterns("99999999999999999999", Some(8), Endian::Little).is_err());
+    }
+
+    #[test]
+    fn float_patterns() {
+        assert_eq!(
+            encode_float_pattern(FloatKind::F32, "1.5", Endian::Little).unwrap(),
+            vec![0x00, 0x00, 0xC0, 0x3F]
+        );
+        assert_eq!(
+            encode_float_pattern(FloatKind::F64, "1.5", Endian::Big).unwrap(),
+            vec![0x3F, 0xF8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(encode_real48(1.5), [0, 0, 0, 0, 0xE0, 0x40]);
+        assert_eq!(encode_real48(0.0), [0u8; 6]);
+        assert_eq!(encode_float80(1.5), [0, 0, 0, 0, 0, 0, 0, 0xC0, 0xFF, 0x3F]);
+        assert_eq!(encode_float80(1.0), [0, 0, 0, 0, 0, 0, 0, 0x80, 0xFF, 0x3F]);
     }
 }
