@@ -1,0 +1,13 @@
+[package]
+name = "hhd-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Platform-agnostic backend for the HHD hex editor (document, search, inspector, checksums, formats)"
+
+[dependencies]
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "intel"] }
+digest = "0.10"
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"

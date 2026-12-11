@@ -1,0 +1,9 @@
+[package]
+name = "hhd-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless CLI proving the hhd-core backend needs no GUI"
+
+[dependencies]
+hhd-core.workspace = true

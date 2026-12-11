@@ -1,0 +1,2920 @@
+//! Frontend application state and chrome (menus, toolbar, tabs, inspector
+//! pane, dialogs, status bar). Everything that reads/writes bytes goes
+//! through `hhd_core`; this module never touches the file format itself.
+
+use crate::hexview::show_hex_view;
+use hhd_core::checksum::{byte_frequencies, compute_all, entropy};
+use hhd_core::document::{HexDocument, Offset, OffsetBase};
+use hhd_core::encoding::{encode_char, TextCharset};
+use hhd_core::formats::{export_c_array, export_intel_hex, export_srecord, import_intel_hex, import_srecord};
+use hhd_core::inspector::{encode_value, inspect, Endian, ValueKind};
+use hhd_core::search::{find_all_from, format_hex_dump, parse_hex_dump, parse_hex_pattern, replace_all};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Column {
+    Hex,
+    Text,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisibleColumns {
+    Both,
+    TextOnly,
+    HexOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GotoRelative {
+    Begin,
+    Current,
+    End,
+}
+
+/// Format an offset in the given base (no prefix/padding — HxD style).
+pub fn fmt_offset(v: Offset, base: OffsetBase) -> String {
+    match base {
+        OffsetBase::Hex => format!("{v:X}"),
+        OffsetBase::Decimal => format!("{v}"),
+        OffsetBase::Octal => format!("{v:o}"),
+    }
+}
+
+pub fn offset_letter(base: OffsetBase) -> &'static str {
+    match base {
+        OffsetBase::Hex => "h",
+        OffsetBase::Decimal => "d",
+        OffsetBase::Octal => "o",
+    }
+}
+
+/// Width of the offset column for a document of `len` bytes.
+pub fn offset_width(len: Offset, base: OffsetBase) -> usize {
+    fmt_offset(len, base).len().max(8)
+}
+
+/// Parse an unsigned magnitude in `base` (optional 0x / h suffix for hex).
+pub fn parse_base_value(text: &str, base: OffsetBase) -> Result<u64, String> {
+    let t = text.trim();
+    let (digits, radix) = match base {
+        OffsetBase::Hex => {
+            let d = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+            let d = d.strip_suffix('h').or_else(|| d.strip_suffix('H')).unwrap_or(d);
+            (d, 16)
+        }
+        OffsetBase::Decimal => (t, 10),
+        OffsetBase::Octal => (t, 8),
+    };
+    if digits.is_empty() {
+        return Err("empty number".into());
+    }
+    u64::from_str_radix(digits, radix).map_err(|_| format!("invalid number: {text}"))
+}
+
+pub struct Tab {
+    pub doc: HexDocument,
+    pub caret: Offset,
+    /// Selection anchor; selection is anchor..=caret (inclusive byte caret).
+    pub anchor: Option<Offset>,
+    /// Caret position within the byte: 0 = before high nibble, 1 = between
+    /// the nibbles (HxD's nibble-caret model; applies in both columns).
+    pub nibble_pos: u8,
+    /// A doc undo group is open for the current nibble pair being typed.
+    pub edit_group_open: bool,
+    pub column: Column,
+    pub scroll_row: u64,
+    pub visible_rows: u64,
+    /// Horizontal scroll offset in bytes (Shift+wheel / trackpad X).
+    pub hscroll_bytes: i64,
+    pub scroll_frac: f32,
+    pub insert_mode: bool,
+    pub bookmarks: [Option<Offset>; 10],
+    pub title_override: Option<String>,
+    pub drag_anchor: Option<Offset>,
+    pub editor_focused: bool,
+    pub focus_requested: bool,
+}
+
+impl Tab {
+    pub fn new(doc: HexDocument) -> Self {
+        Self {
+            doc,
+            caret: 0,
+            anchor: None,
+            nibble_pos: 0,
+            edit_group_open: false,
+            column: Column::Hex,
+            scroll_row: 0,
+            visible_rows: 24,
+            hscroll_bytes: 0,
+            scroll_frac: 0.0,
+            insert_mode: false,
+            bookmarks: [None; 10],
+            title_override: None,
+            drag_anchor: None,
+            editor_focused: true,
+            focus_requested: false,
+        }
+    }
+    pub fn title(&self) -> String {
+        if let Some(t) = &self.title_override {
+            return t.clone();
+        }
+        match self.doc.path() {
+            Some(p) => p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Untitled".into()),
+            None => "Untitled".into(),
+        }
+    }
+    /// (start, end_exclusive) of the current selection, if any.
+    pub fn selection_range(&self) -> Option<(Offset, Offset)> {
+        let a = self.anchor?;
+        let (lo, hi) = if a <= self.caret { (a, self.caret) } else { (self.caret, a) };
+        let hi = (hi + 1).min(self.doc.len());
+        if lo < hi {
+            Some((lo, hi))
+        } else {
+            None
+        }
+    }
+    pub fn select_range(&mut self, start: Offset, end_exclusive: Offset) {
+        self.close_nibble_group();
+        self.anchor = Some(start);
+        self.caret = end_exclusive.saturating_sub(1).max(start);
+        self.nibble_pos = 0;
+    }
+    /// Commit an in-progress nibble-pair undo group (typing a byte).
+    pub fn close_nibble_group(&mut self) {
+        if self.edit_group_open {
+            self.doc.end_group();
+            self.edit_group_open = false;
+        }
+    }
+    fn slot(&self) -> i128 {
+        self.caret as i128 * 2 + self.nibble_pos as i128
+    }
+    fn apply_slot_move(&mut self, new_caret: Offset, new_pos: u8, extend: bool, bytes_per_row: usize) {
+        self.close_nibble_group();
+        let len = self.doc.len();
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some(self.caret);
+            }
+        } else {
+            self.anchor = None;
+        }
+        self.caret = new_caret.min(len);
+        self.nibble_pos = if self.caret >= len { 0 } else { new_pos.min(1) };
+        self.ensure_visible(bytes_per_row);
+    }
+    fn set_slot(&mut self, slot: i128, extend: bool, bytes_per_row: usize) {
+        let max_slot = self.doc.len() as i128 * 2;
+        let slot = slot.clamp(0, max_slot);
+        self.apply_slot_move((slot / 2) as u64, (slot % 2) as u8, extend, bytes_per_row);
+    }
+    pub fn move_to(&mut self, offset: Offset, bytes_per_row: usize, extend: bool) {
+        self.apply_slot_move(offset, 0, extend, bytes_per_row);
+    }
+    /// Plain Right (HxD): next byte, nibble 0 (from either nibble position).
+    pub fn plain_right(&mut self, bytes_per_row: usize, extend: bool) {
+        self.apply_slot_move(self.caret + 1, 0, extend, bytes_per_row);
+    }
+    /// Plain Left (HxD): nibble1 -> nibble0 of same byte; nibble0 -> previous
+    /// byte nibble0.
+    pub fn plain_left(&mut self, bytes_per_row: usize, extend: bool) {
+        if self.nibble_pos == 1 {
+            self.apply_slot_move(self.caret, 0, extend, bytes_per_row);
+        } else {
+            self.apply_slot_move(self.caret.saturating_sub(1), 0, extend, bytes_per_row);
+        }
+    }
+    /// Ctrl+Right/Left: move by one nibble slot.
+    pub fn ctrl_right(&mut self, bytes_per_row: usize, extend: bool) {
+        let s = self.slot() + 1;
+        self.set_slot(s, extend, bytes_per_row);
+    }
+    pub fn ctrl_left(&mut self, bytes_per_row: usize, extend: bool) {
+        let s = self.slot() - 1;
+        self.set_slot(s, extend, bytes_per_row);
+    }
+    /// Up/Down by one row, preserving the nibble position.
+    pub fn move_vertical(&mut self, down: bool, bytes_per_row: usize, extend: bool) {
+        let bpr = bytes_per_row.max(1) as u64;
+        let target = if down {
+            self.caret + bpr
+        } else {
+            self.caret.saturating_sub(bpr)
+        };
+        let pos = self.nibble_pos;
+        self.apply_slot_move(target, pos, extend, bytes_per_row);
+    }
+    pub fn move_home(&mut self, bytes_per_row: usize, extend: bool) {
+        let bpr = bytes_per_row.max(1) as u64;
+        let row_start = (self.caret / bpr) * bpr;
+        self.apply_slot_move(row_start, 0, extend, bytes_per_row);
+    }
+    /// HxD End: caret moves to *after* the last byte of the row.
+    pub fn move_end(&mut self, bytes_per_row: usize, extend: bool) {
+        let bpr = bytes_per_row.max(1) as u64;
+        let row_start = (self.caret / bpr) * bpr;
+        self.apply_slot_move(row_start + bpr, 0, extend, bytes_per_row);
+    }
+    /// PageUp/PageDown by one visible page, preserving column + nibble.
+    pub fn move_page(&mut self, down: bool, bytes_per_row: usize, extend: bool) {
+        let bpr = bytes_per_row.max(1) as u64;
+        let delta = bpr * self.visible_rows.max(1);
+        let target = if down {
+            self.caret + delta
+        } else {
+            self.caret.saturating_sub(delta)
+        };
+        let pos = self.nibble_pos;
+        self.apply_slot_move(target, pos, extend, bytes_per_row);
+    }
+    pub fn ensure_visible(&mut self, bytes_per_row: usize) {
+        let bpr = bytes_per_row.max(1) as u64;
+        let row = self.caret / bpr;
+        let vis = self.visible_rows.max(1);
+        if row < self.scroll_row {
+            self.scroll_row = row;
+        } else if row >= self.scroll_row + vis {
+            self.scroll_row = row + 1 - vis;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfirmKind {
+    Tab(usize),
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    New,
+    Open,
+    Save,
+    SaveAs,
+    CloseTab,
+    Quit,
+    Undo,
+    Redo,
+    Cut,
+    CopyText,
+    CopyHex,
+    PasteInsert,
+    PasteOverwrite,
+    SelectAll,
+    DeleteSel,
+    InsertBytes,
+    FillSelection,
+    FindOpen,
+    FindNext,
+    FindPrev,
+    ReplaceOpen,
+    Goto,
+    ToggleInspector,
+    Checksums,
+    Statistics,
+    ExportIntel,
+    ExportSRecord,
+    ExportC,
+    ImportIntel,
+    ImportSRecord,
+    SelectBlock,
+    Refresh,
+    About,
+}
+
+pub struct App {
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pub bytes_per_row: usize,
+    pub charset: TextCharset,
+    pub endian: Endian,
+    pub hex_basis: bool,
+    pub offset_base: OffsetBase,
+    pub adapt_width: bool,
+    pub visible_columns: VisibleColumns,
+    pub byte_group: usize,
+    pub inspector_highlight: Option<(Offset, usize)>,
+    pub show_inspector: bool,
+    pub untitled_counter: usize,
+    pub recent_files: Vec<PathBuf>,
+    pub status_message: String,
+
+    // find / replace dialog
+    pub find_open: bool,
+    pub find_text: String,
+    pub replace_text: String,
+    pub find_is_hex: bool,
+    pub find_case_insensitive: bool,
+    pub find_status: String,
+
+    // goto dialog
+    pub goto_open: bool,
+    pub goto_text: String,
+    pub goto_base: OffsetBase,
+    pub goto_relative: GotoRelative,
+    pub goto_error: String,
+
+    // insert-bytes / fill dialog
+    pub insert_open: bool,
+    pub fill_open: bool,
+    pub pattern_text: String,
+    pub insert_count_text: String,
+    pub pattern_error: String,
+
+    // checksums / statistics (background threads)
+    pub checksums_open: bool,
+    pub checksum_results: Vec<(String, String)>,
+    pub checksum_scope: String,
+    pub checksum_rx: Option<Receiver<Result<Vec<(String, String)>, String>>>,
+    pub stats_open: bool,
+    pub stats_freq: Option<[u64; 256]>,
+    pub stats_scope: String,
+    pub stats_rx: Option<Receiver<[u64; 256]>>,
+
+    pub about_open: bool,
+    pub error_text: Option<String>,
+    pub confirm: Option<ConfirmKind>,
+
+    // data inspector editing
+    pub inspector_texts: HashMap<String, String>,
+    pub inspector_caret: Option<Offset>,
+    pub inspector_selected: usize,
+
+    // caret blink (HxD: active caret blinks ~530 ms, ghost caret steady)
+    pub caret_blink_on: bool,
+    pub blink_last: Option<std::time::Instant>,
+    pub blink_state: Option<(usize, Offset, u8, Column, Option<Offset>)>,
+
+    // size-change confirmation (HxD "operation changes the file-size" prompt)
+    /// egui id of the hex view widget (so the keyboard guard can tell it
+    /// apart from a focused text field).
+    pub hexview_id: Option<egui::Id>,
+
+    pub confirm_size_open: bool,
+    pub confirm_size_suppress: bool,
+    pub confirm_size_dont_ask: bool,
+    pub pending_size_op: Option<Box<dyn FnOnce(&mut Tab)>>,
+
+    // select-block dialog (status-bar Block/Length panels)
+    pub search_results_open: bool,
+    pub search_results: Vec<(Offset, usize)>,
+
+    pub select_block_open: bool,
+    pub block_from: String,
+    pub block_to: String,
+    pub block_use_length: bool,
+    pub block_base: OffsetBase,
+    pub block_error: String,
+
+    styled: bool,
+}
+
+impl App {
+    pub fn new(initial_files: Vec<PathBuf>) -> Self {
+        let mut app = Self {
+            tabs: Vec::new(),
+            active: 0,
+            bytes_per_row: 16,
+            charset: TextCharset::WindowsAnsi,
+            endian: Endian::Little,
+            hex_basis: false,
+            offset_base: OffsetBase::Hex,
+            adapt_width: false,
+            visible_columns: VisibleColumns::Both,
+            byte_group: 1,
+            inspector_highlight: None,
+            show_inspector: true,
+            untitled_counter: 1,
+            recent_files: Vec::new(),
+            status_message: String::new(),
+            find_open: false,
+            find_text: String::new(),
+            replace_text: String::new(),
+            find_is_hex: false,
+            find_case_insensitive: false,
+            find_status: String::new(),
+            goto_open: false,
+            goto_text: String::new(),
+            goto_base: OffsetBase::Hex,
+            goto_relative: GotoRelative::Begin,
+            goto_error: String::new(),
+            insert_open: false,
+            fill_open: false,
+            pattern_text: "00".into(),
+            insert_count_text: "256".into(),
+            pattern_error: String::new(),
+            checksums_open: false,
+            checksum_results: Vec::new(),
+            checksum_scope: String::new(),
+            checksum_rx: None,
+            stats_open: false,
+            stats_freq: None,
+            stats_scope: String::new(),
+            stats_rx: None,
+            about_open: false,
+            error_text: None,
+            confirm: None,
+            inspector_texts: HashMap::new(),
+            inspector_caret: None,
+            inspector_selected: 0,
+            caret_blink_on: true,
+            blink_last: None,
+            blink_state: None,
+            hexview_id: None,
+            confirm_size_open: false,
+            confirm_size_suppress: false,
+            confirm_size_dont_ask: false,
+            pending_size_op: None,
+            search_results_open: false,
+            search_results: Vec::new(),
+            select_block_open: false,
+            block_from: String::new(),
+            block_to: String::new(),
+            block_use_length: false,
+            block_base: OffsetBase::Hex,
+            block_error: String::new(),
+            styled: false,
+        };
+        for p in &initial_files {
+            app.open_path(p.clone(), None);
+        }
+        if app.tabs.is_empty() {
+            app.new_tab(HexDocument::new_empty(), None);
+        }
+        app
+    }
+
+    pub fn active_tab(&self) -> Option<&Tab> {
+        self.tabs.get(self.active)
+    }
+    pub fn active_tab_mut(&mut self) -> Option<&mut Tab> {
+        self.tabs.get_mut(self.active)
+    }
+
+    fn new_tab(&mut self, doc: HexDocument, title_override: Option<String>) {
+        let mut tab = Tab::new(doc);
+        if title_override.is_none() && tab.doc.path().is_none() {
+            tab.title_override = Some(format!("Untitled-{}", self.untitled_counter));
+        } else {
+            tab.title_override = title_override;
+        }
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+    }
+
+    fn open_path(&mut self, path: PathBuf, title_override: Option<String>) {
+        // already open? just activate it
+        if title_override.is_none() {
+            if let Some(i) = self.tabs.iter().position(|t| t.doc.path() == Some(path.as_path())) {
+                self.active = i;
+                return;
+            }
+        }
+        match HexDocument::open_path(&path) {
+            Ok(doc) => {
+                self.recent_files.retain(|p| p != &path);
+                self.recent_files.insert(0, path.clone());
+                self.recent_files.truncate(10);
+                self.new_tab(doc, title_override);
+            }
+            Err(e) => {
+                self.error_text = Some(format!("Cannot open {}:\n{e}", path.display()));
+            }
+        }
+    }
+
+    fn open_file_dialog(&mut self) {
+        let picked = rfd::FileDialog::new()
+            .set_title("Open file")
+            .add_filter("All files", &["*"])
+            .pick_file();
+        if let Some(p) = picked {
+            self.open_path(p, None);
+        }
+    }
+
+    fn save_active(&mut self) -> bool {
+        let Some(tab) = self.active_tab_mut() else { return false };
+        if tab.doc.path().is_none() {
+            return self.save_as_active();
+        }
+        match tab.doc.save() {
+            Ok(()) => {
+                self.status_message = "Saved".into();
+                true
+            }
+            Err(e) => {
+                self.error_text = Some(format!("Cannot save:\n{e}"));
+                false
+            }
+        }
+    }
+
+    fn save_as_active(&mut self) -> bool {
+        let current_name = self
+            .active_tab()
+            .and_then(|t| t.doc.path().map(|p| p.to_path_buf()));
+        let dialog = rfd::FileDialog::new().set_title("Save as");
+        let dialog = match &current_name {
+            Some(p) => dialog.set_file_name(&*p.to_string_lossy()),
+            None => dialog.set_file_name("untitled.bin"),
+        };
+        let Some(path) = dialog.save_file() else { return false };
+        let Some(tab) = self.active_tab_mut() else { return false };
+        match tab.doc.save_as(&path) {
+            Ok(()) => {
+                tab.title_override = None;
+                self.status_message = format!("Saved as {}", path.display());
+                self.recent_files.retain(|p| p != &path);
+                self.recent_files.insert(0, path);
+                true
+            }
+            Err(e) => {
+                self.error_text = Some(format!("Cannot save:\n{e}"));
+                false
+            }
+        }
+    }
+
+    fn request_close_tab(&mut self, idx: usize) {
+        if let Some(tab) = self.tabs.get(idx) {
+            if tab.doc.is_modified() {
+                self.confirm = Some(ConfirmKind::Tab(idx));
+                return;
+            }
+        }
+        self.close_tab_now(idx);
+    }
+
+    fn close_tab_now(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(idx);
+        if self.tabs.is_empty() {
+            self.untitled_counter += 1;
+            let doc = HexDocument::new_empty();
+            self.tabs.push(Tab::new(doc));
+        }
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+    }
+
+    // -- editing helpers ---------------------------------------------------
+
+    /// HxD asks before any operation that changes the file size
+    /// ("This operation changes the file-size. Do you want to proceed?")
+    /// unless the user ticked "Do not ask this question again".
+    /// Returns true if `op` was applied immediately.
+    fn confirm_size(&mut self, op: Box<dyn FnOnce(&mut Tab)>) -> bool {
+        if self.confirm_size_suppress {
+            if let Some(tab) = self.active_tab_mut() {
+                op(tab);
+            }
+            true
+        } else {
+            self.pending_size_op = Some(op);
+            self.confirm_size_open = true;
+            self.confirm_size_dont_ask = false;
+            false
+        }
+    }
+
+    fn apply_pending_size(&mut self) {
+        if self.confirm_size_dont_ask {
+            self.confirm_size_suppress = true;
+        }
+        if let Some(op) = self.pending_size_op.take() {
+            if let Some(tab) = self.active_tab_mut() {
+                op(tab);
+            }
+        }
+        self.confirm_size_open = false;
+    }
+
+    fn cancel_pending_size(&mut self) {
+        self.pending_size_op = None;
+        self.confirm_size_open = false;
+        // Commit any already-applied part of the pending edit (e.g. the
+        // selection deletion that preceded a cancelled insert-digit) as
+        // its own undo step.
+        if let Some(tab) = self.active_tab_mut() {
+            tab.close_nibble_group();
+            tab.doc.clear_edit_hint();
+        }
+    }
+
+    /// Delete `[start, start+len)` after the size-change confirmation.
+    fn request_delete(&mut self, start: Offset, len: u64, caret_after: Offset) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.close_nibble_group();
+        }
+        let op: Box<dyn FnOnce(&mut Tab)> = Box::new(move |t: &mut Tab| {
+            t.doc.set_edit_hint(start, 0);
+            let _ = t.doc.delete(start, len);
+            t.caret = caret_after.min(t.doc.len());
+            t.anchor = None;
+            t.nibble_pos = 0;
+        });
+        self.confirm_size(op);
+        let bpr = self.bytes_per_row;
+        if let Some(t) = self.active_tab_mut() {
+            t.ensure_visible(bpr);
+        }
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        let sel = self.active_tab().and_then(|t| t.selection_range());
+        match sel {
+            Some((s, e)) => {
+                self.request_delete(s, e - s, s);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn type_byte(&mut self, byte: u8) {
+        let (caret, insert_mode, sel, len) = match self.active_tab() {
+            Some(t) => (t.caret, t.insert_mode, t.selection_range(), t.doc.len()),
+            None => return,
+        };
+        if insert_mode || caret >= len {
+            // Inserting a byte changes the file size: HxD confirmation.
+            let start = sel.map(|(s, _)| s).unwrap_or(caret.min(len));
+            let op: Box<dyn FnOnce(&mut Tab)> = Box::new(move |t: &mut Tab| {
+                t.doc.set_edit_hint(start, 0);
+                t.doc.begin_group();
+                if let Some((s, e)) = sel {
+                    let _ = t.doc.delete(s, e - s);
+                }
+                let pos = start.min(t.doc.len());
+                let _ = t.doc.insert(pos, &[byte]);
+                t.doc.end_group();
+                t.caret = pos + 1;
+                t.anchor = None;
+                t.nibble_pos = 0;
+            });
+            self.confirm_size(op);
+        } else {
+            let Some(tab) = self.active_tab_mut() else { return };
+            tab.close_nibble_group();
+            if let Some((s, e)) = sel {
+                tab.doc.set_edit_hint(s, 0);
+                tab.doc.begin_group();
+                let _ = tab.doc.delete(s, e - s);
+                tab.caret = s;
+                tab.anchor = None;
+                let _ = tab.doc.overwrite(tab.caret, &[byte]);
+                tab.caret += 1;
+                tab.doc.end_group();
+            } else {
+                tab.doc.set_edit_hint(caret, 0);
+                let _ = tab.doc.overwrite(caret, &[byte]);
+                tab.caret = caret + 1;
+            }
+            tab.nibble_pos = 0;
+        }
+        let bpr = self.bytes_per_row;
+        if let Some(t) = self.active_tab_mut() {
+            t.ensure_visible(bpr);
+        }
+    }
+
+    /// HxD nibble-caret hex typing (probed in the real HxD):
+    /// - digit at nibble 0 replaces the high nibble (low preserved) and
+    ///   moves the caret between the nibbles; the byte is written at once.
+    /// - digit at nibble 1 replaces the low nibble and advances a byte.
+    /// - in Insert mode (or at EOF) a nibble-0 digit inserts a new byte
+    ///   (high nibble = digit, low = 0) after the size-change confirmation.
+    /// - typing over a selection deletes it first, grouped with that digit.
+    /// Each nibble is its own undo step (probed: `FF` -> one Ctrl+Z -> `F1`,
+    /// caret back inside the pair); only the selection deletion shares the
+    /// first digit's step.
+    fn type_hex_digit(&mut self, d: u8) {
+        let (mut caret, mut pos, insert_mode, sel) = match self.active_tab() {
+            Some(t) => (t.caret, t.nibble_pos, t.insert_mode, t.selection_range()),
+            None => return,
+        };
+        let mut grouped_sel = false;
+        if let Some((s, e)) = sel {
+            let Some(tab) = self.active_tab_mut() else { return };
+            tab.close_nibble_group();
+            tab.doc.set_edit_hint(s, 1);
+            tab.doc.begin_group();
+            tab.edit_group_open = true;
+            grouped_sel = true;
+            let _ = tab.doc.delete(s, e - s);
+            tab.caret = s;
+            tab.anchor = None;
+            tab.nibble_pos = 0;
+            caret = s;
+            pos = 0;
+        }
+        let len = self.active_tab().map(|t| t.doc.len()).unwrap_or(0);
+        let insert_new = pos == 0 && (insert_mode || caret >= len);
+        if insert_new {
+            let insert_pos = caret.min(len);
+            let byte = d << 4;
+            if !grouped_sel {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.doc.set_edit_hint(insert_pos, 1);
+                }
+            }
+            let op: Box<dyn FnOnce(&mut Tab)> = Box::new(move |t: &mut Tab| {
+                let _ = t.doc.insert(insert_pos, &[byte]);
+                if grouped_sel {
+                    t.doc.end_group();
+                    t.edit_group_open = false;
+                }
+                t.caret = insert_pos;
+                t.nibble_pos = 1;
+            });
+            self.confirm_size(op);
+        } else {
+            let Some(tab) = self.active_tab_mut() else { return };
+            if !grouped_sel {
+                tab.doc.set_edit_hint(caret, 1);
+            }
+            let old = tab.doc.byte_at(caret).ok().flatten().unwrap_or(0);
+            if pos == 0 {
+                let _ = tab.doc.overwrite(caret, &[(d << 4) | (old & 0x0F)]);
+                tab.nibble_pos = 1;
+            } else {
+                let _ = tab.doc.overwrite(caret, &[(old & 0xF0) | d]);
+                tab.caret += 1;
+                tab.nibble_pos = 0;
+            }
+            if grouped_sel {
+                tab.doc.end_group();
+                tab.edit_group_open = false;
+            }
+        }
+        let bpr = self.bytes_per_row;
+        if let Some(t) = self.active_tab_mut() {
+            t.ensure_visible(bpr);
+        }
+    }
+
+    fn copy_selection(&mut self, ctx: &egui::Context, as_hex_dump: bool) {
+        let Some(tab) = self.active_tab() else { return };
+        let (s, e) = match tab.selection_range() {
+            Some(r) => r,
+            None => (tab.caret, (tab.caret + 1).min(tab.doc.len())),
+        };
+        if s >= e {
+            return;
+        }
+        let data = tab.doc.read_range(s, e - s).unwrap_or_default();
+        let text = if as_hex_dump {
+            format_hex_dump(&data, s, self.bytes_per_row)
+        } else {
+            data.iter()
+                .map(|&b| hhd_core::encoding::decode_char(b, self.charset))
+                .collect::<String>()
+        };
+        ctx.copy_text(text.clone());
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.set_text(text);
+        }
+        self.status_message = format!("Copied {} byte(s)", e - s);
+    }
+
+    fn paste(&mut self, insert_mode: bool) {
+        let text = match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
+            Ok(t) if !t.is_empty() => t,
+            _ => {
+                self.status_message = "Clipboard contains no text".into();
+                return;
+            }
+        };
+        let charset = self.charset;
+        let (column, sel, caret) = match self.active_tab() {
+            Some(t) => (t.column, t.selection_range(), t.caret),
+            None => return,
+        };
+        let data: Vec<u8> = if column == Column::Text {
+            text.chars()
+                .filter_map(|c| encode_char(c, charset).or(Some(0)))
+                .collect()
+        } else {
+            let mut v = parse_hex_dump(&text);
+            if v.is_empty() {
+                if let Ok(v2) = parse_hex_pattern(text.trim()) {
+                    v = v2;
+                }
+            }
+            v
+        };
+        if data.is_empty() {
+            self.status_message = "Clipboard text is not valid hex data".into();
+            return;
+        }
+        let doc_len = self.active_tab().map(|t| t.doc.len()).unwrap_or(0);
+        let start = sel.map(|(s, _)| s).unwrap_or(caret.min(doc_len));
+        let data_len = data.len() as u64;
+        // anything that changes the file size goes through the HxD prompt
+        let gated = insert_mode
+            || sel.is_some()
+            || start + data_len > doc_len;
+        let apply = move |t: &mut Tab| {
+            t.close_nibble_group();
+            t.doc.set_edit_hint(start, 0);
+            t.doc.begin_group();
+            if let Some((s, e)) = sel {
+                let _ = t.doc.delete(s, e - s);
+            }
+            let pos = start.min(t.doc.len());
+            if insert_mode || pos >= t.doc.len() {
+                let _ = t.doc.insert(pos, &data);
+            } else {
+                // Paste-overwrite: replace existing bytes; grows the
+                // document at EOF if the pasted data runs past the end.
+                let room = (t.doc.len() - pos) as usize;
+                if data.len() <= room {
+                    let _ = t.doc.overwrite(pos, &data);
+                } else {
+                    let _ = t.doc.overwrite(pos, &data[..room]);
+                    let _ = t.doc.insert(t.doc.len(), &data[room..]);
+                }
+            }
+            t.doc.end_group();
+            t.caret = (pos + data_len).min(t.doc.len());
+            t.anchor = None;
+            t.nibble_pos = 0;
+        };
+        if gated {
+            self.confirm_size(Box::new(apply));
+        } else if let Some(tab) = self.active_tab_mut() {
+            apply(tab);
+        }
+        let bpr = self.bytes_per_row;
+        if let Some(t) = self.active_tab_mut() {
+            t.ensure_visible(bpr);
+        }
+    }
+
+    // -- find / replace ----------------------------------------------------
+
+    fn find_pattern_bytes(&self) -> Result<Vec<u8>, String> {
+        let t = self.find_text.trim();
+        if t.is_empty() {
+            return Err("Enter a search pattern first".into());
+        }
+        if self.find_is_hex {
+            parse_hex_pattern(t)
+        } else if self.find_case_insensitive || t.is_ascii() {
+            // ASCII text encodes identically in every supported charset
+            Ok(t.bytes().collect())
+        } else {
+            let charset = self.charset;
+            let mut out = Vec::new();
+            for c in t.chars() {
+                match encode_char(c, charset) {
+                    Some(b) => out.push(b),
+                    None => return Err(format!("character {c:?} cannot be searched in this encoding")),
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    fn replacement_bytes(&self) -> Result<Vec<u8>, String> {
+        let t = self.replace_text.trim_end_matches(['\r', '\n']);
+        if self.find_is_hex {
+            if t.trim().is_empty() {
+                Ok(Vec::new())
+            } else {
+                parse_hex_pattern(t)
+            }
+        } else {
+            Ok(t.bytes().collect())
+        }
+    }
+
+    fn do_find(&mut self, forward: bool, inclusive_prompt: bool) {
+        let pat = match self.find_pattern_bytes() {
+            Ok(p) => p,
+            Err(e) => {
+                self.find_status = e;
+                return;
+            }
+        };
+        let ci = self.find_case_insensitive && !self.find_is_hex;
+        let bpr = self.bytes_per_row;
+        let Some(tab) = self.active_tab_mut() else { return };
+        let mut found: Option<Offset> = None;
+        if forward {
+            let start = match tab.selection_range() {
+                Some((_, e)) => e,
+                None => {
+                    if inclusive_prompt {
+                        tab.caret
+                    } else {
+                        tab.caret + 1
+                    }
+                }
+            };
+            if let Ok(mut hits) = find_all_from(&tab.doc, &pat, start, ci, Some(1)) {
+                found = hits.pop();
+            }
+            if found.is_none() {
+                // wrap around
+                if let Ok(mut hits) = find_all_from(&tab.doc, &pat, 0, ci, Some(1)) {
+                    found = hits.pop();
+                    if found == Some(tab.caret) && tab.selection_range().is_none() && start > 0 {
+                        found = None; // the only hit is behind us; still report below if any other
+                        if let Ok(all) = find_all_from(&tab.doc, &pat, 0, ci, None) {
+                            found = all.into_iter().find(|&h| h != tab.caret);
+                        }
+                    }
+                }
+            }
+        } else {
+            let limit = match tab.selection_range() {
+                Some((s, _)) => s.saturating_sub(1) as i128,
+                None => tab.caret as i128 - 1,
+            };
+            if limit >= 0 {
+                if let Ok(all) = find_all_from(&tab.doc, &pat, 0, ci, None) {
+                    found = all.into_iter().rev().find(|&h| (h as i128) <= limit);
+                }
+            }
+            if found.is_none() {
+                if let Ok(all) = find_all_from(&tab.doc, &pat, 0, ci, None) {
+                    found = all.into_iter().rev().next();
+                }
+            }
+        }
+        match found {
+            Some(hit) => {
+                tab.select_range(hit, hit + pat.len() as u64);
+                tab.ensure_visible(bpr);
+                self.find_status = format!("Found at offset 0x{hit:X}");
+            }
+            None => {
+                self.find_status = format!("Can't find \"{}\"", self.find_text);
+            }
+        }
+    }
+
+    fn do_replace(&mut self) {
+        let pat = match self.find_pattern_bytes() {
+            Ok(p) => p,
+            Err(e) => {
+                self.find_status = e;
+                return;
+            }
+        };
+        let repl = match self.replacement_bytes() {
+            Ok(r) => r,
+            Err(e) => {
+                self.find_status = e;
+                return;
+            }
+        };
+        let ci = self.find_case_insensitive && !self.find_is_hex;
+        let bpr = self.bytes_per_row;
+        let sel = self.active_tab().and_then(|t| t.selection_range());
+        let sel_ok = match sel {
+            Some((s, e)) => {
+                if e - s != pat.len() as u64 {
+                    false
+                } else {
+                    let cur = self
+                        .active_tab()
+                        .map(|t| t.doc.read_range(s, pat.len() as u64).unwrap_or_default())
+                        .unwrap_or_default();
+                    if ci {
+                        cur.iter().zip(&pat).all(|(a, b)| a.eq_ignore_ascii_case(b))
+                    } else {
+                        cur == pat
+                    }
+                }
+            }
+            None => false,
+        };
+        if !sel_ok {
+            self.find_status = "Nothing to replace here (find first)".into();
+            self.do_find(true, false);
+            return;
+        }
+        let (s, e) = sel.unwrap();
+        if repl.len() as u64 != e - s {
+            // replacement changes the file size: HxD confirmation
+            self.find_status = "Confirm the size change to proceed".into();
+            let repl_len = repl.len() as u64;
+            let op: Box<dyn FnOnce(&mut Tab)> = Box::new(move |t: &mut Tab| {
+                t.doc.set_edit_hint(s, 0);
+                let _ = t.doc.replace(s, e - s, &repl);
+                t.select_range(s, s + repl_len);
+            });
+            self.confirm_size(op);
+            return;
+        }
+        if let Some(tab) = self.active_tab_mut() {
+            tab.doc.set_edit_hint(s, 1);
+            let _ = tab.doc.replace(s, e - s, &repl);
+            tab.select_range(s, s + repl.len() as u64);
+            tab.ensure_visible(bpr);
+        }
+        self.find_status = "Replaced".into();
+        self.do_find(true, false);
+    }
+
+    fn do_replace_all(&mut self) {
+        let pat = match self.find_pattern_bytes() {
+            Ok(p) => p,
+            Err(e) => {
+                self.find_status = e;
+                return;
+            }
+        };
+        let repl = match self.replacement_bytes() {
+            Ok(r) => r,
+            Err(e) => {
+                self.find_status = e;
+                return;
+            }
+        };
+        let ci = self.find_case_insensitive && !self.find_is_hex;
+        if repl.len() != pat.len() {
+            // replacement changes the file size: HxD confirmation
+            self.find_status = "Confirm the size change to replace all".into();
+            let op: Box<dyn FnOnce(&mut Tab)> = Box::new(move |t: &mut Tab| {
+                t.doc.set_edit_hint(0, 0);
+                let _ = replace_all(&mut t.doc, &pat, &repl, ci);
+                t.anchor = None;
+                t.caret = t.caret.min(t.doc.len());
+                t.nibble_pos = 0;
+            });
+            self.confirm_size(op);
+            return;
+        }
+        let Some(tab) = self.active_tab_mut() else { return };
+        tab.doc.set_edit_hint(0, 0);
+        match replace_all(&mut tab.doc, &pat, &repl, ci) {
+            Ok(n) => {
+                tab.anchor = None;
+                tab.caret = tab.caret.min(tab.doc.len());
+                tab.nibble_pos = 0;
+                self.find_status = format!("Replaced {n} occurrence(s)");
+            }
+            Err(e) => self.find_status = format!("Replace failed: {e}"),
+        }
+    }
+
+    // -- checksums / statistics -------------------------------------------
+
+    fn ops_range(tab: &Tab) -> (Offset, u64, String) {
+        match tab.selection_range() {
+            Some((s, e)) => (s, e - s, format!("Selection 0x{s:X}..0x{e:X} ({} bytes)", e - s)),
+            None => (0, tab.doc.len(), format!("Whole file ({} bytes)", tab.doc.len())),
+        }
+    }
+
+    fn spawn_checksums(&mut self) {
+        let Some(tab) = self.active_tab() else { return };
+        let (s, l, scope) = Self::ops_range(tab);
+        let snapshot = tab.doc.clone();
+        self.checksum_scope = scope;
+        self.checksum_results.clear();
+        let (tx, rx) = mpsc::channel();
+        self.checksum_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(compute_all(&snapshot, s, l).map_err(|e| e.to_string()));
+        });
+    }
+
+    fn spawn_stats(&mut self) {
+        let Some(tab) = self.active_tab() else { return };
+        let (s, l, scope) = Self::ops_range(tab);
+        let snapshot = tab.doc.clone();
+        self.stats_scope = scope;
+        self.stats_freq = None;
+        let (tx, rx) = mpsc::channel();
+        self.stats_rx = Some(rx);
+        std::thread::spawn(move || {
+            if let Ok(f) = byte_frequencies(&snapshot, s, l) {
+                let _ = tx.send(f);
+            }
+        });
+    }
+
+    // -- import / export -----------------------------------------------------
+
+    fn import_file(&mut self, intel: bool) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title(if intel { "Import Intel HEX" } else { "Import Motorola S-Record" })
+            .add_filter(if intel { "Intel HEX" } else { "S-Record" }, &[if intel { "hex" } else { "s19" }, "*"])
+            .pick_file()
+        else {
+            return;
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.error_text = Some(format!("Cannot read {}:\n{e}", path.display()));
+                return;
+            }
+        };
+        let result = if intel { import_intel_hex(&text) } else { import_srecord(&text) };
+        match result {
+            Ok(doc) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.new_tab(doc, Some(format!("{name} (imported)")));
+            }
+            Err(e) => self.error_text = Some(format!("Import failed:\n{e}")),
+        }
+    }
+
+    fn export_file(&mut self, kind: &str) {
+        let (ext, title) = match kind {
+            "intel" => ("hex", "Export Intel HEX"),
+            "srecord" => ("s19", "Export Motorola S-Record"),
+            _ => ("h", "Export C array"),
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_title(title)
+            .add_filter(title, &[ext])
+            .set_file_name(format!("export.{ext}"))
+            .save_file()
+        else {
+            return;
+        };
+        let Some(tab) = self.active_tab() else { return };
+        let (s, l, _) = Self::ops_range(tab);
+        let result: Result<(), String> = (|| {
+            let mut f = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+            match kind {
+                "intel" => export_intel_hex(&tab.doc, s, l, s, 32, &mut f).map_err(|e| e.to_string()),
+                "srecord" => export_srecord(&tab.doc, s, l, s, 32, &mut f).map_err(|e| e.to_string()),
+                _ => {
+                    let stem = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "data".into());
+                    export_c_array(&tab.doc, s, l, &stem, 16, &mut f).map_err(|e| e.to_string())
+                }
+            }
+        })();
+        match result {
+            Ok(()) => self.status_message = format!("Exported to {}", path.display()),
+            Err(e) => self.error_text = Some(format!("Export failed:\n{e}")),
+        }
+    }
+
+    fn apply_inspector_edit(&mut self, kind: ValueKind, text: String, caret: Offset, byte_len: usize) {
+        let bytes = match encode_value(kind, &text, self.endian, self.hex_basis) {
+            Ok(b) => b,
+            Err(e) => {
+                self.error_text = Some(e);
+                return;
+            }
+        };
+        if bytes.len() == byte_len {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.doc.set_edit_hint(caret, 0);
+                let _ = tab.doc.overwrite(caret, &bytes);
+                tab.caret = caret;
+                tab.nibble_pos = 0;
+            }
+        } else {
+            // length-changing inspector edit: size-change confirmation
+            let op: Box<dyn FnOnce(&mut Tab)> = Box::new(move |t: &mut Tab| {
+                t.doc.set_edit_hint(caret, 0);
+                let _ = t.doc.replace(caret, byte_len as u64, &bytes);
+                t.caret = caret;
+                t.nibble_pos = 0;
+            });
+            self.confirm_size(op);
+        }
+        self.inspector_texts.clear();
+    }
+
+    // -- actions -------------------------------------------------------------
+
+    fn handle_action(&mut self, ctx: &egui::Context, action: Action) {
+        match action {
+            Action::New => {
+                self.untitled_counter += 1;
+                self.new_tab(HexDocument::new_empty(), None);
+            }
+            Action::Open => self.open_file_dialog(),
+            Action::Save => {
+                self.save_active();
+            }
+            Action::SaveAs => {
+                self.save_as_active();
+            }
+            Action::CloseTab => {
+                let i = self.active;
+                self.request_close_tab(i);
+            }
+            Action::Quit => {
+                if self.tabs.iter().any(|t| t.doc.is_modified()) {
+                    self.confirm = Some(ConfirmKind::All);
+                } else {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            Action::Undo => {
+                let bpr = self.bytes_per_row;
+                if let Some(t) = self.active_tab_mut() {
+                    t.close_nibble_group();
+                    if let Some(hint) = t.doc.undo() {
+                        if let Some((pos, nib)) = hint {
+                            t.caret = pos.min(t.doc.len());
+                            t.nibble_pos = if t.caret >= t.doc.len() { 0 } else { nib };
+                        } else {
+                            t.caret = t.caret.min(t.doc.len());
+                            t.nibble_pos = 0;
+                        }
+                        t.anchor = None;
+                        t.ensure_visible(bpr);
+                    }
+                }
+            }
+            Action::Redo => {
+                let bpr = self.bytes_per_row;
+                if let Some(t) = self.active_tab_mut() {
+                    t.close_nibble_group();
+                    if let Some(hint) = t.doc.redo() {
+                        if let Some((pos, nib)) = hint {
+                            t.caret = pos.min(t.doc.len());
+                            t.nibble_pos = if t.caret >= t.doc.len() { 0 } else { nib };
+                        } else {
+                            t.caret = t.caret.min(t.doc.len());
+                            t.nibble_pos = 0;
+                        }
+                        t.anchor = None;
+                        t.ensure_visible(bpr);
+                    }
+                }
+            }
+            Action::Cut => {
+                self.copy_selection(ctx, false);
+                self.delete_selection();
+            }
+            Action::CopyText => self.copy_selection(ctx, false),
+            Action::CopyHex => self.copy_selection(ctx, true),
+            Action::PasteOverwrite => self.paste(false),
+            Action::PasteInsert => self.paste(true),
+            Action::SelectAll => {
+                if let Some(t) = self.active_tab_mut() {
+                    t.close_nibble_group();
+                    if t.doc.len() > 0 {
+                        t.anchor = Some(0);
+                        t.caret = t.doc.len() - 1;
+                        t.nibble_pos = 0;
+                    }
+                }
+            }
+            Action::DeleteSel => {
+                self.delete_selection();
+            }
+            Action::InsertBytes => {
+                self.pattern_error.clear();
+                self.insert_open = true;
+            }
+            Action::FillSelection => {
+                self.pattern_error.clear();
+                self.fill_open = true;
+            }
+            Action::FindOpen | Action::ReplaceOpen => {
+                self.find_open = true;
+            }
+            Action::FindNext => self.do_find(true, false),
+            Action::FindPrev => self.do_find(false, false),
+            Action::Goto => {
+                self.goto_base = self.offset_base;
+                self.goto_error.clear();
+                self.goto_open = true;
+            }
+            Action::ToggleInspector => {
+                self.show_inspector = !self.show_inspector;
+            }
+            Action::Checksums => {
+                self.checksums_open = true;
+                if self.checksum_results.is_empty() && self.checksum_rx.is_none() {
+                    self.spawn_checksums();
+                }
+            }
+            Action::Statistics => {
+                self.stats_open = true;
+                if self.stats_freq.is_none() && self.stats_rx.is_none() {
+                    self.spawn_stats();
+                }
+            }
+            Action::ExportIntel => self.export_file("intel"),
+            Action::ExportSRecord => self.export_file("srecord"),
+            Action::ExportC => self.export_file("c"),
+            Action::ImportIntel => self.import_file(true),
+            Action::ImportSRecord => self.import_file(false),
+            Action::SelectBlock => {
+                self.block_base = self.offset_base;
+                if let Some(t) = self.active_tab() {
+                    let (s, e) = t.selection_range().unwrap_or((t.caret, t.caret));
+                    self.block_from = fmt_offset(s, self.offset_base);
+                    self.block_to = fmt_offset(e.saturating_sub(1).max(s), self.offset_base);
+                    self.block_use_length = false;
+                    self.block_error.clear();
+                    self.select_block_open = true;
+                }
+            }
+            Action::Refresh => {
+                // F5: reload from disk (HxD Refresh), preserving the caret
+                let path = self.active_tab().and_then(|t| t.doc.path().map(|p| p.to_path_buf()));
+                let modified = self.active_tab().map(|t| t.doc.is_modified()).unwrap_or(false);
+                if modified {
+                    self.status_message = "Refresh skipped: unsaved changes".into();
+                } else if let Some(p) = path {
+                    match HexDocument::open_path(&p) {
+                        Ok(doc) => {
+                            let bpr = self.bytes_per_row;
+                            if let Some(t) = self.active_tab_mut() {
+                                let caret = t.caret.min(doc.len());
+                                t.doc = doc;
+                                t.caret = caret;
+                                t.anchor = None;
+                                t.nibble_pos = 0;
+                                t.scroll_row = 0;
+                                t.ensure_visible(bpr);
+                            }
+                            self.status_message = "Refreshed".into();
+                        }
+                        Err(e) => self.error_text = Some(format!("Refresh failed:\n{e}")),
+                    }
+                }
+            }
+            Action::About => self.about_open = true,
+        }
+    }
+}
+
+fn consume(ctx: &egui::Context, mods: egui::Modifiers, key: egui::Key) -> bool {
+    ctx.input_mut(|i| i.consume_key(mods, key))
+}
+
+/// Map a key press to the character it types (US layout; layout-specific
+/// dead keys / IME composition are not covered -- acceptable for a hex
+/// editor whose text column is single-byte encoded anyway).
+fn key_to_char(key: egui::Key, shift: bool) -> Option<char> {
+    use egui::Key::*;
+    Some(match key {
+        A => if shift { 'A' } else { 'a' },
+        B => if shift { 'B' } else { 'b' },
+        C => if shift { 'C' } else { 'c' },
+        D => if shift { 'D' } else { 'd' },
+        E => if shift { 'E' } else { 'e' },
+        F => if shift { 'F' } else { 'f' },
+        G => if shift { 'G' } else { 'g' },
+        H => if shift { 'H' } else { 'h' },
+        I => if shift { 'I' } else { 'i' },
+        J => if shift { 'J' } else { 'j' },
+        K => if shift { 'K' } else { 'k' },
+        L => if shift { 'L' } else { 'l' },
+        M => if shift { 'M' } else { 'm' },
+        N => if shift { 'N' } else { 'n' },
+        O => if shift { 'O' } else { 'o' },
+        P => if shift { 'P' } else { 'p' },
+        Q => if shift { 'Q' } else { 'q' },
+        R => if shift { 'R' } else { 'r' },
+        S => if shift { 'S' } else { 's' },
+        T => if shift { 'T' } else { 't' },
+        U => if shift { 'U' } else { 'u' },
+        V => if shift { 'V' } else { 'v' },
+        W => if shift { 'W' } else { 'w' },
+        X => if shift { 'X' } else { 'x' },
+        Y => if shift { 'Y' } else { 'y' },
+        Z => if shift { 'Z' } else { 'z' },
+        // egui keys are logical: shifted symbols arrive as their own keys
+        Num0 => '0',
+        Num1 => '1',
+        Num2 => '2',
+        Num3 => '3',
+        Num4 => '4',
+        Num5 => '5',
+        Num6 => '6',
+        Num7 => '7',
+        Num8 => '8',
+        Num9 => '9',
+        Space => ' ',
+        Minus => if shift { '_' } else { '-' },
+        Equals => '=',
+        Plus => '+',
+        OpenBracket => '[',
+        CloseBracket => ']',
+        OpenCurlyBracket => '{',
+        CloseCurlyBracket => '}',
+        Semicolon => ';',
+        Colon => ':',
+        Quote => if shift { '"' } else { '\'' },
+        Backslash => '\\',
+        Pipe => '|',
+        Comma => if shift { '<' } else { ',' },
+        Period => if shift { '>' } else { '.' },
+        Slash => if shift { '?' } else { '/' },
+        Questionmark => '?',
+        Exclamationmark => '!',
+        Backtick => if shift { '~' } else { '`' },
+        _ => return None,
+    })
+}
+
+impl App {
+    /// HxD caret blink: the active caret toggles every ~530 ms and resets
+    /// to visible on any caret movement; the ghost caret stays steady.
+    fn update_blink(&mut self, ctx: &egui::Context) {
+        let state = self
+            .active_tab()
+            .map(|t| (self.active, t.caret, t.nibble_pos, t.column, t.anchor));
+        let focused = self.active_tab().map(|t| t.editor_focused).unwrap_or(false);
+        if !focused {
+            self.blink_state = state;
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self.blink_state != state {
+            self.blink_state = state;
+            self.caret_blink_on = true;
+            self.blink_last = Some(now);
+        } else if let Some(last) = self.blink_last {
+            if now.duration_since(last) >= std::time::Duration::from_millis(530) {
+                self.caret_blink_on = !self.caret_blink_on;
+                self.blink_last = Some(now);
+            }
+        } else {
+            self.blink_last = Some(now);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(530));
+    }
+
+    fn handle_editor_keys(&mut self, ctx: &egui::Context) {
+        let focused = self.active_tab().map(|t| t.editor_focused).unwrap_or(false);
+        if !focused {
+            return;
+        }
+        if self.confirm_size_open {
+            return; // modal size-change confirmation owns the keyboard
+        }
+        // A focused text field (inspector editor, dialog input) owns the
+        // keyboard; the hex view widget itself does not count.
+        if let Some(fid) = ctx.memory(|m| m.focused()) {
+            if Some(fid) != self.hexview_id {
+                // Esc returns focus to the hex editor (HxD behaviour)
+                if consume(ctx, egui::Modifiers::NONE, egui::Key::Escape) {
+                    ctx.memory_mut(|m| m.stop_text_input());
+                }
+                return;
+            }
+        }
+        use egui::{Key, Modifiers};
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        // shortcuts first (most specific modifier combos first)
+        if consume(ctx, ctrl_shift, Key::S) {
+            self.save_as_active();
+            return;
+        }
+        // HxD tool-window toggles: Ctrl+Alt+D/C/S (View menu)
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        if consume(ctx, ctrl_alt, Key::D) {
+            self.show_inspector = !self.show_inspector;
+            return;
+        }
+        if consume(ctx, ctrl_alt, Key::C) {
+            self.handle_action(ctx, Action::Checksums);
+            return;
+        }
+        if consume(ctx, ctrl_alt, Key::S) {
+            self.search_results_open = !self.search_results_open;
+            return;
+        }
+        if consume(ctx, Modifiers::CTRL, Key::F4) {
+            self.handle_action(ctx, Action::CloseTab);
+            return;
+        }
+        if consume(ctx, Modifiers::CTRL, Key::E) {
+            self.handle_action(ctx, Action::SelectBlock);
+            return;
+        }
+        if consume(ctx, Modifiers::CTRL, Key::O) {
+            self.open_file_dialog();
+            return;
+        }
+        if consume(ctx, Modifiers::CTRL, Key::S) {
+            self.save_active();
+            return;
+        }
+        if consume(ctx, Modifiers::CTRL, Key::N) {
+            self.handle_action(ctx, Action::New);
+            return;
+        }
+        if consume(ctx, Modifiers::CTRL, Key::Z) {
+            self.handle_action(ctx, Action::Undo);
+            return;
+        }
+        if consume(ctx, ctrl_shift, Key::Z) || consume(ctx, Modifiers::CTRL, Key::Y) {
+            self.handle_action(ctx, Action::Redo);
+            return;
+        }
+        if consume(ctx, Modifiers::CTRL, Key::F) || consume(ctx, Modifiers::CTRL, Key::R) {
+            self.find_open = true;
+            return;
+        }
+        if consume(ctx, Modifiers::CTRL, Key::G) {
+            self.goto_base = self.offset_base;
+            self.goto_open = true;
+            return;
+        }
+        if consume(ctx, Modifiers::CTRL, Key::A) {
+            self.handle_action(ctx, Action::SelectAll);
+            return;
+        }
+        if consume(ctx, Modifiers::CTRL, Key::C) {
+            self.copy_selection(ctx, false);
+            return;
+        }
+        if consume(ctx, Modifiers::CTRL, Key::X) {
+            self.handle_action(ctx, Action::Cut);
+            return;
+        }
+        // HxD: Ctrl+V = Paste insert, Ctrl+B = Paste write (overwrite)
+        if consume(ctx, Modifiers::CTRL, Key::V) {
+            self.paste(true);
+            return;
+        }
+        if consume(ctx, Modifiers::CTRL, Key::B) {
+            self.paste(false);
+            return;
+        }
+        // HxD extras: Ctrl+Insert = copy, Shift+Insert = paste-insert,
+        // Shift+Delete = cut
+        if consume(ctx, Modifiers::CTRL, Key::Insert) {
+            self.copy_selection(ctx, false);
+            return;
+        }
+        if consume(ctx, Modifiers::SHIFT, Key::Insert) {
+            self.paste(true);
+            return;
+        }
+        if consume(ctx, Modifiers::SHIFT, Key::Delete) {
+            self.handle_action(ctx, Action::Cut);
+            return;
+        }
+        // Alt+Ins: copy current offset (in the offset base, e.g. "2A")
+        if consume(ctx, Modifiers::ALT, Key::Insert) {
+            if let Some(t) = self.active_tab() {
+                let s = fmt_offset(t.caret, self.offset_base);
+                ctx.copy_text(s.clone());
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    let _ = cb.set_text(s);
+                }
+            }
+            return;
+        }
+
+        // bookmarks: Ctrl+Shift+0-9 set, Ctrl+0-9 go
+        let digits = [
+            Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4,
+            Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9,
+        ];
+        for (i, &k) in digits.iter().enumerate() {
+            if consume(ctx, ctrl_shift, k) {
+                if let Some(t) = self.active_tab_mut() {
+                    t.bookmarks[i] = Some(t.caret);
+                    self.status_message = format!("Bookmark {i} set at 0x{:X}", t.caret);
+                }
+                return;
+            }
+            if consume(ctx, Modifiers::CTRL, k) {
+                let bmrk = self.active_tab().and_then(|t| t.bookmarks[i]);
+                let bpr = self.bytes_per_row;
+                if let (Some(t), Some(off)) = (self.active_tab_mut(), bmrk) {
+                    t.move_to(off, bpr, false);
+                }
+                return;
+            }
+        }
+
+        if consume(ctx, Modifiers::NONE, Key::F5) {
+            self.handle_action(ctx, Action::Refresh);
+            return;
+        }
+        if consume(ctx, Modifiers::SHIFT, Key::F3) || consume(ctx, Modifiers::SHIFT, Key::F3) {
+            self.do_find(false, false);
+            return;
+        }
+        if consume(ctx, Modifiers::NONE, Key::F3) {
+            self.do_find(true, false);
+            return;
+        }
+        if consume(ctx, Modifiers::NONE, Key::Escape) {
+            if let Some(t) = self.active_tab_mut() {
+                t.close_nibble_group();
+                t.anchor = None;
+            }
+            return;
+        }
+        if consume(ctx, Modifiers::NONE, Key::Tab) {
+            let vis = self.visible_columns;
+            if let Some(t) = self.active_tab_mut() {
+                t.close_nibble_group();
+                let target = match t.column {
+                    Column::Hex => Column::Text,
+                    Column::Text => Column::Hex,
+                };
+                let allowed = !matches!(
+                    (target, vis),
+                    (Column::Text, VisibleColumns::HexOnly) | (Column::Hex, VisibleColumns::TextOnly)
+                );
+                if allowed {
+                    t.column = target;
+                }
+            }
+            return;
+        }
+        if consume(ctx, Modifiers::NONE, Key::Insert) {
+            if let Some(t) = self.active_tab_mut() {
+                t.insert_mode = !t.insert_mode;
+            }
+            return;
+        }
+
+        // movement / editing keys. Snapshot modifiers for shift/ctrl variants.
+        // HxD semantics (probed): plain Left/Right move by byte (Right always
+        // lands on nibble 0 of the next byte; Left from nibble 1 lands on
+        // nibble 0 of the same byte), Ctrl+Left/Right move by one nibble
+        // slot, Up/Down preserve the nibble slot, Home = row start,
+        // End = after the last byte of the row, PgUp/PgDn = one screen page.
+        let mods = ctx.input(|i| i.modifiers);
+        let bpr = self.bytes_per_row;
+        let extend = mods.shift;
+        let ctrl = mods.ctrl || mods.command;
+        if self.active_tab().is_none() {
+            return;
+        }
+
+        let mut handled = false;
+        if consume(ctx, Modifiers::NONE, Key::ArrowLeft) || consume(ctx, Modifiers::SHIFT, Key::ArrowLeft) {
+            let t = self.active_tab_mut().unwrap();
+            if ctrl { t.ctrl_left(bpr, extend) } else { t.plain_left(bpr, extend) }
+            handled = true;
+        } else if consume(ctx, Modifiers::NONE, Key::ArrowRight) || consume(ctx, Modifiers::SHIFT, Key::ArrowRight) {
+            let t = self.active_tab_mut().unwrap();
+            if ctrl { t.ctrl_right(bpr, extend) } else { t.plain_right(bpr, extend) }
+            handled = true;
+        } else if consume(ctx, Modifiers::NONE, Key::ArrowUp) || consume(ctx, Modifiers::SHIFT, Key::ArrowUp) {
+            self.active_tab_mut().unwrap().move_vertical(false, bpr, extend);
+            handled = true;
+        } else if consume(ctx, Modifiers::NONE, Key::ArrowDown) || consume(ctx, Modifiers::SHIFT, Key::ArrowDown) {
+            self.active_tab_mut().unwrap().move_vertical(true, bpr, extend);
+            handled = true;
+        } else if consume(ctx, Modifiers::NONE, Key::Home) || consume(ctx, Modifiers::SHIFT, Key::Home)
+            || consume(ctx, Modifiers::CTRL, Key::Home)
+        {
+            let t = self.active_tab_mut().unwrap();
+            if ctrl {
+                t.move_to(0, bpr, extend);
+            } else {
+                t.move_home(bpr, extend);
+            }
+            handled = true;
+        } else if consume(ctx, Modifiers::NONE, Key::End) || consume(ctx, Modifiers::SHIFT, Key::End)
+            || consume(ctx, Modifiers::CTRL, Key::End)
+        {
+            let t = self.active_tab_mut().unwrap();
+            if ctrl {
+                let len = t.doc.len();
+                t.move_to(len, bpr, extend);
+            } else {
+                t.move_end(bpr, extend);
+            }
+            handled = true;
+        } else if consume(ctx, Modifiers::NONE, Key::PageUp) || consume(ctx, Modifiers::SHIFT, Key::PageUp) {
+            self.active_tab_mut().unwrap().move_page(false, bpr, extend);
+            handled = true;
+        } else if consume(ctx, Modifiers::NONE, Key::PageDown) || consume(ctx, Modifiers::SHIFT, Key::PageDown) {
+            self.active_tab_mut().unwrap().move_page(true, bpr, extend);
+            handled = true;
+        } else if consume(ctx, Modifiers::NONE, Key::Delete) {
+            handled = true;
+            if !self.delete_selection() {
+                let c = self.active_tab().map(|t| (t.caret, t.doc.len()));
+                if let Some((caret, len)) = c {
+                    if caret < len {
+                        self.request_delete(caret, 1, caret);
+                    }
+                }
+            }
+        } else if consume(ctx, Modifiers::NONE, Key::Backspace) {
+            handled = true;
+            if !self.delete_selection() {
+                let c = self.active_tab().map(|t| t.caret);
+                if let Some(caret) = c {
+                    if caret > 0 {
+                        self.request_delete(caret - 1, 1, caret - 1);
+                    }
+                }
+            }
+        }
+        if handled {
+            return;
+        }
+
+        // Typed characters: read Key events directly. (egui only delivers
+        // Event::Text to focused text widgets, and the custom hex view is
+        // not one -- relying on Event::Text made typing dead in practice.)
+        if mods.ctrl || mods.command || mods.alt {
+            return;
+        }
+        let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
+        let column = self.active_tab().map(|t| t.column);
+        for ev in events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = ev
+            {
+                if modifiers.ctrl || modifiers.command || modifiers.alt {
+                    continue;
+                }
+                let Some(c) = key_to_char(key, modifiers.shift) else {
+                    continue;
+                };
+                match column {
+                    Some(Column::Hex) => {
+                        if let Some(d) = c.to_digit(16) {
+                            self.type_hex_digit(d as u8);
+                        }
+                    }
+                    Some(Column::Text) => {
+                        if !c.is_control() {
+                            if let Some(b) = encode_char(c, self.charset) {
+                                self.type_byte(b);
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            // Event::Paste is ignored here: Ctrl+V reads the system
+            // clipboard via arboard above (custom widget gets no focus paste).
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.styled {
+            ctx.set_visuals(egui::Visuals::light());
+            self.styled = true;
+        }
+        self.update_blink(ctx);
+
+        // dropped files
+        let dropped: Vec<PathBuf> = ctx
+            .input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        for p in dropped {
+            self.open_path(p, None);
+        }
+
+        // background threads
+        if let Some(rx) = &self.checksum_rx {
+            match rx.try_recv() {
+                Ok(Ok(results)) => {
+                    self.checksum_results = results;
+                    self.checksum_rx = None;
+                }
+                Ok(Err(e)) => {
+                    self.error_text = Some(format!("Checksum failed:\n{e}"));
+                    self.checksum_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint(),
+                Err(mpsc::TryRecvError::Disconnected) => self.checksum_rx = None,
+            }
+        }
+        if let Some(rx) = &self.stats_rx {
+            match rx.try_recv() {
+                Ok(freq) => {
+                    self.stats_freq = Some(freq);
+                    self.stats_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint(),
+                Err(mpsc::TryRecvError::Disconnected) => self.stats_rx = None,
+            }
+        }
+
+        let mut actions: Vec<Action> = Vec::new();
+        let mut pending_goto: Option<Offset> = None;
+        let mut pending_edit: Option<(ValueKind, String, Offset, usize)> = None;
+        let mut pending_inspector_nav: Option<Offset> = None;
+
+        // ---- menu + toolbar -------------------------------------------------
+        egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
+            egui::menu::bar(ui, |ui| {
+                let a = &mut actions;
+                ui.menu_button("File", |ui| {
+                    if ui.button("New").clicked() { a.push(Action::New); ui.close_menu(); }
+                    if ui.button("Open...").clicked() { a.push(Action::Open); ui.close_menu(); }
+                    ui.separator();
+                    if ui.button("Save").clicked() { a.push(Action::Save); ui.close_menu(); }
+                    if ui.button("Save as...").clicked() { a.push(Action::SaveAs); ui.close_menu(); }
+                    ui.separator();
+                    if ui.button("Close").clicked() { a.push(Action::CloseTab); ui.close_menu(); }
+                    if ui.button("Exit").clicked() { a.push(Action::Quit); ui.close_menu(); }
+                });
+                ui.menu_button("Edit", |ui| {
+                    if ui.button("Undo").clicked() { a.push(Action::Undo); ui.close_menu(); }
+                    if ui.button("Redo").clicked() { a.push(Action::Redo); ui.close_menu(); }
+                    ui.separator();
+                    if ui.button("Cut").clicked() { a.push(Action::Cut); ui.close_menu(); }
+                    if ui.button("Copy").clicked() { a.push(Action::CopyText); ui.close_menu(); }
+                    if ui.button("Copy as hex dump").clicked() { a.push(Action::CopyHex); ui.close_menu(); }
+                    if ui.button("Paste (overwrite)").clicked() { a.push(Action::PasteOverwrite); ui.close_menu(); }
+                    if ui.button("Paste (insert)").clicked() { a.push(Action::PasteInsert); ui.close_menu(); }
+                    ui.separator();
+                    if ui.button("Select all").clicked() { a.push(Action::SelectAll); ui.close_menu(); }
+                    if ui.button("Select block...").clicked() { a.push(Action::SelectBlock); ui.close_menu(); }
+                    if ui.button("Insert bytes...").clicked() { a.push(Action::InsertBytes); ui.close_menu(); }
+                    if ui.button("Fill selection...").clicked() { a.push(Action::FillSelection); ui.close_menu(); }
+                    if ui.button("Delete selection").clicked() { a.push(Action::DeleteSel); ui.close_menu(); }
+                });
+                ui.menu_button("Search", |ui| {
+                    if ui.button("Find...").clicked() { a.push(Action::FindOpen); ui.close_menu(); }
+                    if ui.button("Find next").clicked() { a.push(Action::FindNext); ui.close_menu(); }
+                    if ui.button("Find previous").clicked() { a.push(Action::FindPrev); ui.close_menu(); }
+                    if ui.button("Replace...").clicked() { a.push(Action::ReplaceOpen); ui.close_menu(); }
+                    ui.separator();
+                    if ui.button("Go to offset...").clicked() { a.push(Action::Goto); ui.close_menu(); }
+                });
+                ui.menu_button("View", |ui| {
+                    ui.label("Bytes per row is in the toolbar");
+                    ui.separator();
+                    let mut show = self.show_inspector;
+                    if ui.checkbox(&mut show, "Data inspector").clicked() {
+                        a.push(Action::ToggleInspector);
+                    }
+                });
+                ui.menu_button("Analysis", |ui| {
+                    if ui.button("Checksums...").clicked() { a.push(Action::Checksums); ui.close_menu(); }
+                    if ui.button("Statistics...").clicked() { a.push(Action::Statistics); ui.close_menu(); }
+                });
+                ui.menu_button("Tools", |ui| {
+                    if ui.button("Export Intel HEX...").clicked() { a.push(Action::ExportIntel); ui.close_menu(); }
+                    if ui.button("Export Motorola S-Record...").clicked() { a.push(Action::ExportSRecord); ui.close_menu(); }
+                    if ui.button("Export C array...").clicked() { a.push(Action::ExportC); ui.close_menu(); }
+                    ui.separator();
+                    if ui.button("Import Intel HEX...").clicked() { a.push(Action::ImportIntel); ui.close_menu(); }
+                    if ui.button("Import Motorola S-Record...").clicked() { a.push(Action::ImportSRecord); ui.close_menu(); }
+                });
+                ui.menu_button("Help", |ui| {
+                    if ui.button("About HHD").clicked() { a.push(Action::About); ui.close_menu(); }
+                });
+            });
+            // toolbar row
+            ui.horizontal(|ui| {
+                if ui.button("New").clicked() { actions.push(Action::New); }
+                if ui.button("Open").clicked() { actions.push(Action::Open); }
+                if ui.button("Save").clicked() { actions.push(Action::Save); }
+                if ui.button("Save As").clicked() { actions.push(Action::SaveAs); }
+                ui.separator();
+                let (can_undo, can_redo) = self
+                    .active_tab()
+                    .map(|t| (t.doc.can_undo(), t.doc.can_redo()))
+                    .unwrap_or((false, false));
+                if ui.add_enabled(can_undo, egui::Button::new("Undo")).clicked() { actions.push(Action::Undo); }
+                if ui.add_enabled(can_redo, egui::Button::new("Redo")).clicked() { actions.push(Action::Redo); }
+                ui.separator();
+                ui.label("Bytes/row:");
+                egui::ComboBox::from_id_salt("bpr")
+                    .selected_text(format!("{}", self.bytes_per_row))
+                    .show_ui(ui, |ui| {
+                        for v in [8usize, 16, 32, 48, 64, 128] {
+                            ui.selectable_value(&mut self.bytes_per_row, v, format!("{v}"));
+                        }
+                    });
+                egui::ComboBox::from_id_salt("charset")
+                    .selected_text(self.charset.label())
+                    .show_ui(ui, |ui| {
+                        for cs in TextCharset::ALL {
+                            ui.selectable_value(&mut self.charset, cs, cs.label());
+                        }
+                    });
+                egui::ComboBox::from_id_salt("offbase")
+                    .selected_text(match self.offset_base {
+                        OffsetBase::Hex => "hex",
+                        OffsetBase::Decimal => "dec",
+                        OffsetBase::Octal => "oct",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.offset_base, OffsetBase::Hex, "hex");
+                        ui.selectable_value(&mut self.offset_base, OffsetBase::Decimal, "dec");
+                        ui.selectable_value(&mut self.offset_base, OffsetBase::Octal, "oct");
+                    });
+                ui.separator();
+                if ui.button("Find").clicked() { actions.push(Action::FindOpen); }
+                if ui.button("Go to").clicked() { actions.push(Action::Goto); }
+                if ui.checkbox(&mut self.show_inspector, "Inspector").clicked() {
+                    // state already flipped by checkbox; keep in sync
+                }
+            });
+            // recent files quick-open row (HxD has this in the File menu)
+            if !self.recent_files.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label("Recent:");
+                    for p in self.recent_files.clone() {
+                        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        if ui.small_button(name).clicked() {
+                            self.open_path(p, None);
+                        }
+                    }
+                });
+            }
+        });
+
+        // ---- tab bar ---------------------------------------------------------
+        egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let mut to_activate: Option<usize> = None;
+                let mut to_close: Option<usize> = None;
+                for (i, tab) in self.tabs.iter().enumerate() {
+                    let label = format!("{}{}", tab.title(), if tab.doc.is_modified() { " *" } else { "" });
+                    if ui.selectable_label(i == self.active, label).clicked() {
+                        to_activate = Some(i);
+                    }
+                    if ui.small_button("x").clicked() {
+                        to_close = Some(i);
+                    }
+                }
+                if let Some(i) = to_activate {
+                    self.active = i;
+                }
+                if let Some(i) = to_close {
+                    self.request_close_tab(i);
+                }
+            });
+        });
+
+        // ---- status bar -------------------------------------------------------
+        let status_info = self.active_tab().map(|tab| {
+            (
+                tab.caret,
+                tab.selection_range(),
+                tab.doc.len(),
+                tab.doc.is_modified(),
+                tab.insert_mode,
+                tab.column_label().to_string(),
+                tab.bookmarks
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, b)| b.map(|v| (i, v))),
+            )
+        });
+        let mut toggle_insert = false;
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                match &status_info {
+                    Some((caret, selection, _len, modified, insert_mode, column_label, bookmark)) => {
+                        // HxD: clicking the offset panel opens Go to;
+                        // clicking Block/Length opens Select block.
+                        if ui
+                            .button(format!(
+                                "Offset({}): {}",
+                                offset_letter(self.offset_base),
+                                fmt_offset(*caret, self.offset_base)
+                            ))
+                            .clicked()
+                        {
+                            actions.push(Action::Goto);
+                        }
+                        ui.separator();
+                        match selection {
+                            Some((s, e)) => {
+                                let letter = offset_letter(self.offset_base);
+                                if ui
+                                    .button(format!(
+                                        "Block({letter}): {}-{}",
+                                        fmt_offset(*s, self.offset_base),
+                                        fmt_offset(*e - 1, self.offset_base)
+                                    ))
+                                    .clicked()
+                                {
+                                    actions.push(Action::SelectBlock);
+                                }
+                                ui.separator();
+                                if ui
+                                    .button(format!(
+                                        "Length({letter}): {}",
+                                        fmt_offset(*e - *s, self.offset_base)
+                                    ))
+                                    .clicked()
+                                {
+                                    actions.push(Action::SelectBlock);
+                                }
+                            }
+                            None => {
+                                ui.label("");
+                                ui.separator();
+                                ui.label("");
+                            }
+                        };
+                        ui.separator();
+                        ui.label(if *modified { "* Modified *" } else { "" });
+                        ui.separator();
+                        if ui.button(if *insert_mode { "Insert" } else { "Overwrite" }).clicked() {
+                            toggle_insert = true;
+                        }
+                        ui.separator();
+                        ui.label(format!("{column_label} | {}", self.charset.label()));
+                        if !self.status_message.is_empty() {
+                            ui.separator();
+                            ui.label(&self.status_message);
+                        }
+                        if let Some((i, v)) = bookmark {
+                            ui.separator();
+                            ui.label(format!("Bookmark {i}: 0x{v:X}"));
+                        }
+                    }
+                    None => {
+                        ui.label("No document");
+                    }
+                }
+            });
+        });
+        if toggle_insert {
+            if let Some(t) = self.active_tab_mut() {
+                t.insert_mode = !t.insert_mode;
+            }
+        }
+
+        // ---- data inspector ---------------------------------------------------
+        if self.show_inspector {
+            let rows = self
+                .active_tab()
+                .map(|t| inspect(&t.doc, t.caret, self.endian, self.hex_basis))
+                .unwrap_or_default();
+            let caret_now = self.active_tab().map(|t| t.caret);
+            if self.inspector_caret != caret_now {
+                self.inspector_texts.clear();
+                self.inspector_caret = caret_now;
+            }
+            self.inspector_highlight = rows
+                .get(self.inspector_selected)
+                .map(|r| (caret_now.unwrap_or(0), r.byte_len));
+            egui::SidePanel::right("inspector")
+                .default_width(360.0)
+                .width_range(egui::Rangef::new(300.0, 560.0))
+                .resizable(true)
+                .show(ctx, |ui| {
+                    ui.heading("Data inspector");
+                    ui.horizontal(|ui| {
+                        let step = rows
+                            .get(self.inspector_selected)
+                            .map(|r| r.byte_len.max(1) as u64)
+                            .unwrap_or(1);
+                        let caret = caret_now.unwrap_or(0);
+                        let doc_len = self.active_tab().map(|t| t.doc.len()).unwrap_or(0);
+                        let bpr = self.bytes_per_row;
+                        if ui.button("|<").clicked() {
+                            pending_inspector_nav = Some(0);
+                            let _ = bpr;
+                        }
+                        if ui.button("<").clicked() {
+                            pending_inspector_nav = Some(caret.saturating_sub(step));
+                        }
+                        if ui.button(">").clicked() {
+                            pending_inspector_nav = Some((caret + step).min(doc_len));
+                        }
+                        if ui.button(">|").clicked() {
+                            pending_inspector_nav = Some(doc_len);
+                        }
+                    });
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        egui::Grid::new("inspector_grid")
+                            .num_columns(3)
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for (i, row) in rows.iter().enumerate() {
+                                    let selected = i == self.inspector_selected;
+                                    if ui.selectable_label(selected, &row.label).clicked() {
+                                        self.inspector_selected = i;
+                                    }
+                                    if let Some(target) = row.goto_offset {
+                                        if ui.small_button("go to:").clicked() {
+                                            pending_goto = Some(target);
+                                        }
+                                    } else {
+                                        ui.label("");
+                                    }
+                                    if row.editable {
+                                        let key = format!("{}@{}", row.label, caret_now.unwrap_or(0));
+                                        let buf = self
+                                            .inspector_texts
+                                            .entry(key)
+                                            .or_insert_with(|| row.display.clone());
+                                        let resp = ui.add(
+                                            egui::TextEdit::singleline(buf).desired_width(140.0),
+                                        );
+                                        if resp.lost_focus() {
+                                            pending_edit = Some((
+                                                row.kind,
+                                                buf.clone(),
+                                                caret_now.unwrap_or(0),
+                                                row.byte_len,
+                                            ));
+                                        }
+                                    } else {
+                                        ui.label(&row.display);
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                    ui.separator();
+                    ui.label("Byte order");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.endian, Endian::Little, "Little endian");
+                        ui.radio_value(&mut self.endian, Endian::Big, "Big endian");
+                    });
+                    ui.checkbox(&mut self.hex_basis, "Hexadecimal basis (for integral numbers)");
+                });
+        }
+
+        // keyboard (before painting so caret moves appear this frame)
+        self.handle_editor_keys(ctx);
+
+        // ---- central hex view --------------------------------------------------
+        egui::CentralPanel::default().show(ctx, |ui| {
+            show_hex_view(self, ui);
+        });
+
+        // apply deferred inspector/tab actions
+        if let Some(target) = pending_goto.or(pending_inspector_nav) {
+            let bpr = self.bytes_per_row;
+            if let Some(t) = self.active_tab_mut() {
+                t.move_to(target, bpr, false);
+            }
+        }
+        if let Some((kind, text, caret, byte_len)) = pending_edit {
+            self.apply_inspector_edit(kind, text, caret, byte_len);
+        }
+
+        for a in actions {
+            self.handle_action(ctx, a);
+        }
+
+        // ---- dialogs -------------------------------------------------------------
+        self.show_dialogs(ctx);
+    }
+}
+
+impl Tab {
+    pub fn column_label(&self) -> &'static str {
+        match self.column {
+            Column::Hex => "Hex",
+            Column::Text => "Text",
+        }
+    }
+}
+
+impl App {
+    fn show_dialogs(&mut self, ctx: &egui::Context) {
+        // Find / Replace
+        if self.find_open {
+            let mut open = true;
+            egui::Window::new("Find / Replace")
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.find_is_hex, false, "Text");
+                        ui.radio_value(&mut self.find_is_hex, true, "Hex");
+                        ui.checkbox(&mut self.find_case_insensitive, "Match case-insensitive (text)");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Find:");
+                        ui.add(egui::TextEdit::singleline(&mut self.find_text).desired_width(260.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Replace:");
+                        ui.add(egui::TextEdit::singleline(&mut self.replace_text).desired_width(240.0));
+                    });
+                    if self.find_is_hex {
+                        ui.label("Hex pattern e.g. DE AD BE EF");
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Find Next").clicked() {
+                            self.do_find(true, true);
+                        }
+                        if ui.button("Find Previous").clicked() {
+                            self.do_find(false, false);
+                        }
+                        if ui.button("Replace").clicked() {
+                            self.do_replace();
+                        }
+                        if ui.button("Replace All").clicked() {
+                            self.do_replace_all();
+                        }
+                    });
+                    if !self.find_status.is_empty() {
+                        ui.label(&self.find_status);
+                    }
+                });
+            if !open {
+                self.find_open = false;
+            }
+        }
+
+        // Go to offset
+        if self.goto_open {
+            let mut open = true;
+            egui::Window::new("Go to")
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Offset:");
+                        let resp = ui.add(egui::TextEdit::singleline(&mut self.goto_text).desired_width(220.0));
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            self.do_goto();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.goto_base, OffsetBase::Hex, "hex");
+                        ui.radio_value(&mut self.goto_base, OffsetBase::Decimal, "dec");
+                        ui.radio_value(&mut self.goto_base, OffsetBase::Octal, "oct");
+                    });
+                    ui.label("Offset relative to");
+                    ui.radio_value(&mut self.goto_relative, GotoRelative::Begin, "begin");
+                    ui.radio_value(&mut self.goto_relative, GotoRelative::Current, "current offset");
+                    ui.radio_value(&mut self.goto_relative, GotoRelative::End, "end (backwards)");
+                    ui.label(&self.goto_error);
+                    if ui.button("OK").clicked() {
+                        self.do_goto();
+                    }
+                });
+            if !open {
+                self.goto_open = false;
+            }
+        }
+
+        // Insert bytes
+        if self.insert_open {
+            let mut open = true;
+            egui::Window::new("Insert bytes")
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label("Pattern (hex), repeated to reach the byte count:");
+                    ui.add(egui::TextEdit::singleline(&mut self.pattern_text).desired_width(260.0));
+                    ui.horizontal(|ui| {
+                        ui.label("Byte count:");
+                        ui.add(egui::TextEdit::singleline(&mut self.insert_count_text).desired_width(120.0));
+                    });
+                    ui.label(&self.pattern_error);
+                    if ui.button("Insert").clicked() {
+                        self.do_insert_bytes();
+                    }
+                });
+            if !open {
+                self.insert_open = false;
+            }
+        }
+
+        // Fill selection
+        if self.fill_open {
+            let mut open = true;
+            egui::Window::new("Fill selection")
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label("Pattern (hex) repeated across the selection:");
+                    ui.add(egui::TextEdit::singleline(&mut self.pattern_text).desired_width(260.0));
+                    ui.label(&self.pattern_error);
+                    if ui.button("Fill").clicked() {
+                        self.do_fill();
+                    }
+                });
+            if !open {
+                self.fill_open = false;
+            }
+        }
+
+        // Checksums
+        if self.checksums_open {
+            let mut open = true;
+            egui::Window::new("Checksums")
+                .open(&mut open)
+                .default_width(520.0)
+                .show(ctx, |ui| {
+                    ui.label(if self.checksum_scope.is_empty() {
+                        "Selection, or whole file if nothing is selected".to_string()
+                    } else {
+                        self.checksum_scope.clone()
+                    });
+                    if self.checksum_rx.is_some() {
+                        ui.label("Calculating...");
+                    } else if ui.button("Calculate").clicked() {
+                        self.spawn_checksums();
+                    }
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        egui::Grid::new("checksums").num_columns(2).striped(true).show(ui, |ui| {
+                            for (label, value) in &self.checksum_results {
+                                ui.label(label);
+                                ui.add(egui::Label::new(value.clone()).selectable(true));
+                                ui.end_row();
+                            }
+                        });
+                    });
+                });
+            if !open {
+                self.checksums_open = false;
+            }
+        }
+
+        // Statistics
+        if self.stats_open {
+            let mut open = true;
+            egui::Window::new("Statistics")
+                .open(&mut open)
+                .default_width(560.0)
+                .show(ctx, |ui| {
+                    ui.label(if self.stats_scope.is_empty() {
+                        "Selection, or whole file if nothing is selected".to_string()
+                    } else {
+                        self.stats_scope.clone()
+                    });
+                    match &self.stats_freq {
+                        None => {
+                            ui.label(if self.stats_rx.is_some() { "Calculating..." } else { "No data yet" });
+                        }
+                        Some(freq) => {
+                            let ent = entropy(freq);
+                            ui.label(format!("Shannon entropy: {ent:.4} bits/byte"));
+                            let (rect, _resp) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 180.0),
+                                egui::Sense::hover(),
+                            );
+                            let painter = ui.painter_at(rect);
+                            let max = *freq.iter().max().unwrap_or(&0) as f32;
+                            let bw = rect.width() / 256.0;
+                            for (i, &c) in freq.iter().enumerate() {
+                                if c == 0 || max == 0.0 {
+                                    continue;
+                                }
+                                let h = (c as f32 / max) * rect.height();
+                                let x = rect.min.x + i as f32 * bw;
+                                let r = egui::Rect::from_min_max(
+                                    egui::pos2(x, rect.max.y - h),
+                                    egui::pos2(x + bw.max(1.0), rect.max.y),
+                                );
+                                painter.rect_filled(r, 0.0, egui::Color32::from_rgb(40, 90, 200));
+                            }
+                            painter.rect_stroke(
+                                rect,
+                                0.0,
+                                egui::Stroke::new(1.0_f32, egui::Color32::GRAY),
+                                egui::StrokeKind::Inside,
+                            );
+                            // top 10
+                            let mut pairs: Vec<(usize, u64)> = freq
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, &c)| c > 0)
+                                .map(|(i, &c)| (i, c))
+                                .collect();
+                            pairs.sort_by_key(|&(_, c)| std::cmp::Reverse(c));
+                            for (b, c) in pairs.iter().take(10) {
+                                let ch = hhd_core::encoding::display_char(*b as u8, self.charset);
+                                ui.label(format!("0x{b:02X} '{ch}'  {c}"));
+                            }
+                        }
+                    }
+                    if ui.button("Recalculate").clicked() {
+                        self.spawn_stats();
+                    }
+                });
+            if !open {
+                self.stats_open = false;
+            }
+        }
+
+        // Confirm size change (HxD modal prompt)
+        if self.confirm_size_open {
+            let mut open = true;
+            egui::Window::new("Confirm")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("?").strong().size(28.0).color(egui::Color32::WHITE).background_color(egui::Color32::from_rgb(30, 100, 200)));
+                        ui.label("This operation changes the file-size. Do you want to proceed?");
+                    });
+                    ui.checkbox(&mut self.confirm_size_dont_ask, "Do not ask this question again");
+                    ui.horizontal(|ui| {
+                        if ui.button("OK").clicked() {
+                            self.apply_pending_size();
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.cancel_pending_size();
+                        }
+                    });
+                    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        self.cancel_pending_size();
+                    }
+                });
+            if !open {
+                self.cancel_pending_size();
+            }
+        }
+
+        // Select block (status-bar Block/Length panels / Edit menu)
+        if self.select_block_open {
+            let mut open = true;
+            egui::Window::new("Select block")
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Start-offset:");
+                        ui.add(egui::TextEdit::singleline(&mut self.block_from).desired_width(160.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.block_use_length, false, "End-offset:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.block_to)
+                                .desired_width(140.0)
+                                .hint_text("FF"),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.block_use_length, true, "Length:");
+                        ui.label("(in the selected base)");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.block_base, OffsetBase::Hex, "hex");
+                        ui.radio_value(&mut self.block_base, OffsetBase::Decimal, "dec");
+                        ui.radio_value(&mut self.block_base, OffsetBase::Octal, "oct");
+                    });
+                    ui.label(&self.block_error);
+                    if ui.button("Select").clicked() {
+                        self.do_select_block();
+                    }
+                });
+            if !open {
+                self.select_block_open = false;
+            }
+        }
+
+        // About
+        if self.about_open {
+            let mut open = true;
+            egui::Window::new("About HHD")
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.heading("HHD Hex Editor");
+                    ui.label("A clean-room clone of the HxD hex editor workflow, written in Rust.");
+                    ui.label("Backend: hhd-core (document/search/inspector/checksums/formats).");
+                    ui.label("Frontend: hhd-app (egui/eframe). No HxD code or assets are used.");
+                    ui.label("Study reference: HxD 2.5.0.0 by Maël Hörz (readme/changelog in its install folder).");
+                    ui.label("Shortcuts: Ctrl+O open, Ctrl+S save, Ctrl+Shift+S save as, Ctrl+Z/Y undo/redo,");
+                    ui.label("Ctrl+F find, F3 / Shift+F3 next/previous, Ctrl+G go to, Ctrl+A select all,");
+                    ui.label("Tab switch hex/text column, Ins toggle overwrite/insert,");
+                    ui.label("Ctrl+0-9 go to bookmark, Ctrl+Shift+0-9 set bookmark.");
+                });
+            if !open {
+                self.about_open = false;
+            }
+        }
+
+        // Error
+        if let Some(err) = self.error_text.clone() {
+            let mut open = true;
+            egui::Window::new("Error")
+                .open(&mut open)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label(err);
+                    if ui.button("OK").clicked() {
+                        self.error_text = None;
+                    }
+                });
+            if !open {
+                self.error_text = None;
+            }
+        }
+
+        // Confirm close / quit
+        if let Some(kind) = self.confirm {
+            let mut open = true;
+            let title = match kind {
+                ConfirmKind::Tab(_) => "Save changes?",
+                ConfirmKind::All => "Exit HHD?",
+            };
+            let msg = match kind {
+                ConfirmKind::Tab(_) => "This document has unsaved changes. Save before closing?",
+                ConfirmKind::All => "Some documents have unsaved changes. Save before exiting?",
+            };
+            egui::Window::new(title)
+                .open(&mut open)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label(msg);
+                    ui.horizontal(|ui| {
+                        if ui.button("Save").clicked() {
+                            self.confirm = None;
+                            let ok = match kind {
+                                ConfirmKind::Tab(i) => {
+                                    let saved = if self.active == i {
+                                        self.save_active()
+                                    } else {
+                                        // save that tab by activating it temporarily
+                                        let prev = self.active;
+                                        self.active = i;
+                                        let r = self.save_active();
+                                        self.active = prev;
+                                        r
+                                    };
+                                    if saved {
+                                        self.close_tab_now(i);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                ConfirmKind::All => {
+                                    let mut all = true;
+                                    for i in 0..self.tabs.len() {
+                                        if self.tabs[i].doc.is_modified() {
+                                            let prev = self.active;
+                                            self.active = i;
+                                            if !self.save_active() {
+                                                all = false;
+                                            }
+                                            self.active = prev;
+                                        }
+                                    }
+                                    all
+                                }
+                            };
+                            if ok && matches!(kind, ConfirmKind::All) {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        }
+                        if ui.button("Discard").clicked() {
+                            self.confirm = None;
+                            match kind {
+                                ConfirmKind::Tab(i) => self.close_tab_now(i),
+                                ConfirmKind::All => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.confirm = None;
+                        }
+                    });
+                });
+            if !open {
+                self.confirm = None;
+            }
+        }
+    }
+
+    fn do_select_block(&mut self) {
+        let len = self.active_tab().map(|t| t.doc.len()).unwrap_or(0);
+        let base = self.block_base;
+        let from = match parse_base_value(&self.block_from, base) {
+            Ok(v) if v <= len => v,
+            Ok(_) => {
+                self.block_error = format!("start offset is past the end (length {})", fmt_offset(len, base));
+                return;
+            }
+            Err(e) => {
+                self.block_error = e;
+                return;
+            }
+        };
+        let end_excl = if self.block_use_length {
+            match parse_base_value(&self.block_to, base) {
+                Ok(n) if n > 0 => (from + n).min(len),
+                _ => {
+                    self.block_error = "Enter a positive length".into();
+                    return;
+                }
+            }
+        } else {
+            match parse_base_value(&self.block_to, base) {
+                Ok(to) => (to + 1).min(len),
+                Err(e) => {
+                    self.block_error = e;
+                    return;
+                }
+            }
+        };
+        if end_excl <= from {
+            self.block_error = "End is before the start".into();
+            return;
+        }
+        let bpr = self.bytes_per_row;
+        if let Some(t) = self.active_tab_mut() {
+            t.select_range(from, end_excl);
+            t.ensure_visible(bpr);
+        }
+        self.select_block_open = false;
+    }
+
+    fn do_goto(&mut self) {
+        let (caret, len) = self
+            .active_tab()
+            .map(|t| (t.caret, t.doc.len()))
+            .unwrap_or((0, 0));
+        let base = self.goto_base;
+        let raw = self.goto_text.trim();
+        let (sign, digits) = if let Some(r) = raw.strip_prefix('-') {
+            (-1i128, r.trim())
+        } else if let Some(r) = raw.strip_prefix('+') {
+            (1i128, r.trim())
+        } else {
+            (1i128, raw)
+        };
+        let target: Result<Offset, String> = (|| {
+            let mag = parse_base_value(digits, base)?;
+            let t: i128 = match self.goto_relative {
+                GotoRelative::Begin => {
+                    if sign < 0 {
+                        return Err(format!(
+                            "offset -{} is before the start (absolute {})",
+                            fmt_offset(mag, base),
+                            fmt_offset(mag, base)
+                        ));
+                    }
+                    mag as i128
+                }
+                GotoRelative::Current => caret as i128 + sign * mag as i128,
+                GotoRelative::End => len as i128 - mag as i128,
+            };
+            if !(0..=len as i128).contains(&t) {
+                return Err(format!(
+                    "computed offset {} is outside the data (length {}); relative {}, absolute {}",
+                    fmt_offset(t.max(0) as u64, base),
+                    fmt_offset(len, base),
+                    fmt_offset(mag, base),
+                    fmt_offset(t.max(0) as u64, base)
+                ));
+            }
+            Ok(t as u64)
+        })();
+        match target {
+            Ok(off) => {
+                let bpr = self.bytes_per_row;
+                if let Some(t) = self.active_tab_mut() {
+                    t.move_to(off, bpr, false);
+                }
+                self.goto_open = false;
+            }
+            Err(e) => self.goto_error = e,
+        }
+    }
+
+    fn do_insert_bytes(&mut self) {
+        let pat = match parse_hex_pattern(self.pattern_text.trim()) {
+            Ok(p) if !p.is_empty() => p,
+            _ => {
+                self.pattern_error = "Enter a valid hex pattern, e.g. DE AD".into();
+                return;
+            }
+        };
+        let count: u64 = match self.insert_count_text.trim().parse() {
+            Ok(v) if v > 0 => v,
+            _ => {
+                self.pattern_error = "Byte count must be greater than 0".into();
+                return;
+            }
+        };
+        if count > 16 * 1024 * 1024 {
+            self.pattern_error = "Byte count is too large for this operation".into();
+            return;
+        }
+        let mut data = Vec::with_capacity(count as usize);
+        while (data.len() as u64) < count {
+            let take = (pat.len() as u64).min(count - data.len() as u64) as usize;
+            data.extend_from_slice(&pat[..take]);
+        }
+        let (sel, caret_pos) = match self.active_tab() {
+            Some(t) => (t.selection_range(), t.caret.min(t.doc.len())),
+            None => return,
+        };
+        let start = sel.map(|(s, _)| s).unwrap_or(caret_pos);
+        let op: Box<dyn FnOnce(&mut Tab)> = Box::new(move |t: &mut Tab| {
+            t.close_nibble_group();
+            t.doc.set_edit_hint(start, 0);
+            t.doc.begin_group();
+            if let Some((s, e)) = sel {
+                let _ = t.doc.delete(s, e - s);
+            }
+            let pos = start.min(t.doc.len());
+            let _ = t.doc.insert(pos, &data);
+            t.doc.end_group();
+            t.caret = pos;
+            t.anchor = None;
+            t.nibble_pos = 0;
+        });
+        self.confirm_size(op);
+        self.insert_open = false;
+    }
+
+    fn do_fill(&mut self) {
+        let pat = match parse_hex_pattern(self.pattern_text.trim()) {
+            Ok(p) if !p.is_empty() => p,
+            _ => {
+                self.pattern_error = "Enter a valid hex pattern, e.g. 00 FF".into();
+                return;
+            }
+        };
+        let Some(tab) = self.active_tab_mut() else { return };
+        match tab.selection_range() {
+            Some((s, e)) => {
+                tab.close_nibble_group();
+                tab.doc.set_edit_hint(s, 0);
+                let _ = tab.doc.fill(s, e - s, &pat);
+                tab.caret = s;
+                tab.anchor = None;
+                tab.nibble_pos = 0;
+                self.fill_open = false;
+            }
+            None => {
+                self.pattern_error = "Select a block first (click-drag or Shift+arrows)".into();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app_with(data: &[u8]) -> App {
+        let mut app = App::new(Vec::new());
+        app.tabs[0].doc = HexDocument::from_memory(data.to_vec());
+        app.tabs[0].caret = 0;
+        app
+    }
+
+    #[test]
+    fn hex_typing_overwrites_and_advances() {
+        let mut app = app_with(&[0x00, 0x11, 0x22]);
+        app.type_hex_digit(0xF);
+        // HxD: first digit writes the high nibble immediately (low nibble
+        // preserved), caret moves between the nibbles
+        assert_eq!(app.tabs[0].caret, 0);
+        assert_eq!(app.tabs[0].nibble_pos, 1);
+        assert_eq!(app.tabs[0].doc.byte_at(0).unwrap(), Some(0xF0));
+        app.type_hex_digit(0xF);
+        assert_eq!(app.tabs[0].doc.read_range(0, 3).unwrap(), vec![0xFF, 0x11, 0x22]);
+        assert_eq!(app.tabs[0].caret, 1);
+        assert_eq!(app.tabs[0].nibble_pos, 0);
+        assert!(app.tabs[0].doc.is_modified());
+        // HxD undo is per nibble: FF -> F0 -> 00, hint inside the pair
+        assert_eq!(app.tabs[0].doc.undo(), Some(Some((0, 1))));
+        assert_eq!(app.tabs[0].doc.read_range(0, 3).unwrap(), vec![0xF0, 0x11, 0x22]);
+        assert_eq!(app.tabs[0].doc.undo(), Some(Some((0, 1))));
+        assert_eq!(app.tabs[0].doc.read_range(0, 3).unwrap(), vec![0x00, 0x11, 0x22]);
+    }
+
+    #[test]
+    fn hex_typing_preserves_other_nibble() {
+        let mut app = app_with(&[0x1B, 0x22]);
+        app.type_hex_digit(0x5);
+        assert_eq!(app.tabs[0].doc.byte_at(0).unwrap(), Some(0x5B));
+        app.type_hex_digit(0x7);
+        assert_eq!(app.tabs[0].doc.byte_at(0).unwrap(), Some(0x57));
+        assert_eq!(app.tabs[0].caret, 1);
+    }
+
+    #[test]
+    fn insert_mode_hex_typing_is_gated() {
+        let mut app = app_with(&[0x00, 0x11, 0x22]);
+        app.tabs[0].insert_mode = true;
+        app.type_hex_digit(0xC);
+        // first digit in Insert mode asks about the size change (HxD)
+        assert!(app.confirm_size_open);
+        assert_eq!(app.tabs[0].doc.len(), 3);
+        app.apply_pending_size();
+        assert_eq!(app.tabs[0].doc.read_range(0, 4).unwrap(), vec![0xC0, 0x00, 0x11, 0x22]);
+        assert_eq!((app.tabs[0].caret, app.tabs[0].nibble_pos), (0, 1));
+        app.type_hex_digit(0xC);
+        assert_eq!(app.tabs[0].doc.read_range(0, 4).unwrap(), vec![0xCC, 0x00, 0x11, 0x22]);
+        assert_eq!((app.tabs[0].caret, app.tabs[0].nibble_pos), (1, 0));
+        // per-nibble undo: CC -> C0 (inserted byte stays), then byte removed
+        assert_eq!(app.tabs[0].doc.undo(), Some(Some((0, 1))));
+        assert_eq!(app.tabs[0].doc.read_range(0, 4).unwrap(), vec![0xC0, 0x00, 0x11, 0x22]);
+        assert_eq!(app.tabs[0].doc.undo(), Some(Some((0, 1))));
+        assert_eq!(app.tabs[0].doc.read_range(0, 3).unwrap(), vec![0x00, 0x11, 0x22]);
+    }
+
+    #[test]
+    fn delete_is_gated_by_size_confirmation() {
+        let mut app = app_with(b"abc");
+        app.request_delete(1, 1, 1);
+        assert!(app.confirm_size_open);
+        assert_eq!(app.tabs[0].doc.read_range(0, 3).unwrap(), b"abc");
+        app.apply_pending_size();
+        assert_eq!(app.tabs[0].doc.read_range(0, 2).unwrap(), b"ac");
+        assert_eq!(app.tabs[0].caret, 1);
+    }
+
+    #[test]
+    fn slot_navigation_matches_hxd() {
+        let mut app = app_with(&vec![0u8; 4096]);
+        let t = &mut app.tabs[0];
+        t.ctrl_right(16, false);
+        assert_eq!((t.caret, t.nibble_pos), (0, 1));
+        t.ctrl_right(16, false);
+        assert_eq!((t.caret, t.nibble_pos), (1, 0));
+        t.ctrl_left(16, false);
+        assert_eq!((t.caret, t.nibble_pos), (0, 1));
+        t.plain_left(16, false); // nibble1 -> nibble0, same byte
+        assert_eq!((t.caret, t.nibble_pos), (0, 0));
+        t.plain_right(16, false);
+        assert_eq!((t.caret, t.nibble_pos), (1, 0));
+        t.ctrl_right(16, false);
+        assert_eq!((t.caret, t.nibble_pos), (1, 1));
+        t.plain_right(16, false); // nibble1 -> next byte nibble0
+        assert_eq!((t.caret, t.nibble_pos), (2, 0));
+        t.move_vertical(true, 16, false);
+        assert_eq!((t.caret, t.nibble_pos), (18, 0));
+        t.ctrl_right(16, false);
+        t.move_vertical(true, 16, false); // preserves nibble slot
+        assert_eq!((t.caret, t.nibble_pos), (34, 1));
+        t.move_home(16, false);
+        assert_eq!((t.caret, t.nibble_pos), (32, 0));
+        t.move_end(16, false); // after the last byte of the row
+        assert_eq!((t.caret, t.nibble_pos), (48, 0));
+        t.move_to(0, 16, false);
+        t.move_page(true, 16, false);
+        assert_eq!(t.caret, 16 * t.visible_rows);
+    }
+
+    #[test]
+    fn text_typing_and_insert_mode() {
+        let mut app = app_with(b"abc");
+        app.tabs[0].column = Column::Text;
+        app.type_byte(b'X');
+        assert_eq!(app.tabs[0].doc.read_range(0, 3).unwrap(), b"Xbc");
+        app.tabs[0].insert_mode = true;
+        app.tabs[0].caret = 1;
+        app.type_byte(b'Y');
+        // inserting changes the file size: gated by the confirmation
+        assert!(app.confirm_size_open);
+        assert_eq!(app.tabs[0].doc.read_range(0, 3).unwrap(), b"Xbc");
+        app.apply_pending_size();
+        assert_eq!(app.tabs[0].doc.read_range(0, 4).unwrap(), b"XYbc");
+    }
+
+    #[test]
+    fn typing_over_selection_replaces_it() {
+        let mut app = app_with(b"abcdef");
+        app.tabs[0].select_range(2, 5); // "cde"
+        app.type_byte(b'Z');
+        // overwrite mode: selection is deleted, then 'Z' overwrites at caret
+        assert_eq!(app.tabs[0].doc.read_range(0, 3).unwrap(), b"abZ");
+        // one undo restores the whole group
+        let _ = app.tabs[0].doc.undo();
+        assert_eq!(app.tabs[0].doc.read_range(0, 6).unwrap(), b"abcdef");
+    }
+
+    #[test]
+    fn shift_movement_selects() {
+        let mut app = app_with(&[0u8; 64]);
+        app.tabs[0].move_to(5, 16, false);
+        app.tabs[0].move_to(9, 16, true);
+        assert_eq!(app.tabs[0].selection_range(), Some((5, 10)));
+        app.tabs[0].move_to(2, 16, true);
+        assert_eq!(app.tabs[0].selection_range(), Some((2, 6)));
+        app.tabs[0].move_to(0, 16, false);
+        assert_eq!(app.tabs[0].selection_range(), None);
+    }
+
+    #[test]
+    fn find_selects_match() {
+        let mut app = app_with(b"hello world hello");
+        app.find_text = "world".into();
+        app.find_is_hex = false;
+        app.do_find(true, true);
+        assert_eq!(app.tabs[0].selection_range(), Some((6, 11)));
+        assert!(app.find_status.contains("Found"));
+    }
+}

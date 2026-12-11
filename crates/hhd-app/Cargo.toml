@@ -1,0 +1,17 @@
+[package]
+name = "hhd-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HHD hex editor frontend (egui/eframe: Win32 today, Wayland/X11 via winit later)"
+
+[dependencies]
+eframe = "0.31.1"
+egui = "0.31.1"
+hhd-core.workspace = true
+rfd = "0.15"
+arboard = "3"
+
+[[bin]]
+name = "hhd"
+path = "src/main.rs"
