@@ -36,5 +36,8 @@ serde_json = "1"
 name = "hhd"
 path = "src/main.rs"
 
-[target.'cfg(windows)'.build-dependencies]
+[build-dependencies]
+# Unconditional (not cfg(windows)) so the build script can
+# reference it when cross-compiling TO Windows from a Linux
+# host; the MSVC branch in build.rs only runs for msvc targets.
 winresource = "0.1.20"

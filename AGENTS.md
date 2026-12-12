@@ -215,7 +215,7 @@ Wayland):** `hhd-core` needed no changes (the `FILE_SHARE_*` cfg in
 `FileSource::open` is Windows-gated); `hhd-app` runs on Wayland and X11
 from the same eframe code; `windows_subsystem` is a no-op off Windows;
 settings use `$XDG_CONFIG_HOME/hhd/` (verified: `hhd.jsonc` written on
-close); `winresource` is target-gated to Windows. Deliverables:
+close). Deliverables:
 `build.sh` (release parity with `build.bat`), `strip = true` in the
 release profile (16 MB binary), `packaging/hhd.desktop` +
 `packaging/install.sh` (user-local `~/.local` install: bin + hicolor
@@ -234,7 +234,17 @@ links no Wayland libs (ldd: libc/libm only) and compiles even with
 Wayland pkg-config files hidden — verified live on a pure X11 session
 (no `WAYLAND_DISPLAY`): edit+save byte assert and X11 clipboard
 (xclip) both pass. The default binary auto-selects X11 at runtime
-when Wayland is absent. System fonts: `find_system_font`
+when Wayland is absent. The Windows build also cross-compiles
+from Linux (verified: PE32+ GUI exe, icon embedded via
+windres, runs under Wine): `rustup target add
+x86_64-pc-windows-gnu`, then with mingw64-gcc installed:
+`RC=x86_64-w64-mingw32-windres
+CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+RUSTFLAGS="-C target-feature=+crt-static" cargo build --release
+--target x86_64-pc-windows-gnu -p hhd-app -p hhd-cli` (output in
+`target/x86_64-pc-windows-gnu/release/`; build.rs keys off
+CARGO_CFG_TARGET_* so the icon embeds when cross-building).
+System fonts: `find_system_font`
 in app.rs searches the usual font dirs (depth-limited, stem fallback
 so `.otf` installs match `.ttf` mappings) for the symbol fallback
 (DejaVu Sans/Noto Sans) and Options family→file resolution.

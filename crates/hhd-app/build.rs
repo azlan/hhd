@@ -1,13 +1,61 @@
 fn main() {
     // Embed hhd.ico so Explorer/taskbar show the app icon.
-    #[cfg(windows)]
-    {
+    // Gate on the TARGET (not HOST cfg) so cross-compiling the
+    // Windows build from Linux also embeds the icon.
+    println!("cargo:rerun-if-changed=hhd.ico");
+    println!("cargo:rerun-if-changed=build.rs");
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os != "windows" {
+        return;
+    }
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if target_env == "msvc" {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("hhd.ico");
         if let Err(e) = res.compile() {
             println!("cargo:warning=icon embed failed: {e}");
         }
+        return;
     }
-    println!("cargo:rerun-if-changed=hhd.ico");
-    println!("cargo:rerun-if-changed=build.rs");
+    // gnu target: compile the icon to a COFF object with windres
+    // and link it in directly.
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let ico = format!("{manifest}/hhd.ico").replace('\\', "\\\\");
+    let out_dir = match std::env::var("OUT_DIR") {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+    let rc_path = format!("{out_dir}/hhd_icon.rc");
+    let obj_path = format!("{out_dir}/hhd_icon.o");
+    if std::fs::write(&rc_path, format!("1 ICON \"{ico}\"\n")).is_err() {
+        println!("cargo:warning=icon embed failed: cannot write .rc");
+        return;
+    }
+    let windres = std::env::var("RC")
+        .ok()
+        .filter(|p| !p.is_empty())
+        .or_else(|| which("x86_64-w64-mingw32-windres"))
+        .or_else(|| which("windres"));
+    let Some(windres) = windres else {
+        println!("cargo:warning=icon embed skipped: no windres found");
+        return;
+    };
+    let ok = std::process::Command::new(&windres)
+        .args(["-O", "coff", "-i", &rc_path, "-o", &obj_path])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok {
+        println!("cargo:rustc-link-arg={obj_path}");
+    } else {
+        println!("cargo:warning=icon embed failed: windres failed");
+    }
+}
+
+fn which(prog: &str) -> Option<String> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(prog))
+        .find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
 }
