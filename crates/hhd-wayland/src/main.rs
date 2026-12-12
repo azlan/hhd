@@ -951,8 +951,10 @@ enum Dialog {
         scroll: f64,
     },
     Compare {
-        other: Option<PathBuf>,
-        diffs: usize,
+        src1: String,
+        src2: String,
+        vertical: bool,
+        scope_all: bool,
     },
     Split {
         src: Option<PathBuf>,
@@ -1022,10 +1024,19 @@ enum Action {
     SwitchTab(usize),
     Refresh,
     ToggleInsertMode,
+    EndCompare,
     ConfirmChoice(usize),
 }
 
 // -------------------------------------------------------------------- app
+
+#[derive(Clone)]
+struct CompareState {
+    a: usize,
+    b: usize,
+    vertical: bool,
+    diffs: Vec<u64>,
+}
 
 struct InspectorState {
     width: f64,
@@ -1141,8 +1152,8 @@ struct App {
     find: FindState,
     search_results: Vec<(u64, usize, String)>,
     search_results_open: bool,
-    compare_diffs: Vec<u64>,
-    compare_idx: Option<usize>,
+    compare: Option<CompareState>,
+    compare_panes: Option<(Rect, Rect)>,
     status_msg: Option<String>,
     editor_rect: Rect,
     inspector_rect: Rect,
@@ -1242,6 +1253,26 @@ impl App {
     fn close_tab_now(&mut self, idx: usize) {
         if idx >= self.tabs.len() {
             return;
+        }
+        // Closing either compared document ends the comparison;
+        // closing an earlier tab shifts the compare indices.
+        if self.compare.is_some() {
+            let (a, b) = {
+                let c = self.compare.as_ref().unwrap();
+                (c.a, c.b)
+            };
+            if idx == a || idx == b {
+                self.compare = None;
+                self.compare_panes = None;
+            } else {
+                let c = self.compare.as_mut().unwrap();
+                if idx < a {
+                    c.a -= 1;
+                }
+                if idx < b {
+                    c.b -= 1;
+                }
+            }
         }
         self.tabs.remove(idx);
         if self.tabs.is_empty() {
@@ -2146,6 +2177,8 @@ impl App {
                 } else {
                     self.tabs = vec![Editor::new(HexDocument::new_empty())];
                     self.active = 0;
+                    self.compare = None;
+                    self.compare_panes = None;
                     self.dirty = true;
                 }
             }
@@ -2414,10 +2447,30 @@ impl App {
                 self.dialog = Some(Dialog::Statistics { lines, scroll: 0.0 });
             }
             Action::CompareOpen => {
+                let src1 = self
+                    .editor()
+                    .doc
+                    .path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                let src2 = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .find(|(i, t)| *i != self.active && t.doc.path().is_some())
+                    .and_then(|(_, t)| t.doc.path().map(|p| p.display().to_string()))
+                    .unwrap_or_default();
                 self.dialog = Some(Dialog::Compare {
-                    other: None,
-                    diffs: 0,
+                    src1,
+                    src2,
+                    vertical: true,
+                    scope_all: true,
                 });
+            }
+            Action::EndCompare => {
+                self.compare = None;
+                self.compare_panes = None;
+                self.dirty = true;
             }
             Action::SplitOpen => {
                 self.dialog = Some(Dialog::Split {
@@ -2515,6 +2568,8 @@ impl App {
                         if choice == 0 {
                             self.tabs = vec![Editor::new(HexDocument::new_empty())];
                             self.active = 0;
+                            self.compare = None;
+                            self.compare_panes = None;
                             self.dirty = true;
                         }
                     }
@@ -2844,7 +2899,7 @@ impl App {
                 }
             }
             s if s == KEY_F5 => self.actions.push(Action::Refresh),
-            s if s == KEY_F6 => self.cycle_diff(shift),
+            s if s == KEY_F6 => self.compare_jump(shift),
             s if s == KEY_F10 && shift => {
                 // Shift+F10: editor context menu at the caret.
                 if let Some((x, y)) = self.editor().caret_screen_pos() {
@@ -2921,34 +2976,134 @@ impl App {
         self.dirty = true;
     }
 
-    fn cycle_diff(&mut self, backward: bool) {
-        if self.compare_diffs.is_empty() {
+    fn find_or_open_tab(&mut self, path: &Path) -> Option<usize> {
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| t.doc.path() == Some(path))
+        {
+            return Some(i);
+        }
+        match HexDocument::open_path(path) {
+            Ok(doc) => {
+                self.tabs.push(Editor::new(doc));
+                self.push_recent(path);
+                Some(self.tabs.len() - 1)
+            }
+            Err(e) => {
+                self.dialog = Some(Dialog::Error {
+                    text: format!("Cannot open {}: {e}", path.display()),
+                });
+                None
+            }
+        }
+    }
+
+    fn start_compare(&mut self, src1: &str, src2: &str, vertical: bool, scope_all: bool) {
+        let Some(a) = self.find_or_open_tab(Path::new(src1.trim())) else {
+            return;
+        };
+        let Some(b) = self.find_or_open_tab(Path::new(src2.trim())) else {
+            return;
+        };
+        let scope = if scope_all {
+            None
+        } else {
+            self.tabs[a].selection_bytes()
+        };
+        let diffs = compute_diffs(&self.tabs[a].doc, &self.tabs[b].doc, scope);
+        self.active = a;
+        let first = diffs.first().copied();
+        self.compare = Some(CompareState {
+            a,
+            b,
+            vertical,
+            diffs,
+        });
+        match first {
+            Some(t) => self.compare_select(t),
+            None => self.status_msg = Some("No differences".to_string()),
+        }
+        self.dirty = true;
+    }
+
+    /// Select the diff byte in both panes (HxD compare model).
+    fn compare_select(&mut self, target: u64) {
+        let Some(cmp) = self.compare.clone() else {
+            return;
+        };
+        for tab in [cmp.a, cmp.b] {
+            let ed = &mut self.tabs[tab];
+            if target < ed.len() {
+                ed.anchor = Some(target * 2);
+                ed.caret = target;
+                ed.slot = 1;
+            } else {
+                ed.anchor = None;
+                ed.caret = ed.len();
+                ed.slot = 0;
+            }
+            ed.ensure_visible();
+        }
+        self.dirty = true;
+    }
+
+    fn compare_jump(&mut self, backward: bool) {
+        let Some(cmp) = self.compare.clone() else {
+            return;
+        };
+        if cmp.diffs.is_empty() {
+            self.status_msg = Some("No differences".to_string());
+            self.dirty = true;
             return;
         }
-        let caret = self.editor().caret;
-        let idx = if backward {
-            match self.compare_diffs.iter().rposition(|&d| d < caret) {
-                Some(i) => i,
-                None => self.compare_diffs.len() - 1,
-            }
+        let caret = self.tabs[cmp.a].caret;
+        let target = if backward {
+            cmp.diffs
+                .iter()
+                .rev()
+                .find(|&&d| d < caret)
+                .copied()
+                .unwrap_or(*cmp.diffs.last().unwrap())
         } else {
-            match self.compare_diffs.iter().position(|&d| d > caret) {
-                Some(i) => i,
-                None => 0,
-            }
+            cmp.diffs
+                .iter()
+                .find(|&&d| d > caret)
+                .copied()
+                .unwrap_or(cmp.diffs[0])
         };
-        self.compare_idx = Some(idx);
-        let off = self.compare_diffs[idx];
-        let ed = &mut self.tabs[self.active];
-        ed.caret = off.min(ed.len());
-        ed.slot = 0;
-        ed.ensure_visible();
-        self.dirty = true;
+        self.compare_select(target);
     }
 }
 
 fn prompt_continue(st: &FindState) -> bool {
     st.prompt_on_replace
+}
+
+/// Byte offsets where two documents differ (undefined/past-end
+/// bytes compare as None), over `scope` or both whole documents.
+fn compute_diffs(
+    a: &HexDocument,
+    b: &HexDocument,
+    scope: Option<(u64, u64)>,
+) -> Vec<u64> {
+    let (start, end) = scope.unwrap_or((0, a.len().max(b.len())));
+    let mut diffs = Vec::new();
+    let mut off = start;
+    while off < end {
+        let n = 65536u64.min(end - off);
+        let ia = a.read_range_info(off, n).unwrap_or_default();
+        let ib = b.read_range_info(off, n).unwrap_or_default();
+        for i in 0..n as usize {
+            let ba = ia.get(i).filter(|x| !x.undefined).map(|x| x.value);
+            let bb = ib.get(i).filter(|x| !x.undefined).map(|x| x.value);
+            if ba != bb {
+                diffs.push(off + i as u64);
+            }
+        }
+        off += n;
+    }
+    diffs
 }
 
 // ---------------------------------------------------------------- drawing
@@ -3725,8 +3880,40 @@ impl App {
             } else {
                 None
             };
-            let ed = &mut self.tabs[self.active];
-            ed.draw(ctx, editor_rect, &opts, show_caret, blink_on, highlight);
+            if let Some(cmp) = self.compare.clone() {
+                // Data comparison: two tiled panes, scroll synced
+                // from the active tab (Windows-build model).
+                let srow = self.tabs[self.active].scroll_row;
+                self.tabs[cmp.a].scroll_row = srow;
+                self.tabs[cmp.b].scroll_row = srow;
+                let (ra, rb) = if cmp.vertical {
+                    let hw = editor_w / 2.0;
+                    (
+                        Rect::new(0.0, main_y, hw, main_h),
+                        Rect::new(hw, main_y, editor_w - hw, main_h),
+                    )
+                } else {
+                    let hh = main_h / 2.0;
+                    (
+                        Rect::new(0.0, main_y, editor_w, hh),
+                        Rect::new(0.0, main_y + hh, editor_w, main_h - hh),
+                    )
+                };
+                self.compare_panes = Some((ra, rb));
+                for (tab, rect) in [(cmp.a, ra), (cmp.b, rb)] {
+                    let hl = if tab == self.active { highlight } else { None };
+                    self.tabs[tab].draw(ctx, rect, &opts, show_caret, blink_on, hl);
+                }
+                if cmp.vertical {
+                    ui.fill(Rect::new(ra.right() - 1.0, main_y, 2.0, main_h), ui::C_BORDER_STRONG);
+                } else {
+                    ui.fill(Rect::new(0.0, ra.bottom() - 1.0, editor_w, 2.0), ui::C_BORDER_STRONG);
+                }
+            } else {
+                self.compare_panes = None;
+                let ed = &mut self.tabs[self.active];
+                ed.draw(ctx, editor_rect, &opts, show_caret, blink_on, highlight);
+            }
         }
         if self.settings.show_inspector {
             let split_x = editor_w;
@@ -3784,6 +3971,14 @@ impl App {
             ui.text(sx + 4.0, sy + 5.0, "* Modified *", FontKind::Sans, 13.0, ui::C_TEXT);
             sx += ui.measure("* Modified *", FontKind::Sans, 13.0) + 16.0;
         }
+        if self.compare.is_some() {
+            let ew = ui.measure("End compare", FontKind::Sans, 13.0) + 16.0;
+            if ui.clickable("status_endcompare", Rect::new(sx, sy + 2.0, ew, status_h - 4.0)) {
+                self.actions.push(Action::EndCompare);
+            }
+            ui.text(sx + 4.0, sy + 5.0, "End compare", FontKind::Sans, 13.0, ui::C_TEXT);
+            sx += ew + 6.0;
+        }
         // Insert/Overwrite toggle (HxD status-bar button)
         let mode = if ed.insert_mode { "Insert" } else { "Overwrite" };
         let mw = ui.measure(mode, FontKind::Sans, 13.0) + 16.0;
@@ -3840,8 +4035,25 @@ impl App {
                     // is suppressed for caret placement.
                     self.ctx_menu = None;
                     self.dirty = true;
-                } else if self.dialog.is_none() && !ui.st.blocked(px, py) && editor_rect.contains(px, py) {
-                    if let Some((byte, slot, col)) = self.tabs[self.active].caret_at(px, py) {
+                } else if self.dialog.is_none() && !ui.st.blocked(px, py) {
+                    // In compare mode the clicked pane's tab becomes
+                    // active; its metrics (from the pane draw) pick.
+                    let pane_tab = if let Some((ra, rb)) = self.compare_panes {
+                        match self.compare.as_ref() {
+                            Some(cmp) if ra.contains(px, py) => Some(cmp.a),
+                            Some(cmp) if rb.contains(px, py) => Some(cmp.b),
+                            _ => None,
+                        }
+                    } else if editor_rect.contains(px, py) {
+                        Some(self.active)
+                    } else {
+                        None
+                    };
+                    if let Some(tab) = pane_tab {
+                        self.active = tab;
+                    }
+                    if pane_tab.is_some() {
+                        if let Some((byte, slot, col)) = self.tabs[self.active].caret_at(px, py) {
                         let is_double = self.last_click.is_some_and(|(t, (lx, ly))| {
                             t.elapsed() < Duration::from_millis(400)
                                 && (px - lx).abs() < 8.0
@@ -3871,6 +4083,7 @@ impl App {
                             self.dragging = true;
                             ed.ensure_visible();
                             self.dirty = true;
+                        }
                         }
                     }
                 }
@@ -3905,6 +4118,15 @@ impl App {
                     ui.close_menus();
                     self.open_inspector_ctx(px, py);
                 } else if editor_rect.contains(px, py) {
+                    if let Some((ra, rb)) = self.compare_panes {
+                        if let Some(cmp) = self.compare.as_ref() {
+                            if ra.contains(px, py) {
+                                self.active = cmp.a;
+                            } else if rb.contains(px, py) {
+                                self.active = cmp.b;
+                            }
+                        }
+                    }
                     match self.tabs[self.active].caret_at(px, py) {
                         Some((byte, _, _)) => {
                             let inside = self
@@ -4711,35 +4933,61 @@ impl App {
             Dialog::Replace { state, error, status } => {
                 close = self.draw_find_replace(ui, win, state, None, error, status, true);
             }
-            Dialog::Compare { other, diffs } => {
-                let (content, x_clicked) = ui.dialog(win, "Data comparison", 460.0, 220.0);
+            Dialog::Compare { src1, src2, vertical, scope_all } => {
+                let (content, x_clicked) = ui.dialog(win, "Compare", 460.0, 365.0);
                 close = x_clicked;
                 let mut y = content.y;
-                ui.text(content.x, y, "Compare current document with:", FontKind::Sans, 13.0, ui::C_TEXT);
-                y += 24.0;
-                let label = other.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "(none selected)".to_string());
-                ui.text(content.x, y, &label, FontKind::Mono, 12.0, ui::C_TEXT);
-                y += 30.0;
-                if ui.button("cmp_pick", Rect::new(content.x, y, 110.0, 26.0), "Choose file...", true) {
-                    if let Some(p) = rfd::FileDialog::new().set_title("File to compare with").pick_file() {
-                        let a = self.editor().doc.read_range(0, self.editor().len()).unwrap_or_default();
-                        let b = std::fs::read(&p).unwrap_or_default();
-                        let n = a.len().max(b.len());
-                        self.compare_diffs = (0..n as u64)
-                            .filter(|&i| a.get(i as usize) != b.get(i as usize))
-                            .collect();
-                        self.compare_idx = None;
-                        *other = Some(p);
-                        *diffs = self.compare_diffs.len();
-                        self.status_msg = Some(format!("Comparison: {} difference(s). F6 to cycle.", self.compare_diffs.len()));
-                        self.dirty = true;
+                let src_row = |ui: &mut Ui, y: &mut f64, n: usize, label: &str, val: &mut String, app: &mut App| {
+                    ui.text(content.x, *y, label, FontKind::Sans, 13.0, ui::C_TEXT);
+                    *y += 22.0;
+                    ui.text_field(
+                        &format!("cmp_src{n}"),
+                        Rect::new(content.x, *y, content.w - 36.0, 24.0),
+                        val,
+                        true,
+                    );
+                    if ui.button(&format!("cmp_pick{n}"), Rect::new(content.right() - 32.0, *y, 32.0, 24.0), "...", true) {
+                        let title = format!("{n}. Data source");
+                        if let Some(p) = rfd::FileDialog::new().set_title(&title).pick_file() {
+                            *val = p.display().to_string();
+                        }
                     }
+                    let _ = app;
+                    *y += 34.0;
+                };
+                src_row(ui, &mut y, 1, "1. Data source:", src1, self);
+                src_row(ui, &mut y, 2, "2. Data source:", src2, self);
+                ui.text(content.x, y, "Window arrangement", FontKind::Sans, 13.0, ui::C_TEXT);
+                y += 20.0;
+                if ui.radio("cmp_tile_v", Rect::new(content.x, y, 220.0, 22.0), "Tile vertically", *vertical) {
+                    *vertical = true;
                 }
-                y += 40.0;
-                if *diffs > 0 {
-                    ui.text(content.x, y, &format!("{} difference(s) found. Use F6 / Shift+F6 to navigate.", diffs), FontKind::Sans, 13.0, ui::C_TEXT);
+                y += 24.0;
+                if ui.radio("cmp_tile_h", Rect::new(content.x, y, 220.0, 22.0), "Tile horizontally", !*vertical) {
+                    *vertical = false;
                 }
-                if ui.button("dlg_ok", Rect::new(content.right() - 78.0, content.bottom() - 30.0, 70.0, 26.0), "Close", true) {
+                y += 30.0;
+                ui.text(content.x, y, "Scope", FontKind::Sans, 13.0, ui::C_TEXT);
+                y += 20.0;
+                if ui.radio("cmp_scope_all", Rect::new(content.x, y, 220.0, 22.0), "All", *scope_all) {
+                    *scope_all = true;
+                }
+                y += 24.0;
+                if ui.radio("cmp_scope_sel", Rect::new(content.x, y, 220.0, 22.0), "Selected data", !*scope_all) {
+                    *scope_all = false;
+                }
+                y += 36.0;
+                let bx = content.right() - 160.0;
+                if ui.button("dlg_ok", Rect::new(bx, y, 70.0, 26.0), "OK", true) {
+                    let (s1, s2, vert, sa) = (src1.clone(), src2.clone(), *vertical, *scope_all);
+                    self.start_compare(&s1, &s2, vert, sa);
+                    if self.compare.is_some() {
+                        close = true;
+                    }
+                    // On failure start_compare installed an Error
+                    // dialog in self.dialog (kept by draw_dialog).
+                }
+                if ui.button("dlg_cancel", Rect::new(bx + 78.0, y, 70.0, 26.0), "Cancel", true) {
                     close = true;
                 }
                 if ui.take_key(ui::keys::ESCAPE) {
@@ -5813,8 +6061,8 @@ fn main() {
         find: FindState::default(),
         search_results: Vec::new(),
         search_results_open: false,
-        compare_diffs: Vec::new(),
-        compare_idx: None,
+        compare: None,
+        compare_panes: None,
         status_msg: None,
         editor_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
         inspector_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
