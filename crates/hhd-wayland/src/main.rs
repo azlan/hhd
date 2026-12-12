@@ -1517,7 +1517,7 @@ struct App {
     next_pool_gen: usize,
     pending_redraw: bool,
     dirty: bool,
-    title_dirty: bool,
+    last_title: String,
     keyboard: Option<Kbd>,
     keyboard_proxy: Option<wl_keyboard::WlKeyboard>,
     pointer_proxy: Option<wl_pointer::WlPointer>,
@@ -1565,7 +1565,6 @@ struct App {
     qh_stored: Option<QueueHandle<App>>,
     conn_stored: Option<Connection>,
     shift_down: bool,
-    last_title_modified: bool,
     // caret blink state (HxD: 530 ms toggle, reset on caret move)
     blink_visible: bool,
     blink_last: Instant,
@@ -8105,7 +8104,7 @@ fn main() {
         next_pool_gen: 0,
         pending_redraw: false,
         dirty: true,
-        title_dirty: true,
+        last_title: String::new(),
         keyboard: None,
         keyboard_proxy: None,
         pointer_proxy: None,
@@ -8158,7 +8157,6 @@ fn main() {
         qh_stored: None,
         conn_stored: None,
         shift_down: false,
-        last_title_modified: false,
         blink_visible: true,
         blink_last: Instant::now(),
         blink_sig: (usize::MAX, 0, false, None),
@@ -8218,13 +8216,15 @@ fn main() {
             }
         }
         state.blink_tick();
-        let modified_now = state.tabs[state.active].doc.is_modified();
-        if state.title_dirty || modified_now != state.last_title_modified {
+        // Window title follows the active tab (name + modified
+        // marker); refresh whenever the composed string changes
+        // (tab switches between equally-modified docs included).
+        let title_now = format!("{} — HHD Hex Editor", state.editor().title());
+        if title_now != state.last_title {
             if let Some(tl) = state.toplevel.as_ref() {
-                state.update_title(tl);
+                tl.set_title(title_now.clone());
             }
-            state.last_title_modified = modified_now;
-            state.title_dirty = false;
+            state.last_title = title_now;
         }
     }
     // Config mode "reset" (Windows build): on exit, save defaults
