@@ -1058,6 +1058,8 @@ impl App {
             Err(e) => {
                 self.find_status = e.clone();
                 error_box(parent, &e);
+                self.focus_hex(parent);
+                self.reset_blink();
                 return;
             }
         };
@@ -1196,6 +1198,8 @@ impl App {
             Err(e) => {
                 self.find_status = e.clone();
                 error_box(parent, &e);
+                self.focus_hex(parent);
+                self.reset_blink();
                 return;
             }
         };
@@ -1256,6 +1260,8 @@ impl App {
             (self.fmt_offset_h(caret), match b { OffsetBase::Hex => 0, OffsetBase::Decimal => 1, OffsetBase::Octal => 2 }, 0usize)
         };
         let Some((text, base_i, rel_i)) = goto_dialog(parent, &init, base_idx, rel_idx) else {
+            self.focus_hex(parent);
+            self.reset_blink();
             return;
         };
         let base = match base_i { 1 => OffsetBase::Decimal, 2 => OffsetBase::Octal, _ => OffsetBase::Hex };
@@ -1282,6 +1288,11 @@ impl App {
             }
             Err(e) => error_box(parent, &e),
         }
+        // Back to the editor with the caret blinking at the target.
+        self.focus_hex(parent);
+        self.reset_blink();
+        self.update_status();
+        self.invalidate_all();
     }
 
     pub fn do_select_block(&mut self, parent: HWND) {
@@ -1303,6 +1314,8 @@ impl App {
             // length-edit value is in the dialog's second field when
             // use_length was returned; select_block_dialog returns the
             // length string in `to_t` in that mode.
+            self.focus_hex(parent);
+            self.reset_blink();
             return;
         };
         let base = match base_i { 1 => OffsetBase::Decimal, 2 => OffsetBase::Octal, _ => OffsetBase::Hex };
@@ -1312,6 +1325,8 @@ impl App {
             Ok(v) => v,
             Err(e) => {
                 error_box(parent, &e);
+                self.focus_hex(parent);
+                self.reset_blink();
                 return;
             }
         };
@@ -1320,6 +1335,8 @@ impl App {
                 Ok(n) => from + n,
                 Err(e) => {
                     error_box(parent, &e);
+                    self.focus_hex(parent);
+                    self.reset_blink();
                     return;
                 }
             }
@@ -1328,6 +1345,8 @@ impl App {
                 Ok(v) => v,
                 Err(e) => {
                     error_box(parent, &e);
+                    self.focus_hex(parent);
+                    self.reset_blink();
                     return;
                 }
             }
@@ -1342,6 +1361,10 @@ impl App {
                 tab.move_to(from, bpr, false);
             }
         }
+        self.focus_hex(parent);
+        self.reset_blink();
+        self.update_status();
+        self.invalidate_all();
     }
 
     // -- insert / fill ---------------------------------------------------------------
@@ -1440,6 +1463,8 @@ impl App {
             Ok(b) => b,
             Err(e) => {
                 error_box(parent, &e);
+                self.focus_hex(parent);
+                self.reset_blink();
                 return;
             }
         };
