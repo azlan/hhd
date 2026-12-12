@@ -7,6 +7,7 @@
 //! this crate compiles to a stub (see crates/hhd-win32/README.md).
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
+#![recursion_limit = "256"]
 
 #[cfg(not(windows))]
 fn main() {
@@ -260,6 +261,53 @@ pub struct App {
     pub drag_anchor: Option<u64>,
     pub mouse_dragging: bool,
     pub hover_btn: i32,
+    pub startup_readonly: bool,
+    // Options-dialog state mirrored from Settings
+    pub open_maximized: bool,
+    pub parallel_instances: bool,
+    pub config_mode: String,
+    pub theme: String,
+    pub warn_disk_write: bool,
+    pub open_disks_readonly: bool,
+    pub notify_clipboard_filtered: bool,
+    pub notify_text_filtered: bool,
+    pub explorer_open: bool,
+    pub explorer_readonly: bool,
+    pub font_family: String,
+    pub font_size: f32,
+    pub font_path: String,
+    pub font_loaded_path: String,
+    pub font_cache: std::collections::HashMap<(bool, bool, bool), HFONT>,
+    pub fmt_offset_fg: [u8; 4],
+    pub fmt_data_fg: [u8; 4],
+    pub fmt_data_odd_fg: [u8; 4],
+    pub fmt_modified_fg: [u8; 4],
+    pub fmt_sel_bg: [u8; 4],
+    pub fmt_sel_fg: [u8; 4],
+    pub fmt_offset_bg: [u8; 4],
+    pub fmt_data_bg: [u8; 4],
+    pub fmt_data_odd_bg: [u8; 4],
+    pub fmt_modified_bg: [u8; 4],
+    pub fmt_offset_bold: bool,
+    pub fmt_data_bold: bool,
+    pub fmt_data_odd_bold: bool,
+    pub fmt_modified_bold: bool,
+    pub fmt_offset_italic: bool,
+    pub fmt_data_italic: bool,
+    pub fmt_data_odd_italic: bool,
+    pub fmt_modified_italic: bool,
+    pub fmt_offset_underline: bool,
+    pub fmt_data_underline: bool,
+    pub fmt_data_odd_underline: bool,
+    pub fmt_modified_underline: bool,
+    pub inspector_hidden: Vec<String>,
+    pub inspector_order: Vec<String>,
+    pub inspector_renames: Vec<(String, String)>,
+    pub export_intel_bpl: usize,
+    pub export_srecord_bpl: usize,
+    pub export_src_chars_mode: bool,
+    pub export_src_chars: usize,
+    pub export_src_bytes: usize,
     pub split_drag_x: i32,
     pub split_drag_w: i32,
 }
@@ -364,12 +412,63 @@ impl App {
             drag_anchor: None,
             mouse_dragging: false,
             hover_btn: 0,
+            startup_readonly: std::env::args().any(|a| a == "--readonly"),
+            open_maximized: saved.open_maximized,
+            parallel_instances: saved.parallel_instances,
+            config_mode: saved.config_mode.clone(),
+            theme: saved.theme.clone(),
+            warn_disk_write: saved.warn_disk_write,
+            open_disks_readonly: saved.open_disks_readonly,
+            notify_clipboard_filtered: saved.notify_clipboard_filtered,
+            notify_text_filtered: saved.notify_text_filtered,
+            explorer_open: saved.explorer_open,
+            explorer_readonly: saved.explorer_readonly,
+            font_family: saved.font_family.clone(),
+            font_size: saved.font_size,
+            font_path: saved.font_path.clone(),
+            font_loaded_path: String::new(),
+            font_cache: std::collections::HashMap::new(),
+            fmt_offset_fg: saved.fmt_offset_fg,
+            fmt_data_fg: saved.fmt_data_fg,
+            fmt_data_odd_fg: saved.fmt_data_odd_fg,
+            fmt_modified_fg: saved.fmt_modified_fg,
+            fmt_sel_bg: saved.fmt_sel_bg,
+            fmt_sel_fg: saved.fmt_sel_fg,
+            fmt_offset_bg: saved.fmt_offset_bg,
+            fmt_data_bg: saved.fmt_data_bg,
+            fmt_data_odd_bg: saved.fmt_data_odd_bg,
+            fmt_modified_bg: saved.fmt_modified_bg,
+            fmt_offset_bold: saved.fmt_offset_bold,
+            fmt_data_bold: saved.fmt_data_bold,
+            fmt_data_odd_bold: saved.fmt_data_odd_bold,
+            fmt_modified_bold: saved.fmt_modified_bold,
+            fmt_offset_italic: saved.fmt_offset_italic,
+            fmt_data_italic: saved.fmt_data_italic,
+            fmt_data_odd_italic: saved.fmt_data_odd_italic,
+            fmt_modified_italic: saved.fmt_modified_italic,
+            fmt_offset_underline: saved.fmt_offset_underline,
+            fmt_data_underline: saved.fmt_data_underline,
+            fmt_data_odd_underline: saved.fmt_data_odd_underline,
+            fmt_modified_underline: saved.fmt_modified_underline,
+            inspector_hidden: saved.inspector_hidden.clone(),
+            inspector_order: saved.inspector_order.clone(),
+            inspector_renames: saved.inspector_renames.clone(),
+            export_intel_bpl: saved.export_intel_bpl,
+            export_srecord_bpl: saved.export_srecord_bpl,
+            export_src_chars_mode: saved.export_src_chars_mode,
+            export_src_chars: saved.export_src_chars,
+            export_src_bytes: saved.export_src_bytes,
             split_drag_x: 0,
             split_drag_w: 0,
         };
         for p in initial {
             if p.is_file() {
                 let _ = app.open_path_idx(p);
+            }
+        }
+        if app.startup_readonly {
+            for t in &mut app.tabs {
+                t.readonly = true;
             }
         }
         if app.tabs.is_empty() {
@@ -421,12 +520,75 @@ impl App {
                 _ => hhd_core::search::FloatKind::F32,
             },
             replace_prompt: fp.prompt,
+            open_maximized: self.open_maximized,
+            parallel_instances: self.parallel_instances,
+            config_mode: self.config_mode.clone(),
+            theme: self.theme.clone(),
+            warn_disk_write: self.warn_disk_write,
+            open_disks_readonly: self.open_disks_readonly,
+            notify_clipboard_filtered: self.notify_clipboard_filtered,
+            notify_text_filtered: self.notify_text_filtered,
+            explorer_open: self.explorer_open,
+            explorer_readonly: self.explorer_readonly,
+            font_family: self.font_family.clone(),
+            font_size: self.font_size,
+            font_path: self.font_path.clone(),
+            fmt_offset_fg: self.fmt_offset_fg,
+            fmt_data_fg: self.fmt_data_fg,
+            fmt_data_odd_fg: self.fmt_data_odd_fg,
+            fmt_modified_fg: self.fmt_modified_fg,
+            fmt_sel_bg: self.fmt_sel_bg,
+            fmt_sel_fg: self.fmt_sel_fg,
+            fmt_offset_bg: self.fmt_offset_bg,
+            fmt_data_bg: self.fmt_data_bg,
+            fmt_data_odd_bg: self.fmt_data_odd_bg,
+            fmt_modified_bg: self.fmt_modified_bg,
+            fmt_offset_bold: self.fmt_offset_bold,
+            fmt_data_bold: self.fmt_data_bold,
+            fmt_data_odd_bold: self.fmt_data_odd_bold,
+            fmt_modified_bold: self.fmt_modified_bold,
+            fmt_offset_italic: self.fmt_offset_italic,
+            fmt_data_italic: self.fmt_data_italic,
+            fmt_data_odd_italic: self.fmt_data_odd_italic,
+            fmt_modified_italic: self.fmt_modified_italic,
+            fmt_offset_underline: self.fmt_offset_underline,
+            fmt_data_underline: self.fmt_data_underline,
+            fmt_data_odd_underline: self.fmt_data_odd_underline,
+            fmt_modified_underline: self.fmt_modified_underline,
+            inspector_hidden: self.inspector_hidden.clone(),
+            inspector_order: self.inspector_order.clone(),
+            inspector_renames: self.inspector_renames.clone(),
+            export_intel_bpl: self.export_intel_bpl,
+            export_srecord_bpl: self.export_srecord_bpl,
+            export_src_chars_mode: self.export_src_chars_mode,
+            export_src_chars: self.export_src_chars,
+            export_src_bytes: self.export_src_bytes,
         }
     }
 
     pub fn save_settings_now(&self) {
         let path = settings::settings_path();
         let _ = settings::save_settings_to(&path, &self.current_settings());
+        if self.config_mode == "preserve_readonly" {
+            settings::set_readonly(&path, true);
+        }
+    }
+
+    /// Window-close save honouring the configuration mode (HxD
+    /// "Configuration changes (after quitting)"): preserve,
+    /// preserve+readonly, or discard (= reset to defaults keeping
+    /// recent files, then readonly).
+    pub fn on_close_save(&self) {
+        let path = settings::settings_path();
+        if self.config_mode == "reset" {
+            let mut def = Settings::default();
+            def.recent_files = self.recent_files.clone();
+            def.config_mode = "reset".into();
+            let _ = settings::save_settings_to(&path, &def);
+            settings::set_readonly(&path, true);
+        } else {
+            self.save_settings_now();
+        }
     }
 
     pub fn apply_settings(&mut self, s: &Settings) {
@@ -445,7 +607,51 @@ impl App {
         self.hex_basis = s.hex_basis;
         self.inspector_w = s.inspector_w;
         self.results_h = s.results_h;
+        self.open_maximized = s.open_maximized;
+        self.parallel_instances = s.parallel_instances;
+        self.config_mode = s.config_mode.clone();
+        self.theme = s.theme.clone();
+        self.warn_disk_write = s.warn_disk_write;
+        self.open_disks_readonly = s.open_disks_readonly;
+        self.notify_clipboard_filtered = s.notify_clipboard_filtered;
+        self.notify_text_filtered = s.notify_text_filtered;
+        self.explorer_open = s.explorer_open;
+        self.explorer_readonly = s.explorer_readonly;
+        self.font_family = s.font_family.clone();
+        self.font_size = s.font_size;
+        self.font_path = s.font_path.clone();
+        self.fmt_offset_fg = s.fmt_offset_fg;
+        self.fmt_data_fg = s.fmt_data_fg;
+        self.fmt_data_odd_fg = s.fmt_data_odd_fg;
+        self.fmt_modified_fg = s.fmt_modified_fg;
+        self.fmt_sel_bg = s.fmt_sel_bg;
+        self.fmt_sel_fg = s.fmt_sel_fg;
+        self.fmt_offset_bg = s.fmt_offset_bg;
+        self.fmt_data_bg = s.fmt_data_bg;
+        self.fmt_data_odd_bg = s.fmt_data_odd_bg;
+        self.fmt_modified_bg = s.fmt_modified_bg;
+        self.fmt_offset_bold = s.fmt_offset_bold;
+        self.fmt_data_bold = s.fmt_data_bold;
+        self.fmt_data_odd_bold = s.fmt_data_odd_bold;
+        self.fmt_modified_bold = s.fmt_modified_bold;
+        self.fmt_offset_italic = s.fmt_offset_italic;
+        self.fmt_data_italic = s.fmt_data_italic;
+        self.fmt_data_odd_italic = s.fmt_data_odd_italic;
+        self.fmt_modified_italic = s.fmt_modified_italic;
+        self.fmt_offset_underline = s.fmt_offset_underline;
+        self.fmt_data_underline = s.fmt_data_underline;
+        self.fmt_data_odd_underline = s.fmt_data_odd_underline;
+        self.fmt_modified_underline = s.fmt_modified_underline;
+        self.inspector_hidden = s.inspector_hidden.clone();
+        self.inspector_order = s.inspector_order.clone();
+        self.inspector_renames = s.inspector_renames.clone();
+        self.export_intel_bpl = s.export_intel_bpl.clamp(1, 255);
+        self.export_srecord_bpl = s.export_srecord_bpl.clamp(1, 250);
+        self.export_src_chars_mode = s.export_src_chars_mode;
+        self.export_src_chars = s.export_src_chars.max(1);
+        self.export_src_bytes = s.export_src_bytes.max(1);
         self.inspector_selected = 0;
+        self.rebuild_hex_fonts();
     }
 
     // -- formatting helpers -----------------------------------------------------
@@ -507,10 +713,11 @@ impl App {
     }
 
     pub fn inspector_rows(&self) -> Vec<hhd_core::inspector::InspectorRow> {
-        match self.active_tab() {
+        let raw = match self.active_tab() {
             Some(t) => hhd_core::inspector::inspect(&t.doc, t.caret, self.endian, self.hex_basis),
             None => Vec::new(),
-        }
+        };
+        apply_inspector_prefs(raw, &self.inspector_hidden, &self.inspector_order, &self.inspector_renames)
     }
 
     pub fn inspector_highlight(&self, tab: &Tab) -> Option<(u64, usize)> {
@@ -593,30 +800,101 @@ impl App {
     }
 }
 
+/// Apply Data-inspector Options preferences (hidden types, custom
+/// order, renames) to core rows. Ports the egui frontend's helper.
+#[cfg(windows)]
+pub fn apply_inspector_prefs(
+    rows: Vec<hhd_core::inspector::InspectorRow>,
+    hidden: &[String],
+    order: &[String],
+    renames: &[(String, String)],
+) -> Vec<hhd_core::inspector::InspectorRow> {
+    let hidden_set: std::collections::HashSet<&str> = hidden.iter().map(String::as_str).collect();
+    let mut kept: Vec<hhd_core::inspector::InspectorRow> = rows
+        .into_iter()
+        .filter(|r| !hidden_set.contains(r.label.as_str()))
+        .collect();
+    if !order.is_empty() {
+        let rank = |label: &str| {
+            order
+                .iter()
+                .position(|o| o == label)
+                .unwrap_or(usize::MAX)
+        };
+        kept.sort_by_key(|r| rank(&r.label));
+    }
+    for row in &mut kept {
+        if let Some((_, name)) = renames.iter().find(|(k, _)| k == &row.label) {
+            if !name.is_empty() {
+                row.label = name.clone();
+            }
+        }
+    }
+    kept
+}
+
+/// Canonical Data-inspector type labels (for the Options dialog list).
+#[cfg(windows)]
+pub fn inspector_type_labels() -> Vec<String> {
+    let doc = hhd_core::document::HexDocument::new_empty();
+    hhd_core::inspector::inspect(&doc, 0, hhd_core::inspector::Endian::Little, false)
+        .into_iter()
+        .map(|r| r.label)
+        .collect()
+}
+
 // -- fonts / scrollbar / status / tabs -----------------------------------------
 
 #[cfg(windows)]
 impl App {
-    pub fn make_fonts(&mut self) {
+    pub fn resolved_font_family(&self) -> String {
+        if !self.font_family.trim().is_empty() {
+            self.font_family.clone()
+        } else {
+            "Consolas".into()
+        }
+    }
+
+    pub fn hex_font_height_px(&self) -> i32 {
+        let dpi = self.dpi.max(96) as i32;
+        if self.font_size >= 1.0 {
+            ((self.font_size * dpi as f32 / 72.0).round() as i32).max(6)
+        } else {
+            (9 * dpi / 72).max(8)
+        }
+    }
+
+    /// (Re)build the hex font cache from current family/size/path
+    /// settings and re-measure char metrics from the base font.
+    pub fn rebuild_hex_fonts(&mut self) {
         unsafe {
-            for f in [self.hex_font, self.ui_font, self.ui_font_bold] {
+            // Register/unregister a custom TTF/OTF file (FR_PRIVATE).
+            if self.font_path != self.font_loaded_path {
+                if !self.font_loaded_path.is_empty() {
+                    let old = wide(&self.font_loaded_path.clone());
+                    RemoveFontResourceExW(old.as_ptr(), 0x20, std::ptr::null_mut());
+                }
+                if !self.font_path.is_empty() {
+                    let newp = wide(&self.font_path.clone());
+                    AddFontResourceExW(newp.as_ptr(), 0x20, std::ptr::null_mut());
+                }
+                self.font_loaded_path = self.font_path.clone();
+            }
+            for (_, f) in self.font_cache.drain() {
                 if !f.is_null() {
                     DeleteObject(f as HGDIOBJ);
                 }
             }
+            let family = self.resolved_font_family();
+            let h = self.hex_font_height_px();
+            let base = dialogs::create_hex_font(&family, h, false, false, false);
+            self.font_cache.insert((false, false, false), base);
+            self.hex_font = base;
             let dpi = self.dpi.max(96) as i32;
-            let hex_h = (9 * dpi / 72).max(8);
-            let face = wide("Consolas");
-            self.hex_font = CreateFontW(-hex_h, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, FIXED_PITCH as u32, face.as_ptr());
-            let ui_h = (8 * dpi / 72).max(8);
-            let uface = wide("Tahoma");
-            self.ui_font = CreateFontW(-ui_h, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, uface.as_ptr());
-            self.ui_font_bold = CreateFontW(-ui_h, 0, 0, 0, FW_BOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, uface.as_ptr());
-            // metrics from the hex font
             let dc = GetDC(0 as HWND);
             if !dc.is_null() {
                 let mdc = CreateCompatibleDC(dc);
-                let old = SelectObject(mdc, self.hex_font as HGDIOBJ);
+                let old = SelectObject(mdc, base as HGDIOBJ);
                 let mut tm = std::mem::zeroed::<TEXTMETRICW>();
                 GetTextMetricsW(mdc, &mut tm);
                 self.char_w = (tm.tmAveCharWidth.max(1)) as i32;
@@ -626,6 +904,33 @@ impl App {
                 ReleaseDC(0 as HWND, dc);
             }
         }
+    }
+
+    pub fn font_for(&mut self, bold: bool, italic: bool, underline: bool) -> HFONT {
+        if let Some(f) = self.font_cache.get(&(bold, italic, underline)) {
+            return *f;
+        }
+        let family = self.resolved_font_family();
+        let h = self.hex_font_height_px();
+        let f = dialogs::create_hex_font(&family, h, bold, italic, underline);
+        self.font_cache.insert((bold, italic, underline), f);
+        f
+    }
+
+    pub fn make_fonts(&mut self) {
+        unsafe {
+            for f in [self.ui_font, self.ui_font_bold] {
+                if !f.is_null() {
+                    DeleteObject(f as HGDIOBJ);
+                }
+            }
+            let dpi = self.dpi.max(96) as i32;
+            let ui_h = (8 * dpi / 72).max(8);
+            let uface = wide("Tahoma");
+            self.ui_font = CreateFontW(-ui_h, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, uface.as_ptr());
+            self.ui_font_bold = CreateFontW(-ui_h, 0, 0, 0, FW_BOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, uface.as_ptr());
+        }
+        self.rebuild_hex_fonts();
     }
 
     pub fn update_hex_scrollbar(&self) {
@@ -1999,7 +2304,7 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: isiz
                 0
             }
             WM_DESTROY => {
-                app.save_settings_now();
+                app.on_close_save();
                 KillTimer(hwnd, 1);
                 PostQuitMessage(0);
                 0
@@ -2810,8 +3115,13 @@ impl App {
 
     pub fn open_options(&mut self, main: HWND) {
         let draft = self.current_settings();
+        let (old_open, old_ro) = (self.explorer_open, self.explorer_readonly);
         if let Some(new) = dialogs::options_dialog(main, &draft) {
+            let (eo, er) = (new.explorer_open, new.explorer_readonly);
             self.apply_settings(&new);
+            if eo != old_open || er != old_ro {
+                apply_explorer_integration(eo, er);
+            }
             self.save_settings_now();
             self.layout_all(main);
             self.sync_toolbar_combos();
@@ -3225,7 +3535,8 @@ fn main() {
             drop(Box::from_raw(app_ptr));
             return;
         }
-        let showing = ShowWindow(hwnd, SW_SHOW);
+        let show_cmd = if (*app_ptr).open_maximized { SW_SHOWMAXIMIZED } else { SW_SHOW };
+        let showing = ShowWindow(hwnd, show_cmd);
         let _ = showing;
         UpdateWindow(hwnd);
         {

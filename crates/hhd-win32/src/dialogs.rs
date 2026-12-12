@@ -115,6 +115,10 @@ pub trait DialogHandler {
     fn command(&mut self, _b: &Builder, _id: i32, _code: u32) -> Option<i32> {
         None
     }
+    /// Owner-draw support (WM_DRAWITEM). Return true if handled.
+    fn draw_item(&mut self, _b: &Builder, _dis: &DRAWITEMSTRUCT) -> bool {
+        false
+    }
     fn notify(&mut self, _b: &Builder, _hdr: &NMHDR) {}
     fn on_init(&mut self, _b: &Builder) {}
 }
@@ -152,7 +156,7 @@ impl Builder {
     fn create(&self, class: &str, text: &str, style: WINDOW_STYLE, x: i32, y: i32, w: i32, h: i32, id: i32) -> HWND {
         unsafe {
             let t = wide(text);
-            let ex = if class == "EDIT" || class == "LISTBOX" { WS_EX_CLIENTEDGE } else { 0 };
+            let ex = if class == "EDIT" || class == "LISTBOX" || class == "HHDFmtPreview" { WS_EX_CLIENTEDGE } else { 0 };
             let hwnd = CreateWindowExW(
                 ex,
                 pcw(class),
@@ -208,6 +212,14 @@ impl Builder {
     pub fn groupbox(&self, text: &str, x: i32, y: i32, w: i32, h: i32) -> HWND {
         self.create("BUTTON", text, BS_GROUPBOX as u32, x, y, w, h, -1)
     }
+    /// Label with a real id (for show/hide paging in Options).
+    pub fn label_id(&self, id: i32, text: &str, x: i32, y: i32, w: i32, h: i32) -> HWND {
+        self.create("STATIC", text, 0, x, y, w, h, id)
+    }
+    /// Groupbox with a real id (for show/hide paging in Options).
+    pub fn groupbox_id(&self, id: i32, text: &str, x: i32, y: i32, w: i32, h: i32) -> HWND {
+        self.create("BUTTON", text, BS_GROUPBOX as u32, x, y, w, h, id)
+    }
     pub fn combo(&self, id: i32, items: &[&str], sel: i32, x: i32, y: i32, w: i32, h: i32) -> HWND {
         let hwnd = self.create("COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_TABSTOP | WS_VSCROLL, x, y, w, h, id);
         unsafe {
@@ -222,7 +234,10 @@ impl Builder {
         hwnd
     }
     pub fn combo_edit(&self, id: i32, text: &str, x: i32, y: i32, w: i32, h: i32) -> HWND {
-        self.create("COMBOBOX", text, CBS_DROPDOWN as u32 | WS_TABSTOP | WS_VSCROLL, x, y, w, h, id)
+        let hwnd = self.create("COMBOBOX", "", CBS_DROPDOWN as u32 | WS_TABSTOP | WS_VSCROLL, x, y, w, h, id);
+        // Creation-time text is not reliably applied to the edit part.
+        set_text(hwnd, text);
+        hwnd
     }
     pub fn listbox(&self, id: i32, x: i32, y: i32, w: i32, h: i32) -> HWND {
         self.create("LISTBOX", "", WS_TABSTOP | LBS_NOTIFY as u32 | LBS_HASSTRINGS as u32, x, y, w, h, id)
@@ -244,6 +259,30 @@ impl Builder {
                 SendMessageW(hwnd, TCM_INSERTITEMW, i, &mut tc as *mut _ as isize);
             }
             SendMessageW(hwnd, TCM_SETCURSEL, 0, 0);
+        }
+        hwnd
+    }
+    /// Owner-drawn (fixed height) combo for colour pickers: the
+    /// handler draws swatch + text in WM_DRAWITEM.
+    pub fn owner_combo(&self, id: i32, items: &[&str], sel: i32, x: i32, y: i32, w: i32, h: i32) -> HWND {
+        let hwnd = self.create(
+            "COMBOBOX",
+            "",
+            0x0010 | 0x0003 | WS_TABSTOP | WS_VSCROLL, // CBS_OWNERDRAWFIXED | CBS_DROPDOWNLIST
+            x,
+            y,
+            w,
+            h,
+            id,
+        );
+        unsafe {
+            for it in items {
+                let wbuf = wide(it);
+                SendMessageW(hwnd, CB_ADDSTRING, 0, wbuf.as_ptr() as isize);
+            }
+            if sel >= 0 {
+                SendMessageW(hwnd, CB_SETCURSEL, sel as usize, 0);
+            }
         }
         hwnd
     }
@@ -295,6 +334,14 @@ unsafe extern "system" fn dialog_wndproc<S: DialogHandler>(
                 st.handler.notify(&st.builder, hdr);
                 0
             }
+            WM_DRAWITEM => {
+                let dis = &*(lp as *const DRAWITEMSTRUCT);
+                if st.handler.draw_item(&st.builder, dis) {
+                    1
+                } else {
+                    DefWindowProcW(hwnd, msg, wp, lp)
+                }
+            }
             WM_CLOSE => {
                 if let Some(r) = st.handler.command(&st.builder, IDCANCEL, 0) {
                     st.result = r;
@@ -337,6 +384,31 @@ fn dialog_class<S: DialogHandler + 'static>() -> PCWSTR {
         RegisterClassW(&wc);
     }
     cls
+}
+
+/// Create a monospace hex-view font with the given attributes.
+/// `height_px` is the positive pixel height (font is created with
+/// negative height = cell height).
+pub fn create_hex_font(family: &str, height_px: i32, bold: bool, italic: bool, underline: bool) -> HFONT {
+    unsafe {
+        let face = wide(if family.is_empty() { "Consolas" } else { family });
+        CreateFontW(
+            -height_px.max(6),
+            0,
+            0,
+            0,
+            if bold { FW_BOLD as i32 } else { FW_NORMAL as i32 },
+            italic as u32,
+            underline as u32,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            FIXED_PITCH as u32,
+            face.as_ptr(),
+        )
+    }
 }
 
 fn make_font(dpi: u32, bold: bool) -> HFONT {
@@ -1094,36 +1166,749 @@ pub fn fill_dialog(parent: HWND, passes: &[WipePass]) -> Option<Vec<WipePass>> {
     Some(st.passes)
 }
 
-// Options ---------------------------------------------------------------------
+// Options (tabbed, HxD layout) -------------------------------------------------
+//
+// Five pages (General / Format / View / Data inspector / Export)
+// editing a draft Settings copy; OK applies, Cancel discards --
+// mirroring the egui frontend's Options dialog, with HxD's page
+// order and its Format preview pane / colour combos.
+
+use windows_sys::Win32::UI::Controls::Dialogs::{ChooseColorW, ChooseFontW, CHOOSECOLORW, CHOOSEFONTW};
+
+const OPT_TAB: i32 = 900;
+// General
+const OPT_EXPL_OPEN: i32 = 101;
+const OPT_EXPL_RO: i32 = 102;
+const OPT_CUSTOMIZE: i32 = 103;
+const OPT_THEME: i32 = 111;
+const OPT_MAX: i32 = 112;
+const OPT_PARALLEL: i32 = 113;
+const OPT_BACKUP: i32 = 120;
+const OPT_DISKRO: i32 = 121;
+const OPT_WARNDISK: i32 = 130;
+const OPT_ASKSIZE: i32 = 131;
+const OPT_NOTCLIP: i32 = 132;
+const OPT_NOTTEXT: i32 = 133;
+const OPT_CFG0: i32 = 140; // +1 preserve_readonly, +2 reset(discard)
+// Format
+const OPT_ELEM: i32 = 200;
+const OPT_FG: i32 = 201;
+const OPT_BG: i32 = 202;
+const OPT_PREVIEW: i32 = 203;
+const OPT_BOLD: i32 = 210;
+const OPT_ITALIC: i32 = 211;
+const OPT_UNDER: i32 = 212;
+const OPT_FONTLABEL: i32 = 220;
+const OPT_FONT_CHOOSE: i32 = 221;
+const OPT_FONT_PATH: i32 = 222;
+const OPT_FONT_PATH_BTN: i32 = 223;
+// View
+const OPT_ADAPT: i32 = 301;
+const OPT_SHOWINSP: i32 = 302;
+const OPT_SHOWRES: i32 = 303;
+const OPT_BPR: i32 = 304;
+const OPT_VISCOL: i32 = 305;
+const OPT_GROUP0: i32 = 310; // +0..4 = 1,2,4,8,16
+const OPT_ENC0: i32 = 320; // +0..3 charsets
+const OPT_BASE0: i32 = 330; // +0 hex,1 dec,2 oct
+const OPT_CASE0: i32 = 340; // +0 upper,1 lower
+// Data inspector
+const OPT_INSP_LIST: i32 = 400;
+const OPT_INSP_UP: i32 = 401;
+const OPT_INSP_DOWN: i32 = 402;
+const OPT_INSP_RENAME: i32 = 403;
+const OPT_INSP_RESET: i32 = 404;
+// Export
+const OPT_SRC_BYTES: i32 = 503;
+const OPT_SRC_CHARS: i32 = 504;
+const OPT_SRC_RAD_BYTES: i32 = 505;
+const OPT_SRC_RAD_CHARS: i32 = 506;
+const OPT_SREC: i32 = 510;
+const OPT_INTEL: i32 = 520;
+
+const OPT_PAGES: [&[i32]; 5] = [
+    &[OPT_EXPL_OPEN, OPT_EXPL_RO, OPT_CUSTOMIZE, OPT_THEME, OPT_MAX, OPT_PARALLEL, OPT_BACKUP, OPT_DISKRO, OPT_WARNDISK, OPT_ASKSIZE, OPT_NOTCLIP, OPT_NOTTEXT, OPT_CFG0, OPT_CFG0 + 1, OPT_CFG0 + 2, 150, 151, 152, 153, 154, 155],
+    &[OPT_ELEM, OPT_FG, OPT_BG, OPT_BOLD, OPT_ITALIC, OPT_UNDER, OPT_PREVIEW, OPT_FONTLABEL, OPT_FONT_CHOOSE, OPT_FONT_PATH, OPT_FONT_PATH_BTN, 230, 231, 232, 233, 234, 235],
+    &[OPT_ADAPT, OPT_SHOWINSP, OPT_SHOWRES, OPT_BPR, OPT_VISCOL, OPT_GROUP0, OPT_GROUP0 + 1, OPT_GROUP0 + 2, OPT_GROUP0 + 3, OPT_GROUP0 + 4, OPT_ENC0, OPT_ENC0 + 1, OPT_ENC0 + 2, OPT_ENC0 + 3, OPT_BASE0, OPT_BASE0 + 1, OPT_BASE0 + 2, OPT_CASE0, OPT_CASE0 + 1, 350, 351, 352, 353, 354, 355, 356],
+    &[OPT_INSP_LIST, OPT_INSP_UP, OPT_INSP_DOWN, OPT_INSP_RENAME, OPT_INSP_RESET, 410],
+    &[OPT_SRC_BYTES, OPT_SRC_CHARS, OPT_SRC_RAD_BYTES, OPT_SRC_RAD_CHARS, OPT_SREC, OPT_INTEL, 501, 502, 507, 508, 509, 511, 512, 513],
+];
+
+const COLOR_PALETTE: [(&str, [u8; 3]); 14] = [
+    ("Black", [0, 0, 0]),
+    ("White", [255, 255, 255]),
+    ("Gray", [128, 128, 128]),
+    ("Dark red", [128, 0, 0]),
+    ("Red", [255, 0, 0]),
+    ("Dark green", [0, 128, 0]),
+    ("Green", [0, 255, 0]),
+    ("Dark blue", [0, 0, 128]),
+    ("Blue", [0, 0, 255]),
+    ("Cyan", [0, 255, 255]),
+    ("Magenta", [255, 0, 255]),
+    ("Yellow", [255, 255, 0]),
+    ("Orange", [255, 165, 0]),
+    ("Purple", [128, 0, 128]),
+];
+
+fn elem_fg(d: &crate::settings::Settings, el: usize) -> [u8; 4] {
+    match el {
+        0 => d.fmt_offset_fg,
+        1 => d.fmt_data_fg,
+        2 => d.fmt_data_odd_fg,
+        3 => d.fmt_modified_fg,
+        _ => d.fmt_sel_fg,
+    }
+}
+fn elem_bg(d: &crate::settings::Settings, el: usize) -> [u8; 4] {
+    match el {
+        0 => d.fmt_offset_bg,
+        1 => d.fmt_data_bg,
+        2 => d.fmt_data_odd_bg,
+        3 => d.fmt_modified_bg,
+        _ => d.fmt_sel_bg,
+    }
+}
+fn set_elem_fg(d: &mut crate::settings::Settings, el: usize, v: [u8; 4]) {
+    match el {
+        0 => d.fmt_offset_fg = v,
+        1 => d.fmt_data_fg = v,
+        2 => d.fmt_data_odd_fg = v,
+        3 => d.fmt_modified_fg = v,
+        _ => d.fmt_sel_fg = v,
+    }
+}
+fn set_elem_bg(d: &mut crate::settings::Settings, el: usize, v: [u8; 4]) {
+    match el {
+        0 => d.fmt_offset_bg = v,
+        1 => d.fmt_data_bg = v,
+        2 => d.fmt_data_odd_bg = v,
+        3 => d.fmt_modified_bg = v,
+        _ => d.fmt_sel_bg = v,
+    }
+}
+fn elem_attrs(d: &crate::settings::Settings, el: usize) -> (bool, bool, bool) {
+    match el {
+        0 => (d.fmt_offset_bold, d.fmt_offset_italic, d.fmt_offset_underline),
+        1 => (d.fmt_data_bold, d.fmt_data_italic, d.fmt_data_underline),
+        2 => (d.fmt_data_odd_bold, d.fmt_data_odd_italic, d.fmt_data_odd_underline),
+        3 => (d.fmt_modified_bold, d.fmt_modified_italic, d.fmt_modified_underline),
+        _ => (false, false, false),
+    }
+}
+fn set_elem_attr(d: &mut crate::settings::Settings, el: usize, which: u8, v: bool) {
+    match (el, which) {
+        (0, 0) => d.fmt_offset_bold = v,
+        (0, 1) => d.fmt_offset_italic = v,
+        (0, 2) => d.fmt_offset_underline = v,
+        (1, 0) => d.fmt_data_bold = v,
+        (1, 1) => d.fmt_data_italic = v,
+        (1, 2) => d.fmt_data_underline = v,
+        (2, 0) => d.fmt_data_odd_bold = v,
+        (2, 1) => d.fmt_data_odd_italic = v,
+        (2, 2) => d.fmt_data_odd_underline = v,
+        (3, 0) => d.fmt_modified_bold = v,
+        (3, 1) => d.fmt_modified_italic = v,
+        (3, 2) => d.fmt_modified_underline = v,
+        _ => {}
+    }
+}
+
+fn choose_color(parent: HWND, initial: [u8; 4]) -> Option<[u8; 4]> {
+    unsafe {
+        let mut cust = [0u32; 16];
+        let mut cc = CHOOSECOLORW {
+            lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+            hwndOwner: parent,
+            hInstance: 0 as HINSTANCE,
+            rgbResult: crate::hexview::rgb(initial[0] as u32, initial[1] as u32, initial[2] as u32),
+            lpCustColors: cust.as_mut_ptr(),
+            Flags: 0x1, // CC_RGBINIT
+            lCustData: 0,
+            lpfnHook: None,
+            lpTemplateName: std::ptr::null(),
+        };
+        if ChooseColorW(&mut cc) != 0 {
+            let c = cc.rgbResult;
+            Some([(c & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, ((c >> 16) & 0xFF) as u8, 255])
+        } else {
+            None
+        }
+    }
+}
 
 pub struct OptionsState {
     pub draft: crate::settings::Settings,
+    page: usize,
+    fmt_element: usize,
+    insp_work: Vec<String>,
+    insp_sel: Option<usize>,
+    preview_hwnd: HWND,
+}
+
+impl OptionsState {
+    fn show_page(&mut self, b: &Builder, page: usize) {
+        self.page = page;
+        unsafe {
+            SendMessageW(b.get(OPT_TAB), TCM_SETCURSEL, page, 0);
+        }
+        for p in 0..5 {
+            for &id in OPT_PAGES[p] {
+                b.show(id, p == page);
+            }
+        }
+    }
+
+    fn push_preview(&self, b: &Builder) {
+        if self.preview_hwnd.is_null() {
+            return;
+        }
+        let boxed = Box::new(PreviewState::new(self.draft.clone(), b.dpi));
+        unsafe {
+            SendMessageW(self.preview_hwnd, WM_PREVIEW_UPDATE, 0, Box::into_raw(boxed) as isize);
+        }
+    }
+
+    fn refresh_fmt(&mut self, b: &Builder) {
+        let el = self.fmt_element;
+        let fg = elem_fg(&self.draft, el);
+        let fg_idx = COLOR_PALETTE.iter().position(|(_, c)| *c == [fg[0], fg[1], fg[2]]).unwrap_or(COLOR_PALETTE.len());
+        set_combo_sel(b.get(OPT_FG), fg_idx as i32);
+        let bg = elem_bg(&self.draft, el);
+        let bg_idx = if bg[3] == 0 {
+            0usize
+        } else {
+            COLOR_PALETTE.iter().position(|(_, c)| *c == [bg[0], bg[1], bg[2]]).map(|i| i + 1).unwrap_or(COLOR_PALETTE.len() + 1)
+        };
+        set_combo_sel(b.get(OPT_BG), bg_idx as i32);
+        let (bold, italic, under) = elem_attrs(&self.draft, el);
+        set_checked(b.get(OPT_BOLD), bold);
+        set_checked(b.get(OPT_ITALIC), italic);
+        set_checked(b.get(OPT_UNDER), under);
+        let attrs_on = el < 4;
+        b.enable(OPT_BOLD, attrs_on);
+        b.enable(OPT_ITALIC, attrs_on);
+        b.enable(OPT_UNDER, attrs_on);
+        self.push_preview(b);
+    }
+
+    fn font_desc(&self) -> String {
+        let fam = if self.draft.font_family.trim().is_empty() { "Consolas".to_string() } else { self.draft.font_family.clone() };
+        let pt = if self.draft.font_size >= 1.0 { self.draft.font_size.round() as i32 } else { 9 };
+        format!("{fam}, {pt}pt")
+    }
+
+    fn rebuild_insp_list(&mut self, b: &Builder) {
+        unsafe {
+            let lv = b.get(OPT_INSP_LIST);
+            SendMessageW(lv, LVM_DELETEALLITEMS, 0, 0);
+            for (i, canonical) in self.insp_work.iter().enumerate() {
+                let disp = self
+                    .draft
+                    .inspector_renames
+                    .iter()
+                    .find(|(k, _)| k == canonical)
+                    .map(|(_, v)| v.clone())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| canonical.clone());
+                crate::lv_add_row(lv, i, &[canonical.clone(), disp]);
+                let checked = !self.draft.inspector_hidden.iter().any(|h| h == canonical);
+                let mut item = LVITEMW {
+                    mask: LVIF_STATE,
+                    iItem: i as i32,
+                    iSubItem: 0,
+                    state: (if checked { 2 } else { 1 }) << 12,
+                    stateMask: LVIS_STATEIMAGEMASK,
+                    pszText: std::ptr::null_mut(),
+                    cchTextMax: 0,
+                    iImage: 0,
+                    lParam: 0,
+                    iIndent: 0,
+                    iGroupId: 0,
+                    cColumns: 0,
+                    puColumns: std::ptr::null_mut(),
+                    piColFmt: std::ptr::null_mut(),
+                    iGroup: 0,
+                };
+                SendMessageW(lv, LVM_SETITEMSTATE, i, &mut item as *mut _ as isize);
+            }
+            if let Some(sel) = self.insp_sel {
+                if sel < self.insp_work.len() {
+                    SendMessageW(lv, LVM_SETITEMSTATE, sel, &mut LVITEMW {
+                        mask: LVIF_STATE,
+                        iItem: sel as i32,
+                        iSubItem: 0,
+                        state: LVIS_SELECTED,
+                        stateMask: LVIS_SELECTED,
+                        pszText: std::ptr::null_mut(),
+                        cchTextMax: 0,
+                        iImage: 0,
+                        lParam: 0,
+                        iIndent: 0,
+                        iGroupId: 0,
+                        cColumns: 0,
+                        puColumns: std::ptr::null_mut(),
+                        piColFmt: std::ptr::null_mut(),
+                        iGroup: 0,
+                    } as *mut _ as isize);
+                }
+            }
+        }
+        self.refresh_insp_buttons(b);
+    }
+
+    fn refresh_insp_buttons(&self, b: &Builder) {
+        let (up_on, down_on) = match self.insp_sel {
+            Some(i) => (i > 0, i + 1 < self.insp_work.len()),
+            None => (false, false),
+        };
+        b.enable(OPT_INSP_UP, up_on);
+        b.enable(OPT_INSP_DOWN, down_on);
+        b.enable(OPT_INSP_RENAME, self.insp_sel.is_some());
+    }
+
+    fn read_all(&mut self, b: &Builder) {
+        let d = &mut self.draft;
+        d.explorer_open = is_checked(b.get(OPT_EXPL_OPEN));
+        d.explorer_readonly = is_checked(b.get(OPT_EXPL_RO));
+        d.theme = ["default", "light", "dark"].get(combo_sel(b.get(OPT_THEME)).max(0) as usize).unwrap_or(&"default").to_string();
+        d.open_maximized = is_checked(b.get(OPT_MAX));
+        d.parallel_instances = is_checked(b.get(OPT_PARALLEL));
+        d.create_backup = is_checked(b.get(OPT_BACKUP));
+        d.open_disks_readonly = is_checked(b.get(OPT_DISKRO));
+        d.warn_disk_write = is_checked(b.get(OPT_WARNDISK));
+        d.ask_on_size_change = is_checked(b.get(OPT_ASKSIZE));
+        d.notify_clipboard_filtered = is_checked(b.get(OPT_NOTCLIP));
+        d.notify_text_filtered = is_checked(b.get(OPT_NOTTEXT));
+        d.config_mode = if is_checked(b.get(OPT_CFG0 + 2)) {
+            "reset".into()
+        } else if is_checked(b.get(OPT_CFG0 + 1)) {
+            "preserve_readonly".into()
+        } else {
+            "preserve".into()
+        };
+        // View
+        d.adapt_width = is_checked(b.get(OPT_ADAPT));
+        d.show_inspector = is_checked(b.get(OPT_SHOWINSP));
+        d.show_results = is_checked(b.get(OPT_SHOWRES));
+        if let Ok(n) = text_of(b.get(OPT_BPR)).trim().parse::<usize>() {
+            if (1..=4096).contains(&n) {
+                d.bytes_per_row = n;
+            }
+        }
+        d.visible_columns = match combo_sel(b.get(OPT_VISCOL)) {
+            1 => crate::settings::VisibleColumns::HexOnly,
+            2 => crate::settings::VisibleColumns::TextOnly,
+            _ => crate::settings::VisibleColumns::Both,
+        };
+        let groups = [1usize, 2, 4, 8, 16];
+        if let Some(i) = (0..5).find(|&i| is_checked(b.get(OPT_GROUP0 + i as i32))) {
+            d.byte_group = groups[i];
+        }
+        if let Some(i) = (0..4).find(|&i| is_checked(b.get(OPT_ENC0 + i as i32))) {
+            d.charset = hhd_core::encoding::TextCharset::ALL[i];
+        }
+        if let Some(i) = (0..3).find(|&i| is_checked(b.get(OPT_BASE0 + i as i32))) {
+            d.offset_base = [hhd_core::document::OffsetBase::Hex, hhd_core::document::OffsetBase::Decimal, hhd_core::document::OffsetBase::Octal][i];
+        }
+        d.hex_upper = is_checked(b.get(OPT_CASE0));
+        // Format (font file path edit)
+        d.font_path = text_of(b.get(OPT_FONT_PATH));
+        // Export
+        let parse_usize = |id: i32, lo: usize, hi: usize, cur: usize| -> usize {
+            text_of(b.get(id)).trim().parse::<usize>().ok().filter(|n| (lo..=hi).contains(n)).unwrap_or(cur)
+        };
+        d.export_src_bytes = parse_usize(OPT_SRC_BYTES, 1, 4096, d.export_src_bytes);
+        d.export_src_chars = parse_usize(OPT_SRC_CHARS, 1, 100_000, d.export_src_chars);
+        d.export_srecord_bpl = parse_usize(OPT_SREC, 1, 250, d.export_srecord_bpl);
+        d.export_intel_bpl = parse_usize(OPT_INTEL, 1, 255, d.export_intel_bpl);
+        d.export_src_chars_mode = is_checked(b.get(OPT_SRC_RAD_CHARS));
+        // Inspector order is tracked live in insp_work
+        d.inspector_order = self.insp_work.clone();
+    }
 }
 
 impl DialogHandler for OptionsState {
+    fn on_init(&mut self, b: &Builder) {
+        self.show_page(b, 0);
+        self.refresh_fmt(b);
+        self.rebuild_insp_list(b);
+    }
+    fn command(&mut self, b: &Builder, id: i32, code: u32) -> Option<i32> {
+        match id {
+            IDOK => {
+                self.read_all(b);
+                Some(IDOK)
+            }
+            IDCANCEL => Some(IDCANCEL),
+            OPT_ELEM if code == 1 => {
+                // LBN_SELCHANGE
+                let sel = unsafe { SendMessageW(b.get(OPT_ELEM), 0x188, 0, 0) }; // LB_GETCURSEL
+                if sel >= 0 {
+                    self.fmt_element = sel as usize;
+                    self.refresh_fmt(b);
+                }
+                None
+            }
+            OPT_FG if code == 1 || code == 9 => {
+                let idx = combo_sel(b.get(OPT_FG));
+                if idx == COLOR_PALETTE.len() as i32 {
+                    let cur = elem_fg(&self.draft, self.fmt_element);
+                    if let Some(c) = choose_color(b.hwnd, cur) {
+                        set_elem_fg(&mut self.draft, self.fmt_element, c);
+                    }
+                } else if let Some((_, c)) = COLOR_PALETTE.get(idx.max(0) as usize) {
+                    set_elem_fg(&mut self.draft, self.fmt_element, [c[0], c[1], c[2], 255]);
+                }
+                self.refresh_fmt(b);
+                None
+            }
+            OPT_BG if code == 1 || code == 9 => {
+                let idx = combo_sel(b.get(OPT_BG));
+                if idx == 0 {
+                    set_elem_bg(&mut self.draft, self.fmt_element, [0, 0, 0, 0]);
+                } else if idx == COLOR_PALETTE.len() as i32 + 1 {
+                    let cur = elem_bg(&self.draft, self.fmt_element);
+                    let init = if cur[3] == 0 { [255, 255, 255, 255] } else { cur };
+                    if let Some(c) = choose_color(b.hwnd, init) {
+                        set_elem_bg(&mut self.draft, self.fmt_element, c);
+                    }
+                } else if let Some((_, c)) = COLOR_PALETTE.get((idx.max(1) - 1) as usize) {
+                    set_elem_bg(&mut self.draft, self.fmt_element, [c[0], c[1], c[2], 255]);
+                }
+                self.refresh_fmt(b);
+                None
+            }
+            OPT_BOLD => {
+                set_elem_attr(&mut self.draft, self.fmt_element, 0, is_checked(b.get(OPT_BOLD)));
+                self.push_preview(b);
+                None
+            }
+            OPT_ITALIC => {
+                set_elem_attr(&mut self.draft, self.fmt_element, 1, is_checked(b.get(OPT_ITALIC)));
+                self.push_preview(b);
+                None
+            }
+            OPT_UNDER => {
+                set_elem_attr(&mut self.draft, self.fmt_element, 2, is_checked(b.get(OPT_UNDER)));
+                self.push_preview(b);
+                None
+            }
+            OPT_FONT_CHOOSE => {
+                self.choose_font(b);
+                None
+            }
+            OPT_FONT_PATH_BTN => {
+                if let Some(paths) = crate::actions::open_filename(b.hwnd, "Font file (TTF/OTF)", "Font files (*.ttf;*.otf)\0*.ttf;*.otf\0All files (*.*)\0*.*\0", false) {
+                    if let Some(p) = paths.into_iter().next() {
+                        let s = p.display().to_string();
+                        set_text(b.get(OPT_FONT_PATH), &s);
+                        self.draft.font_path = s;
+                    }
+                }
+                None
+            }
+            OPT_CUSTOMIZE => {
+                info_box(
+                    b.hwnd,
+                    "Explorer context-menu",
+                    "The \u{201C}Open with HHD\u{201D} commands are stored as shell verbs under\nHKCU\\Software\\Classes\\*\\shell (applied when you click OK).\nOn Windows 11 they appear under \u{201C}Show more options\u{201D} in the context menu; use Windows Settings to customize which shell extensions are shown.",
+                );
+                None
+            }
+            OPT_ADAPT => {
+                let on = is_checked(b.get(OPT_ADAPT));
+                b.enable(OPT_BPR, !on);
+                None
+            }
+            OPT_INSP_UP => {
+                if let Some(i) = self.insp_sel {
+                    if i > 0 {
+                        self.insp_work.swap(i - 1, i);
+                        self.insp_sel = Some(i - 1);
+                        self.draft.inspector_order = self.insp_work.clone();
+                        self.rebuild_insp_list(b);
+                    }
+                }
+                None
+            }
+            OPT_INSP_DOWN => {
+                if let Some(i) = self.insp_sel {
+                    if i + 1 < self.insp_work.len() {
+                        self.insp_work.swap(i, i + 1);
+                        self.insp_sel = Some(i + 1);
+                        self.draft.inspector_order = self.insp_work.clone();
+                        self.rebuild_insp_list(b);
+                    }
+                }
+                None
+            }
+            OPT_INSP_RENAME => {
+                if let Some(i) = self.insp_sel {
+                    if let Some(canonical) = self.insp_work.get(i).cloned() {
+                        let current = self
+                            .draft
+                            .inspector_renames
+                            .iter()
+                            .find(|(k, _)| k == &canonical)
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_else(|| canonical.clone());
+                        if let Some(new_name) = rename_dialog(b.hwnd, &current) {
+                            self.draft.inspector_renames.retain(|(k, _)| k != &canonical);
+                            if !new_name.trim().is_empty() && new_name != canonical {
+                                self.draft.inspector_renames.push((canonical, new_name));
+                            }
+                            self.rebuild_insp_list(b);
+                        }
+                    }
+                }
+                None
+            }
+            OPT_INSP_RESET => {
+                self.draft.inspector_hidden.clear();
+                self.draft.inspector_order.clear();
+                self.draft.inspector_renames.clear();
+                self.insp_work = crate::inspector_type_labels();
+                self.insp_sel = None;
+                self.rebuild_insp_list(b);
+                None
+            }
+            _ => None,
+        }
+    }
+    fn notify(&mut self, b: &Builder, hdr: &NMHDR) {
+        if hdr.idFrom == OPT_TAB as usize && hdr.code == TCN_SELCHANGE {
+            let page = unsafe { SendMessageW(b.get(OPT_TAB), TCM_GETCURSEL, 0, 0) } as usize;
+            self.show_page(b, page.min(4));
+            return;
+        }
+        if hdr.idFrom == OPT_INSP_LIST as usize && hdr.code == LVN_ITEMCHANGED {
+            let nl = unsafe { &*(hdr as *const NMHDR as *const NMLISTVIEW) };
+            let i = nl.iItem.max(0) as usize;
+            // Sync visibility from the item's actual checkbox state
+            // (LVM_GETITEMSTATE) — uChanged bits proved unreliable.
+            if let Some(canonical) = self.insp_work.get(i).cloned() {
+                let st = unsafe { SendMessageW(b.get(OPT_INSP_LIST), 0x102C, i, LVIS_STATEIMAGEMASK as isize) };
+                let checked = ((st >> 12) & 0xF) == 2;
+                if checked {
+                    self.draft.inspector_hidden.retain(|h| h != &canonical);
+                } else if !self.draft.inspector_hidden.contains(&canonical) {
+                    self.draft.inspector_hidden.push(canonical);
+                }
+            }
+            if nl.uNewState & LVIS_SELECTED != 0 {
+                self.insp_sel = Some(i);
+                self.refresh_insp_buttons(b);
+            }
+        }
+    }
+    fn draw_item(&mut self, b: &Builder, dis: &DRAWITEMSTRUCT) -> bool {
+        unsafe {
+            let id = dis.CtlID as i32;
+            let hdc = dis.hDC;
+            let rc = &dis.rcItem;
+            if dis.CtlType == ODT_COMBOBOX && (id == OPT_FG || id == OPT_BG) {
+                let hwnd_item = dis.hwndItem;
+                let mut idx = dis.itemID as i32;
+                if idx < 0 {
+                    idx = combo_sel(hwnd_item);
+                }
+                // Text from the palette index (CB_GETLBTEXT during
+                // WM_DRAWITEM proved unreliable here).
+                let text: String = if id == OPT_FG {
+                    if idx == COLOR_PALETTE.len() as i32 {
+                        "Custom...".to_string()
+                    } else {
+                        COLOR_PALETTE.get(idx.max(0) as usize).map(|(n, _)| n.to_string()).unwrap_or_default()
+                    }
+                } else if idx == 0 {
+                    "Window Background".to_string()
+                } else if idx == COLOR_PALETTE.len() as i32 + 1 {
+                    "Custom...".to_string()
+                } else {
+                    COLOR_PALETTE.get((idx.max(1) - 1) as usize).map(|(n, _)| n.to_string()).unwrap_or_default()
+                };
+                let selected = (dis.itemState & ODS_SELECTED) != 0;
+                // background
+                let bgc = if selected { GetSysColor(COLOR_HIGHLIGHT) } else { 0xFFFFFF };
+                let brush = CreateSolidBrush(bgc);
+                let mut r2 = *rc;
+                FillRect(hdc, &mut r2, brush);
+                DeleteObject(brush as HGDIOBJ);
+                // swatch colour for this item
+                let (swatch, is_none) = if id == OPT_FG {
+                    if idx == COLOR_PALETTE.len() as i32 {
+                        let c = elem_fg(&self.draft, self.fmt_element);
+                        (crate::hexview::rgb(c[0] as u32, c[1] as u32, c[2] as u32), false)
+                    } else if let Some((_, c)) = COLOR_PALETTE.get(idx.max(0) as usize) {
+                        (crate::hexview::rgb(c[0] as u32, c[1] as u32, c[2] as u32), false)
+                    } else {
+                        (0xFFFFFF, false)
+                    }
+                } else if idx == 0 {
+                    (0xFFFFFF, true)
+                } else if idx == COLOR_PALETTE.len() as i32 + 1 {
+                    let c = elem_bg(&self.draft, self.fmt_element);
+                    if c[3] == 0 { (0xFFFFFF, true) } else { (crate::hexview::rgb(c[0] as u32, c[1] as u32, c[2] as u32), false) }
+                } else if let Some((_, c)) = COLOR_PALETTE.get((idx.max(1) - 1) as usize) {
+                    (crate::hexview::rgb(c[0] as u32, c[1] as u32, c[2] as u32), false)
+                } else {
+                    (0xFFFFFF, true)
+                };
+                let cy = (rc.top + rc.bottom) / 2;
+                let sh = ((rc.bottom - rc.top) * 2 / 3).max(6);
+                let sw = RECT { left: rc.left + 3, top: cy - sh / 2, right: rc.left + 3 + sh, bottom: cy + sh / 2 };
+                let sb = CreateSolidBrush(swatch);
+                let mut sw2 = sw;
+                FillRect(hdc, &mut sw2, sb);
+                DeleteObject(sb as HGDIOBJ);
+                // swatch border
+                let gp = CreatePen(PS_SOLID, 1, crate::hexview::rgb(120, 120, 120));
+                let ogp = SelectObject(hdc, gp as HGDIOBJ);
+                let nb = GetStockObject(NULL_BRUSH);
+                let onb = SelectObject(hdc, nb);
+                Rectangle(hdc, sw.left, sw.top, sw.right, sw.bottom);
+                if is_none {
+                    MoveToEx(hdc, sw.left + 1, sw.bottom - 1, std::ptr::null_mut());
+                    LineTo(hdc, sw.right - 1, sw.top + 1);
+                }
+                SelectObject(hdc, onb);
+                SelectObject(hdc, ogp);
+                DeleteObject(gp as HGDIOBJ);
+                // text (vertically centred in the item rect)
+                let old_font = if !b.font.is_null() {
+                    SelectObject(hdc, b.font as HGDIOBJ)
+                } else {
+                    0 as HGDIOBJ
+                };
+                SetBkMode(hdc, TRANSPARENT as i32);
+                SetTextColor(hdc, if selected { 0xFFFFFF } else { 0 });
+                let tw = wide(&text);
+                let mut trc = RECT { left: sw.right + 6, top: rc.top, right: (rc.right - 4).max(sw.right + 6), bottom: rc.bottom };
+                DrawTextW(hdc, tw.as_ptr(), tw.len() as i32 - 1, &mut trc, 0x00000004 | 0x00000020 | 0x00008000 | 0x00000800);
+                // DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX
+                if !old_font.is_null() {
+                    SelectObject(hdc, old_font);
+                }
+                return true;
+            }
+            if dis.CtlType == ODT_BUTTON && (id == OPT_INSP_UP || id == OPT_INSP_DOWN) {
+                let disabled = (dis.itemState & ODS_DISABLED) != 0;
+                let pressed = (dis.itemState & ODS_SELECTED) != 0;
+                let bgc = if pressed { GetSysColor(COLOR_BTNFACE) } else { GetSysColor(COLOR_BTNFACE) };
+                let brush = CreateSolidBrush(bgc);
+                let mut r2 = *rc;
+                FillRect(hdc, &mut r2, brush);
+                DeleteObject(brush as HGDIOBJ);
+                let cx = (rc.left + rc.right) / 2;
+                let cy = (rc.top + rc.bottom) / 2;
+                let inset = 3;
+                let circ = CreateSolidBrush(if disabled { crate::hexview::rgb(170, 170, 170) } else { crate::hexview::rgb(46, 160, 67) });
+                let ocirc = SelectObject(hdc, circ as HGDIOBJ);
+                Ellipse(hdc, rc.left + inset, rc.top + inset, rc.right - inset, rc.bottom - inset);
+                SelectObject(hdc, ocirc);
+                DeleteObject(circ as HGDIOBJ);
+                let wb = CreateSolidBrush(0xFFFFFF);
+                let owb = SelectObject(hdc, wb as HGDIOBJ);
+                let w = (((rc.right - rc.left) as f32) * 0.28) as i32;
+                let hh = (((rc.bottom - rc.top) as f32) * 0.22) as i32;
+                let tri = if id == OPT_INSP_UP {
+                    [
+                        POINT { x: cx - w, y: cy + hh },
+                        POINT { x: cx + w, y: cy + hh },
+                        POINT { x: cx, y: cy - hh },
+                    ]
+                } else {
+                    [
+                        POINT { x: cx - w, y: cy - hh },
+                        POINT { x: cx + w, y: cy - hh },
+                        POINT { x: cx, y: cy + hh },
+                    ]
+                };
+                Polygon(hdc, tri.as_ptr(), 3);
+                SelectObject(hdc, owb);
+                DeleteObject(wb as HGDIOBJ);
+                return true;
+            }
+            false
+        }
+    }
+}
+
+impl OptionsState {
+    fn choose_font(&mut self, b: &Builder) {
+        unsafe {
+            let dpi = b.dpi.max(96) as i32;
+            let height_px = if self.draft.font_size >= 1.0 {
+                ((self.draft.font_size * dpi as f32 / 72.0).round() as i32).max(6)
+            } else {
+                (9 * dpi / 72).max(8)
+            };
+            let fam = if self.draft.font_family.trim().is_empty() { "Consolas".to_string() } else { self.draft.font_family.clone() };
+            let mut lf = LOGFONTW {
+                lfHeight: -height_px,
+                lfWidth: 0,
+                lfEscapement: 0,
+                lfOrientation: 0,
+                lfWeight: FW_NORMAL as i32,
+                lfItalic: 0,
+                lfUnderline: 0,
+                lfStrikeOut: 0,
+                lfCharSet: DEFAULT_CHARSET as u8,
+                lfOutPrecision: OUT_DEFAULT_PRECIS as u8,
+                lfClipPrecision: CLIP_DEFAULT_PRECIS as u8,
+                lfQuality: CLEARTYPE_QUALITY as u8,
+                lfPitchAndFamily: (FIXED_PITCH as u32 & 0xFF) as u8,
+                lfFaceName: [0u16; 32],
+            };
+            for (i, u) in fam.encode_utf16().take(31).enumerate() {
+                lf.lfFaceName[i] = u;
+            }
+            let mut cf = CHOOSEFONTW {
+                lStructSize: std::mem::size_of::<CHOOSEFONTW>() as u32,
+                hwndOwner: b.hwnd,
+                hDC: 0 as HDC,
+                lpLogFont: &mut lf,
+                iPointSize: 0,
+                Flags: 0x1041, // CF_INITTOLOGFONTSTRUCT | CF_SCREENFONTS | CF_FORCEFONTEXIST
+                rgbColors: 0,
+                lCustData: 0,
+                lpfnHook: None,
+                lpTemplateName: std::ptr::null(),
+                hInstance: 0 as HINSTANCE,
+                lpszStyle: std::ptr::null_mut(),
+                nFontType: 0,
+                ___MISSING_ALIGNMENT__: 0,
+                nSizeMin: 0,
+                nSizeMax: 0,
+            };
+            if ChooseFontW(&mut cf) != 0 {
+                let end = lf.lfFaceName.iter().position(|&c| c == 0).unwrap_or(32);
+                let name = String::from_utf16_lossy(&lf.lfFaceName[..end]);
+                if !name.trim().is_empty() {
+                    self.draft.font_family = name;
+                }
+                if cf.iPointSize > 0 {
+                    self.draft.font_size = cf.iPointSize as f32 / 10.0;
+                }
+                self.draft.font_path.clear();
+                set_text(b.get(OPT_FONT_PATH), "");
+                let desc = self.font_desc();
+                set_text(b.get(OPT_FONTLABEL), &desc);
+                self.push_preview(b);
+            }
+        }
+    }
+}
+
+struct RenameState {
+    text: String,
+}
+
+impl DialogHandler for RenameState {
     fn command(&mut self, b: &Builder, id: i32, _c: u32) -> Option<i32> {
         if id == IDOK {
-            let d = &mut self.draft;
-            d.ask_on_size_change = is_checked(b.get(100));
-            d.hex_upper = is_checked(b.get(101));
-            d.create_backup = is_checked(b.get(102));
-            d.adapt_width = is_checked(b.get(110));
-            d.show_inspector = is_checked(b.get(111));
-            d.show_results = is_checked(b.get(112));
-            if let Ok(n) = text_of(b.get(113)).trim().parse::<usize>() {
-                if (1..=4096).contains(&n) { d.bytes_per_row = n; }
-            }
-            let groups = [1usize, 2, 4, 8, 16];
-            d.byte_group = groups.get(combo_sel(b.get(114)).max(0) as usize).copied().unwrap_or(1);
-            d.visible_columns = match combo_sel(b.get(115)) { 1 => crate::settings::VisibleColumns::HexOnly, 2 => crate::settings::VisibleColumns::TextOnly, _ => crate::settings::VisibleColumns::Both };
-            d.offset_base = match combo_sel(b.get(116)) { 1 => hhd_core::document::OffsetBase::Decimal, 2 => hhd_core::document::OffsetBase::Octal, _ => hhd_core::document::OffsetBase::Hex };
-            let cs_labels: Vec<&str> = hhd_core::encoding::TextCharset::ALL.iter().map(|c| c.label()).collect();
-            if let Some(cs) = hhd_core::encoding::TextCharset::ALL.get(combo_sel(b.get(117)).max(0) as usize) {
-                d.charset = *cs;
-            }
-            let _ = cs_labels;
-            d.endian = if combo_sel(b.get(120)) == 1 { hhd_core::inspector::Endian::Big } else { hhd_core::inspector::Endian::Little };
-            d.hex_basis = is_checked(b.get(121));
+            self.text = text_of(b.get(10));
             Some(IDOK)
         } else {
             None
@@ -1131,45 +1916,192 @@ impl DialogHandler for OptionsState {
     }
 }
 
+fn rename_dialog(parent: HWND, initial: &str) -> Option<String> {
+    let st = RenameState { text: initial.to_string() };
+    let init = initial.to_string();
+    let (st, res) = run(parent, "Rename data type", 300, 126, st, move |b: &Builder, _s: &mut RenameState| {
+        b.label("Display name:", 12, 10, 200, 18);
+        let e = b.edit(10, &init, 12, 32, 276, 22);
+        unsafe {
+            SendMessageW(e, EM_SETSEL, 0, -1);
+            SetFocus(e);
+        }
+        b.def_button(IDOK, "OK", 124, 86, 76, 26);
+        b.button(IDCANCEL, "Cancel", 208, 86, 76, 26);
+    });
+    if res != IDOK {
+        return None;
+    }
+    Some(st.text)
+}
+
 pub fn options_dialog(parent: HWND, draft: &crate::settings::Settings) -> Option<crate::settings::Settings> {
-    use crate::settings::VisibleColumns;
     use hhd_core::document::OffsetBase;
+    use hhd_core::encoding::TextCharset;
+    ensure_preview_class();
+    let labels = crate::inspector_type_labels();
+    let mut insp_work: Vec<String> = draft
+        .inspector_order
+        .iter()
+        .filter(|l| labels.contains(l))
+        .cloned()
+        .collect();
+    for l in &labels {
+        if !insp_work.contains(l) {
+            insp_work.push(l.clone());
+        }
+    }
+    let st = OptionsState {
+        draft: draft.clone(),
+        page: 0,
+        fmt_element: 0,
+        insp_work,
+        insp_sel: None,
+        preview_hwnd: 0 as HWND,
+    };
     let d = draft.clone();
-    let st = OptionsState { draft: d.clone() };
-    let bpr = d.bytes_per_row.to_string();
-    let group_sel = [1usize, 2, 4, 8, 16].iter().position(|&x| x == d.byte_group).unwrap_or(0) as i32;
-    let vis_sel = match d.visible_columns { VisibleColumns::Both => 0, VisibleColumns::HexOnly => 1, VisibleColumns::TextOnly => 2 };
-    let base_sel = match d.offset_base { OffsetBase::Hex => 0, OffsetBase::Decimal => 1, OffsetBase::Octal => 2 };
-    let cs_sel = hhd_core::encoding::TextCharset::ALL.iter().position(|c| *c == d.charset).unwrap_or(0) as i32;
-    let cs_labels: Vec<&str> = hhd_core::encoding::TextCharset::ALL.iter().map(|c| c.label()).collect();
-    let cs_refs: Vec<&str> = cs_labels.clone();
-    let (st, res) = run(parent, "Options", 536, 430, st, move |b: &Builder, _s: &mut OptionsState| {
-        b.groupbox("General", 12, 8, 512, 92);
-        b.checkbox(100, "Ask before file-size changes", 24, 30, 400, 20, d.ask_on_size_change);
-        b.checkbox(101, "Uppercase hex digits", 24, 54, 400, 20, d.hex_upper);
-        b.checkbox(102, "Create backup (.bak) before saving", 24, 78, 400, 20, d.create_backup);
-        b.groupbox("View", 12, 108, 512, 128);
-        b.checkbox(110, "Adapt to window width", 24, 130, 240, 20, d.adapt_width);
-        b.checkbox(111, "Show Data inspector", 24, 154, 240, 20, d.show_inspector);
-        b.checkbox(112, "Show Results pane (checksums / search)", 24, 178, 248, 20, d.show_results);
-        b.label("Bytes per row:", 280, 132, 90, 18);
-        b.edit(113, &bpr, 374, 130, 70, 22);
-        b.label("Byte group size:", 280, 158, 110, 18);
-        b.combo(114, &["1", "2", "4", "8", "16"], group_sel, 392, 156, 60, 22);
-        b.label("Visible columns:", 280, 184, 108, 18);
-        b.combo(115, &["Hex and text", "Hex only", "Text only"], vis_sel, 392, 182, 130, 22);
-        b.label("Offset base:", 24, 206, 90, 18);
-        b.combo(116, &["Hexadecimal", "Decimal", "Octal"], base_sel, 116, 204, 140, 22);
-        b.label("Text encoding:", 280, 210, 108, 18);
-        b.combo(117, &cs_refs, cs_sel, 392, 208, 130, 22);
-        b.groupbox("Data inspector", 12, 244, 512, 72);
-        b.label("Default byte order:", 24, 268, 140, 18);
-        b.combo(120, &["Little endian", "Big endian"], if d.endian == hhd_core::inspector::Endian::Big { 1 } else { 0 }, 168, 266, 160, 22);
-        b.checkbox(121, "Hexadecimal basis (for integral numbers)", 24, 292, 400, 20, d.hex_basis);
-        b.groupbox("Export", 12, 324, 512, 52);
-        b.label("Export bytes-per-line settings are kept in hhd.jsonc (egui frontend).", 24, 344, 480, 18);
-        b.def_button(IDOK, "OK", 360, 392, 76, 26);
-        b.button(IDCANCEL, "Cancel", 444, 392, 76, 26);
+    let theme_sel = ["default", "light", "dark"].iter().position(|t| *t == d.theme).unwrap_or(0) as i32;
+    let vis_sel = match d.visible_columns {
+        crate::settings::VisibleColumns::Both => 0,
+        crate::settings::VisibleColumns::HexOnly => 1,
+        crate::settings::VisibleColumns::TextOnly => 2,
+    };
+    let base_sel = match d.offset_base {
+        OffsetBase::Hex => 0,
+        OffsetBase::Decimal => 1,
+        OffsetBase::Octal => 2,
+    };
+    let enc_sel = TextCharset::ALL.iter().position(|c| *c == d.charset).unwrap_or(0) as i32;
+    let group_sel = [1usize, 2, 4, 8, 16].iter().position(|&x| x == d.byte_group).unwrap_or(0);
+    let cfg_sel = match d.config_mode.as_str() {
+        "preserve_readonly" => 1,
+        "reset" => 2,
+        _ => 0,
+    };
+    let cs_labels: Vec<&str> = TextCharset::ALL.iter().map(|c| c.label()).collect();
+    let mut fg_items: Vec<&str> = COLOR_PALETTE.iter().map(|(n, _)| *n).collect();
+    fg_items.push("Custom...");
+    let mut bg_items: Vec<&str> = vec!["Window Background"];
+    bg_items.extend(COLOR_PALETTE.iter().map(|(n, _)| *n));
+    bg_items.push("Custom...");
+    let bpr_text = d.bytes_per_row.to_string();
+    let src_bytes_text = d.export_src_bytes.to_string();
+    let src_chars_text = d.export_src_chars.to_string();
+    let srec_text = d.export_srecord_bpl.to_string();
+    let intel_text = d.export_intel_bpl.to_string();
+    let font_path_text = d.font_path.clone();
+    let font_desc = {
+        let fam = if d.font_family.trim().is_empty() { "Consolas".to_string() } else { d.font_family.clone() };
+        let pt = if d.font_size >= 1.0 { d.font_size.round() as i32 } else { 9 };
+        format!("{fam}, {pt}pt")
+    };
+    let (st, res) = run(parent, "Options", 560, 580, st, move |b: &Builder, s: &mut OptionsState| {
+        b.tab_control(OPT_TAB, &["General", "Format", "View", "Data inspector", "Export"], 12, 8, 536, 32);
+        // ---- General ----
+        b.groupbox_id(150, "Integration into Explorer context-menu", 12, 48, 536, 84);
+        b.checkbox(OPT_EXPL_OPEN, "Open with HHD", 24, 68, 220, 20, d.explorer_open);
+        b.checkbox(OPT_EXPL_RO, "Open with HHD (readonly)", 290, 68, 230, 20, d.explorer_readonly);
+        b.button(OPT_CUSTOMIZE, "Customize Explorer context-menu", 24, 94, 512, 24);
+        b.groupbox_id(151, "Misc", 12, 140, 536, 118);
+        b.label_id(155, "Theme:", 24, 158, 120, 18);
+        b.combo(OPT_THEME, &["Default", "Light", "Dark"], theme_sel, 24, 178, 512, 24);
+        b.checkbox(OPT_MAX, "Open first editor window maximized", 24, 208, 360, 20, d.open_maximized);
+        b.checkbox(OPT_PARALLEL, "Runnable in parallel (multiple instances)", 24, 230, 420, 20, d.parallel_instances);
+        b.groupbox_id(152, "Security", 12, 266, 536, 62);
+        b.checkbox(OPT_BACKUP, "Create backups (BAK files)", 24, 284, 340, 20, d.create_backup);
+        b.checkbox(OPT_DISKRO, "Open disks as readonly by default", 24, 306, 360, 20, d.open_disks_readonly);
+        b.groupbox_id(153, "Notifications", 12, 336, 536, 104);
+        b.checkbox(OPT_WARNDISK, "Warning when opening a disk with write access", 24, 356, 460, 18, d.warn_disk_write);
+        b.checkbox(OPT_ASKSIZE, "Confirm file size changes", 24, 376, 300, 18, d.ask_on_size_change);
+        b.checkbox(OPT_NOTCLIP, "Notify when text copied to clipboard was filtered", 24, 396, 480, 18, d.notify_clipboard_filtered);
+        b.checkbox(OPT_NOTTEXT, "Notify when characters of a text selection were filtered", 24, 416, 500, 18, d.notify_text_filtered);
+        b.groupbox_id(154, "Configuration changes (after quitting)", 12, 448, 536, 82);
+        b.radio(OPT_CFG0, "Preserve", 24, 468, 200, 20, true, cfg_sel == 0);
+        b.radio(OPT_CFG0 + 1, "Preserve, then make configuration readonly", 24, 488, 420, 20, false, cfg_sel == 1);
+        b.radio(OPT_CFG0 + 2, "Discard (= configuration is readonly)", 24, 508, 420, 20, false, cfg_sel == 2);
+        // ---- Format ----
+        b.label_id(230, "Element:", 12, 48, 120, 18);
+        let elem = b.listbox(OPT_ELEM, 12, 68, 170, 104);
+        unsafe {
+            for it in ["Offsets and header", "Hex & text", "Hex (odd columns)", "Modified data", "Selection"] {
+                let wbuf = wide(it);
+                SendMessageW(elem, LB_ADDSTRING, 0, wbuf.as_ptr() as isize);
+            }
+            SendMessageW(elem, LB_SETCURSEL, 0, 0);
+        }
+        b.label_id(231, "Foreground color:", 196, 48, 160, 18);
+        b.owner_combo(OPT_FG, &fg_items, 0, 196, 68, 200, 24);
+        b.label_id(232, "Background color:", 196, 100, 160, 18);
+        b.owner_combo(OPT_BG, &bg_items, 0, 196, 120, 200, 24);
+        b.groupbox_id(233, "Text attributes", 412, 48, 136, 104);
+        b.checkbox(OPT_BOLD, "Bold", 424, 68, 110, 20, false);
+        b.checkbox(OPT_ITALIC, "Italic", 424, 90, 110, 20, false);
+        b.checkbox(OPT_UNDER, "Underlined", 424, 112, 120, 20, false);
+        let prev = b.create("HHDFmtPreview", "", 0, 12, 188, 536, 124, OPT_PREVIEW);
+        s.preview_hwnd = prev;
+        b.groupbox_id(234, "Font", 12, 324, 536, 108);
+        let fl = b.create("STATIC", &font_desc, 0x00000001, 12, 348, 536, 20, OPT_FONTLABEL); // SS_CENTER
+        let _ = fl;
+        b.button(OPT_FONT_CHOOSE, "Choose...", 232, 376, 96, 26);
+        b.label_id(235, "Font file:", 24, 412, 80, 20);
+        b.edit(OPT_FONT_PATH, &font_path_text, 110, 410, 330, 22);
+        b.button(OPT_FONT_PATH_BTN, "...", 448, 410, 36, 22);
+        // ---- View ----
+        b.groupbox_id(350, "Layout", 12, 48, 536, 176);
+        b.checkbox(OPT_ADAPT, "Fit to window width", 24, 68, 220, 20, d.adapt_width);
+        b.checkbox(OPT_SHOWINSP, "Show Data inspector", 260, 68, 200, 20, d.show_inspector);
+        b.checkbox(OPT_SHOWRES, "Show Results pane", 24, 92, 220, 20, d.show_results);
+        b.label_id(351, "Bytes per row:", 24, 122, 120, 18);
+        b.combo_edit(OPT_BPR, &bpr_text, 24, 142, 180, 24);
+        b.label_id(352, "Visible columns:", 230, 122, 140, 18);
+        b.combo(OPT_VISCOL, &["Hex and text", "Hex only", "Text only"], vis_sel, 230, 142, 180, 24);
+        b.groupbox_id(353, "Byte group size", 424, 84, 124, 126);
+        for i in 0..5 {
+            let vals = ["1 byte", "2 bytes", "4 bytes", "8 bytes", "16 bytes"];
+            b.radio(OPT_GROUP0 + i as i32, vals[i], 438, 106 + i as i32 * 22, 100, 20, i == 0, group_sel == i);
+        }
+        b.groupbox_id(354, "Text encoding", 12, 236, 264, 118);
+        for i in 0..4 {
+            b.radio(OPT_ENC0 + i as i32, cs_labels[i], 24, 258 + i as i32 * 22, 220, 20, i == 0, enc_sel == i as i32);
+        }
+        b.groupbox_id(355, "Offset base", 288, 236, 260, 118);
+        for (i, lab) in ["hexadecimal (16)", "decimal (10)", "octal (8)"].iter().enumerate() {
+            b.radio(OPT_BASE0 + i as i32, lab, 300, 258 + i as i32 * 22, 220, 20, i == 0, base_sel == i);
+        }
+        b.groupbox_id(356, "Hexadecimal numbers capitalization", 12, 366, 536, 64);
+        b.radio(OPT_CASE0, "Upper case (ABCDEF)", 24, 388, 240, 20, true, d.hex_upper);
+        b.radio(OPT_CASE0 + 1, "Lower case (abcdef)", 290, 388, 240, 20, false, !d.hex_upper);
+        // ---- Data inspector ----
+        b.groupbox_id(410, "Available data types", 12, 48, 536, 340);
+        let lv = b.listview(OPT_INSP_LIST, 24, 68, 440, 260);
+        unsafe {
+            // LVM_SETEXTENDEDLISTVIEWSTYLE (0x1036), mask = LVS_EX_CHECKBOXES
+            // (0x4) | LVS_EX_FULLROWSELECT (0x20), set both bits.
+            SendMessageW(lv, 0x1036, 0x24, 0x24);
+        }
+        crate::lv_set_columns(lv, &[("Type", b.s(210)), ("Display name", b.s(220))]);
+        b.create("BUTTON", "", 0x0000000B | WS_TABSTOP, 496, 86, 36, 36, OPT_INSP_UP);
+        b.create("BUTTON", "", 0x0000000B | WS_TABSTOP, 496, 130, 36, 36, OPT_INSP_DOWN);
+        b.button(OPT_INSP_RENAME, "Rename...", 340, 338, 88, 26);
+        b.button(OPT_INSP_RESET, "Reset", 438, 338, 90, 26);
+        // ---- Export ----
+        b.groupbox_id(501, "Source code", 12, 48, 536, 150);
+        b.label_id(502, "Bytes per line:", 24, 70, 200, 18);
+        b.edit(OPT_SRC_BYTES, &src_bytes_text, 24, 92, 300, 24);
+        b.label_id(507, "Characters per line:", 24, 126, 200, 18);
+        b.edit(OPT_SRC_CHARS, &src_chars_text, 24, 148, 300, 24);
+        b.groupbox_id(508, "Line break determined by", 340, 62, 196, 120);
+        b.radio(OPT_SRC_RAD_BYTES, "Bytes per line", 352, 86, 170, 20, true, !d.export_src_chars_mode);
+        b.radio(OPT_SRC_RAD_CHARS, "Characters per line", 352, 110, 180, 20, false, d.export_src_chars_mode);
+        b.groupbox_id(509, "Motorola S-Record", 12, 206, 536, 86);
+        b.label_id(511, "Bytes per line:", 24, 228, 200, 18);
+        b.edit(OPT_SREC, &srec_text, 24, 250, 300, 24);
+        b.groupbox_id(512, "Intel Hex", 12, 302, 536, 86);
+        b.label_id(513, "Bytes per line:", 24, 324, 200, 18);
+        b.edit(OPT_INTEL, &intel_text, 24, 346, 300, 24);
+        // ---- buttons ----
+        b.def_button(IDOK, "OK", 352, 534, 76, 26);
+        b.button(IDCANCEL, "Cancel", 436, 534, 76, 26);
     });
     if res != IDOK {
         return None;
@@ -1221,5 +2153,224 @@ pub fn about_dialog(parent: HWND) {
         b.label("Frontend: raw Windows API (windows-sys), no toolkit.", 16, 126, 348, 18);
         b.def_button(IDOK, "OK", 288, 152, 76, 26);
     });
+}
+
+
+// -- Format preview pane ------------------------------------------------------
+//
+// Static sample dump painted with the draft format settings (HxD
+// Options > Format preview). State is heap-boxed in the window
+// userdata; updates arrive via WM_PREVIEW_UPDATE (lParam = boxed
+// PreviewState). Fonts are created per update and deleted with the
+// previous state.
+
+pub const WM_PREVIEW_UPDATE: u32 = 0x801E;
+
+pub struct PreviewState {
+    pub draft: crate::settings::Settings,
+    pub dpi: u32,
+    fonts: [HFONT; 4], // offset, data, odd, modified
+}
+
+impl PreviewState {
+    pub fn new(draft: crate::settings::Settings, dpi: u32) -> Self {
+        let family = if draft.font_family.trim().is_empty() { "Consolas".to_string() } else { draft.font_family.clone() };
+        let height_px = if draft.font_size >= 1.0 {
+            ((draft.font_size * dpi.max(96) as f32 / 72.0).round() as i32).max(6)
+        } else {
+            (9 * dpi.max(96) as i32 / 72).max(8)
+        };
+        let fonts = [
+            create_hex_font(&family, height_px, draft.fmt_offset_bold, draft.fmt_offset_italic, draft.fmt_offset_underline),
+            create_hex_font(&family, height_px, draft.fmt_data_bold, draft.fmt_data_italic, draft.fmt_data_underline),
+            create_hex_font(&family, height_px, draft.fmt_data_odd_bold, draft.fmt_data_odd_italic, draft.fmt_data_odd_underline),
+            create_hex_font(&family, height_px, draft.fmt_modified_bold, draft.fmt_modified_italic, draft.fmt_modified_underline),
+        ];
+        Self { draft, dpi, fonts }
+    }
+}
+
+impl Drop for PreviewState {
+    fn drop(&mut self) {
+        unsafe {
+            for f in self.fonts {
+                if !f.is_null() {
+                    DeleteObject(f as HGDIOBJ);
+                }
+            }
+        }
+    }
+}
+
+fn rgba_of(c: [u8; 4]) -> u32 {
+    crate::hexview::rgb(c[0] as u32, c[1] as u32, c[2] as u32)
+}
+
+fn preview_paint(hwnd: HWND, hdc: HDC) {
+    unsafe {
+        let st_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PreviewState;
+        if st_ptr.is_null() {
+            return;
+        }
+        let st = &*st_ptr;
+        let d = &st.draft;
+        let mut rc = std::mem::zeroed::<RECT>();
+        GetClientRect(hwnd, &mut rc);
+        let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+        // white background
+        let wb = GetStockObject(WHITE_BRUSH);
+        let mut brc = rc;
+        FillRect(hdc, &mut brc, wb as HBRUSH);
+        // metrics from the data font
+        let old = SelectObject(hdc, st.fonts[1] as HGDIOBJ);
+        let mut tm = std::mem::zeroed::<TEXTMETRICW>();
+        GetTextMetricsW(hdc, &mut tm);
+        let cw = (tm.tmAveCharWidth.max(1)) as i32;
+        let rh = ((tm.tmHeight as i32) + (tm.tmExternalLeading as i32) + 2).max(10);
+        SelectObject(hdc, old);
+        SetBkMode(hdc, TRANSPARENT as i32);
+        let col_offset = rgba_of(d.fmt_offset_fg);
+        let col_data = rgba_of(d.fmt_data_fg);
+        let col_odd = rgba_of(d.fmt_data_odd_fg);
+        let col_mod = rgba_of(d.fmt_modified_fg);
+        let col_sel_bg = rgba_of(d.fmt_sel_bg);
+        let col_sel_fg = rgba_of(d.fmt_sel_fg);
+        let bg_sel_idle = crate::hexview::rgb(190, 210, 240);
+        let bg_of = |c: [u8; 4]| if c[3] > 0 { Some(rgba_of(c)) } else { None };
+        let x0 = cw;
+        let hex_x = x0 + 10 * cw;
+        let text_x = hex_x + 8 * 3 * cw + cw;
+        let draw = |x: i32, y: i32, txt: &str, color: u32, font: HFONT| {
+            if x > w {
+                return;
+            }
+            if !font.is_null() {
+                let _ = SelectObject(hdc, font as HGDIOBJ);
+            }
+            SetTextColor(hdc, color);
+            let wbuf: Vec<u16> = txt.encode_utf16().collect();
+            TextOutW(hdc, x, y, wbuf.as_ptr(), wbuf.len() as i32);
+        };
+        let fill = |x: i32, y: i32, fw: i32, fh: i32, color: u32| {
+            let b = CreateSolidBrush(color);
+            let mut r2 = RECT { left: x, top: y, right: x + fw, bottom: y + fh };
+            FillRect(hdc, &mut r2, b);
+            DeleteObject(b as HGDIOBJ);
+        };
+        // header
+        if let Some(bg) = bg_of(d.fmt_offset_bg) {
+            fill(0, 0, w, rh, bg);
+        }
+        draw(x0, 2, "offset(h)", col_offset, st.fonts[0]);
+        for c in 0..8 {
+            draw(hex_x + (c * 3) as i32 * cw, 2, &format!("{c:02X}"), col_offset, st.fonts[0]);
+        }
+        draw(text_x, 2, "Decoded text", col_offset, st.fonts[0]);
+        const SAMPLE: [[u8; 8]; 5] = [
+            [0x44, 0x61, 0x74, 0x61, 0, 0, 0, 0],
+            [0x4D, 0x6F, 0x64, 0x69, 0x66, 0x69, 0x65, 0x64],
+            [0x20, 0x64, 0x61, 0x74, 0x61, 0, 0, 0],
+            [0x53, 0x65, 0x6C, 0x65, 0x63, 0x74, 0x69, 0x6F],
+            [0x6E, 0, 0, 0, 0, 0, 0, 0],
+        ];
+        const OFFS: [&str; 5] = ["00000000", "00000008", "00000010", "00000018", "00000020"];
+        for r in 0..5 {
+            let y = rh * (r as i32 + 1) + 2;
+            if y > h {
+                break;
+            }
+            let is_sel = r >= 3;
+            let is_mod = r == 1 || r == 2;
+            if let Some(bg) = bg_of(d.fmt_offset_bg) {
+                fill(0, y, hex_x, rh, bg);
+            }
+            draw(x0, y, OFFS[r], col_offset, st.fonts[0]);
+            for c in 0..8usize {
+                let b = SAMPLE[r][c];
+                let (fg, font, bgc) = if is_sel {
+                    (col_sel_fg, st.fonts[1], Some(col_sel_bg))
+                } else if is_mod {
+                    (col_mod, st.fonts[3], bg_of(d.fmt_modified_bg))
+                } else if c % 2 == 1 {
+                    (col_odd, st.fonts[2], bg_of(d.fmt_data_odd_bg))
+                } else {
+                    (col_data, st.fonts[1], bg_of(d.fmt_data_bg))
+                };
+                let cxp = hex_x + (c * 3) as i32 * cw;
+                if let Some(bg) = bgc {
+                    fill(cxp, y, cw * 2, rh, bg);
+                }
+                draw(cxp, y, &format!("{b:02X}"), fg, font);
+                // decoded-text cell
+                let txp = text_x + c as i32 * cw;
+                let ch = hhd_core::encoding::display_char(b, d.charset);
+                if is_sel {
+                    fill(txp, y, cw, rh, bg_sel_idle);
+                    draw(txp, y, &ch.to_string(), col_data, st.fonts[1]);
+                } else {
+                    if let Some(bg) = bgc {
+                        if !is_mod {
+                            // data/odd element bg also under text
+                        }
+                        fill(txp, y, cw, rh, bg);
+                    }
+                    draw(txp, y, &ch.to_string(), fg, font);
+                }
+            }
+        }
+        let _ = (w, h);
+    }
+}
+
+unsafe extern "system" fn preview_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_PAINT => {
+                let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                preview_paint(hwnd, hdc);
+                EndPaint(hwnd, &mut ps);
+                0
+            }
+            WM_ERASEBKGND => 1,
+            WM_PREVIEW_UPDATE => {
+                // Delete previous state (frees its fonts), store new.
+                let old_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PreviewState;
+                if !old_ptr.is_null() {
+                    drop(Box::from_raw(old_ptr));
+                }
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, lp);
+                InvalidateRect(hwnd, std::ptr::null(), 1);
+                0
+            }
+            WM_NCDESTROY => {
+                let old_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PreviewState;
+                if !old_ptr.is_null() {
+                    drop(Box::from_raw(old_ptr));
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+pub fn ensure_preview_class() {
+    unsafe {
+        let wc = WNDCLASSW {
+            style: 0x0003,
+            lpfnWndProc: Some(preview_wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: GetModuleHandleW(std::ptr::null()),
+            hIcon: 0 as HICON,
+            hCursor: 0 as HCURSOR,
+            hbrBackground: GetStockObject(WHITE_BRUSH) as HBRUSH,
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: pcw("HHDFmtPreview"),
+        };
+        RegisterClassW(&wc);
+    }
 }
 

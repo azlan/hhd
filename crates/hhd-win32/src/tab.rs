@@ -27,6 +27,8 @@ pub struct Tab {
     pub bookmarks: [Option<Offset>; 10],
     pub title_override: Option<String>,
     pub editor_focused: bool,
+    /// Opened read-only (via --readonly): saves go through Save As.
+    pub readonly: bool,
 }
 
 impl Tab {
@@ -46,19 +48,26 @@ impl Tab {
             bookmarks: [None; 10],
             title_override: None,
             editor_focused: true,
+            readonly: false,
         }
     }
 
     pub fn title(&self) -> String {
-        if let Some(t) = &self.title_override {
-            return t.clone();
-        }
-        match self.doc.path() {
-            Some(p) => p
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Untitled".into()),
-            None => "Untitled".into(),
+        let base = if let Some(t) = &self.title_override {
+            t.clone()
+        } else {
+            match self.doc.path() {
+                Some(p) => p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Untitled".into()),
+                None => "Untitled".into(),
+            }
+        };
+        if self.readonly {
+            format!("{base} (read-only)")
+        } else {
+            base
         }
     }
 

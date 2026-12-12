@@ -180,8 +180,11 @@ pub fn word_range_at(tab: &Tab, off: u64, charset: hhd_core::encoding::TextChars
     (start, end)
 }
 
-fn text_out(hdc: HDC, x: i32, y: i32, s: &str, color: u32) {
+fn text_out(hdc: HDC, x: i32, y: i32, s: &str, color: u32, font: HFONT) {
     unsafe {
+        if !font.is_null() {
+            SelectObject(hdc, font as HGDIOBJ);
+        }
         SetTextColor(hdc, color);
         let w: Vec<u16> = s.encode_utf16().collect();
         TextOutW(hdc, x, y, w.as_ptr(), w.len() as i32);
@@ -227,7 +230,7 @@ fn caret_bar(hdc: HDC, x: i32, y: i32, h: i32) {
 }
 
 /// Paint the hex view into `hdc` (already the target DC).
-pub fn paint(app: &App, hdc: HDC, client_w: i32, client_h: i32) {
+pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
     unsafe {
         SetBkMode(hdc, TRANSPARENT as i32);
         if !app.hex_font.is_null() {
@@ -242,8 +245,26 @@ pub fn paint(app: &App, hdc: HDC, client_w: i32, client_h: i32) {
         let show_text = app.show_text();
         let group = app.byte_group.max(1);
 
+        // Format-page colours/fonts (HxD Options > Format).
+        let rgba = |c: [u8; 4]| rgb(c[0] as u32, c[1] as u32, c[2] as u32);
+        let col_offset = rgba(app.fmt_offset_fg);
+        let col_data = rgba(app.fmt_data_fg);
+        let col_odd = rgba(app.fmt_data_odd_fg);
+        let col_modified = rgba(app.fmt_modified_fg);
+        let col_sel_bg = rgba(app.fmt_sel_bg);
+        let col_sel_fg = rgba(app.fmt_sel_fg);
+        let bg_of = |c: [u8; 4]| if c[3] > 0 { Some(rgba(c)) } else { None };
+        let bg_offset = bg_of(app.fmt_offset_bg);
+        let bg_data = bg_of(app.fmt_data_bg);
+        let bg_odd = bg_of(app.fmt_data_odd_bg);
+        let bg_modified = bg_of(app.fmt_modified_bg);
+        let f_offset = app.font_for(app.fmt_offset_bold, app.fmt_offset_italic, app.fmt_offset_underline);
+        let f_data = app.font_for(app.fmt_data_bold, app.fmt_data_italic, app.fmt_data_underline);
+        let f_odd = app.font_for(app.fmt_data_odd_bold, app.fmt_data_odd_italic, app.fmt_data_odd_underline);
+        let f_mod = app.font_for(app.fmt_modified_bold, app.fmt_modified_italic, app.fmt_modified_underline);
+
         let Some(tab) = app.active_tab() else {
-            text_out(hdc, client_w / 2 - cw * 8, client_h / 2, "No document open", rgb(128, 128, 128));
+            text_out(hdc, client_w / 2 - cw * 8, client_h / 2, "No document open", rgb(128, 128, 128), app.hex_font);
             return;
         };
         let doc_len = tab.doc.len();
@@ -253,7 +274,10 @@ pub fn paint(app: &App, hdc: HDC, client_w: i32, client_h: i32) {
         let caret_visible = focused && app.caret_blink_on;
 
         // header
-        text_out(hdc, g.offset_x, 2, &format!("Offset({})", app.offset_letter()), COL_OFFSET);
+        if let Some(bg) = bg_offset {
+            fill_rect(hdc, 0, 0, client_w, row_h, bg);
+        }
+        text_out(hdc, g.offset_x, 2, &format!("Offset({})", app.offset_letter()), col_offset, f_offset);
         if show_hex {
             for c in 0..bpr {
                 if c % group != 0 {
@@ -264,13 +288,13 @@ pub fn paint(app: &App, hdc: HDC, client_w: i32, client_h: i32) {
                     continue;
                 }
                 let s = if app.hex_upper { format!("{c:02X}") } else { format!("{c:02x}") };
-                text_out(hdc, x, 2, &s, COL_OFFSET);
+                text_out(hdc, x, 2, &s, col_offset, f_offset);
             }
         }
         if show_text {
             let x = g.text_x - hs as i32 * cw;
             if x < client_w {
-                text_out(hdc, x, 2, "Decoded text", COL_OFFSET);
+                text_out(hdc, x, 2, "Decoded text", col_offset, f_offset);
             }
         }
         // header rule
@@ -322,7 +346,10 @@ pub fn paint(app: &App, hdc: HDC, client_w: i32, client_h: i32) {
                     OffsetBase::Decimal => format!("{row_off:0digits$}"),
                     OffsetBase::Octal => format!("{row_off:0digits$o}"),
                 };
-                text_out(hdc, g.offset_x, y + 2, &off_text, COL_OFFSET);
+                if let Some(bg) = bg_offset {
+                    fill_rect(hdc, 0, y, g.hex_x, row_h, bg);
+                }
+                text_out(hdc, g.offset_x, y + 2, &off_text, col_offset, f_offset);
             }
             for c in 0..bpr {
                 let idx = (r as usize * bpr + c) as usize;
@@ -331,10 +358,30 @@ pub fn paint(app: &App, hdc: HDC, client_w: i32, client_h: i32) {
                 let cell_x = g.hex_x + (col_char_start(c, group) - hs_chars) * cw;
                 let text_x = g.text_x + (c as i32 - hs as i32) * cw;
                 let selected = selection.map(|(s, e)| off >= s && off < e).unwrap_or(false);
+                // per-element background (under the selection colours)
+                if !selected {
+                    if let Some(info0) = info {
+                        let cell_bg = if info0.modified {
+                            bg_modified
+                        } else if c % 2 == 1 {
+                            bg_odd
+                        } else {
+                            bg_data
+                        };
+                        if let Some(bg) = cell_bg {
+                            if show_hex && cell_x < client_w {
+                                fill_rect(hdc, cell_x, y, cw * 2, row_h, bg);
+                            }
+                            if show_text && text_x < client_w {
+                                fill_rect(hdc, text_x, y, cw, row_h, bg);
+                            }
+                        }
+                    }
+                }
                 if selected {
                     let (hex_col, text_col) = match tab.column {
-                        Column::Hex => (COL_SEL_BG, COL_SEL_IDLE),
-                        Column::Text => (COL_SEL_IDLE, COL_SEL_BG),
+                        Column::Hex => (col_sel_bg, COL_SEL_IDLE),
+                        Column::Text => (COL_SEL_IDLE, col_sel_bg),
                     };
                     if show_hex && cell_x < client_w {
                         fill_rect(hdc, cell_x, y, cw * 2, row_h, hex_col);
@@ -344,14 +391,14 @@ pub fn paint(app: &App, hdc: HDC, client_w: i32, client_h: i32) {
                     }
                 }
                 let Some(info) = info else { continue };
-                let text_color = if info.modified {
-                    COL_MODIFIED
+                let (text_color, cell_font) = if info.modified {
+                    (col_modified, f_mod)
                 } else if info.undefined {
-                    COL_UNDEFINED
+                    (COL_UNDEFINED, f_data)
                 } else if c % 2 == 1 {
-                    COL_ODD
+                    (col_odd, f_odd)
                 } else {
-                    COL_DATA
+                    (col_data, f_data)
                 };
                 if show_hex && cell_x < client_w && cell_x > -cw * 4 {
                     let hex_str = if info.undefined {
@@ -361,20 +408,20 @@ pub fn paint(app: &App, hdc: HDC, client_w: i32, client_h: i32) {
                     } else {
                         format!("{:02x}", info.value)
                     };
-                    let col = if selected && tab.column == Column::Hex { COL_SEL_FG } else { text_color };
-                    text_out(hdc, cell_x, y + 2, &hex_str, col);
+                    let col = if selected && tab.column == Column::Hex { col_sel_fg } else { text_color };
+                    text_out(hdc, cell_x, y + 2, &hex_str, col, cell_font);
                 }
                 if show_text && text_x < client_w {
                     let ch = if info.undefined { '?' } else { display_char(info.value, app.charset) };
-                    let tcol_base = if info.modified {
-                        COL_MODIFIED
+                    let (tcol_base, text_font) = if info.modified {
+                        (col_modified, f_mod)
                     } else if info.undefined {
-                        COL_UNDEFINED
+                        (COL_UNDEFINED, f_data)
                     } else {
-                        COL_DATA
+                        (col_data, f_data)
                     };
-                    let col = if selected && tab.column == Column::Text { COL_SEL_FG } else { tcol_base };
-                    text_out(hdc, text_x, y + 2, &ch.to_string(), col);
+                    let col = if selected && tab.column == Column::Text { col_sel_fg } else { tcol_base };
+                    text_out(hdc, text_x, y + 2, &ch.to_string(), col, text_font);
                 }
                 if off == tab.caret {
                     caret_hex = Some((cell_x, y));

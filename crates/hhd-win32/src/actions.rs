@@ -147,7 +147,7 @@ pub fn clipboard_has_text(owner: HWND) -> bool {
 
 // -- file dialogs --------------------------------------------------------------
 
-fn open_filename(parent: HWND, title: &str, filter: &str, multi: bool) -> Option<Vec<PathBuf>> {
+pub(crate) fn open_filename(parent: HWND, title: &str, filter: &str, multi: bool) -> Option<Vec<PathBuf>> {
     unsafe {
         let mut buf = vec![0u16; 32768];
         let f = wide(filter);
@@ -333,7 +333,7 @@ impl App {
     pub fn save_active(&mut self, parent: HWND) -> bool {
         let do_backup = self.create_backup;
         let Some(tab) = self.active_tab_mut() else { return false };
-        if tab.doc.path().is_none() {
+        if tab.doc.path().is_none() || tab.readonly {
             return self.save_as_active(parent);
         }
         if do_backup {
@@ -675,7 +675,7 @@ impl App {
         let warn_nul = !as_hex_dump && tab.column == Column::Text && data.contains(&0) && text.contains('\0');
         let clip_text = if warn_nul { text.replace('\0', "\u{FFFD}") } else { text };
         set_clipboard_text(parent, &clip_text);
-        if warn_nul {
+        if warn_nul && self.notify_clipboard_filtered {
             info_box(
                 parent,
                 "HHD Hex Editor",
@@ -1567,11 +1567,11 @@ impl App {
         let result = (|| -> Result<(), String> {
             let mut f = std::fs::File::create(&path).map_err(|e| e.to_string())?;
             match kind {
-                "intel" => export_intel_hex(&tab.doc, s, l, 0, 32, &mut f).map_err(|e| e.to_string()),
-                "srecord" => export_srecord(&tab.doc, s, l, 0, 32, &mut f).map_err(|e| e.to_string()),
+                "intel" => export_intel_hex(&tab.doc, s, l, 0, self.export_intel_bpl, &mut f).map_err(|e| e.to_string()),
+                "srecord" => export_srecord(&tab.doc, s, l, 0, self.export_srecord_bpl, &mut f).map_err(|e| e.to_string()),
                 _ => {
                     let name = tab.doc.path().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "data".into());
-                    export_c_array(&tab.doc, s, l, &name, 16, &mut f).map_err(|e| e.to_string())
+                    export_c_array(&tab.doc, s, l, &name, src_bytes_per_line(self.export_src_chars_mode, self.export_src_chars, self.export_src_bytes), &mut f).map_err(|e| e.to_string())
                 }
             }
         })();
@@ -1860,6 +1860,60 @@ impl App {
 }
 
 // -- helpers -----------------------------------------------------------------------------------
+
+/// Bytes per line for C-array export from the Export options:
+/// either the explicit byte count, or derived from a
+/// characters-per-line budget ("0xXX, " = 6 chars per byte).
+pub fn src_bytes_per_line(chars_mode: bool, chars: usize, bytes: usize) -> usize {
+    if chars_mode {
+        (chars / 6).max(1)
+    } else {
+        bytes.max(1)
+    }
+}
+
+/// Write/remove the Explorer shell verbs (HxD Options > General
+/// "Open with HHD"[/readonly]) under the current user.
+pub fn apply_explorer_integration(open: bool, readonly: bool) {
+    unsafe {
+        use windows_sys::Win32::System::Registry::*;
+        let exe = std::env::current_exe().unwrap_or_default();
+        let exe_s = exe.display().to_string();
+        let set_verb = |suffix: &str, label: &str, cmd: &str| {
+            let key_path = format!(r"Software\Classes\*\shell\{}", suffix);
+            let kp = wide(&key_path);
+            let mut hkey: HKEY = std::ptr::null_mut();
+            if RegCreateKeyW(HKEY_CURRENT_USER, kp.as_ptr(), &mut hkey) != ERROR_SUCCESS {
+                return;
+            }
+            let lw = wide(label);
+            RegSetValueExW(hkey, std::ptr::null(), 0, REG_SZ, lw.as_ptr() as *const u8, (lw.len() * 2) as u32);
+            let cw = wide("command");
+            let mut hcmd: HKEY = std::ptr::null_mut();
+            if RegCreateKeyW(hkey, cw.as_ptr(), &mut hcmd) == ERROR_SUCCESS {
+                let vw = wide(cmd);
+                RegSetValueExW(hcmd, std::ptr::null(), 0, REG_SZ, vw.as_ptr() as *const u8, (vw.len() * 2) as u32);
+                RegCloseKey(hcmd);
+            }
+            RegCloseKey(hkey);
+        };
+        let del_verb = |suffix: &str| {
+            let key_path = format!(r"Software\Classes\*\shell\{}", suffix);
+            let kp = wide(&key_path);
+            RegDeleteTreeW(HKEY_CURRENT_USER, kp.as_ptr());
+        };
+        if open {
+            set_verb("HHD.Win32.Open", "Open with HHD", &format!("\"{}\" \"%1\"", exe_s));
+        } else {
+            del_verb("HHD.Win32.Open");
+        }
+        if readonly {
+            set_verb("HHD.Win32.OpenReadonly", "Open with HHD (readonly)", &format!("\"{}\" --readonly \"%1\"", exe_s));
+        } else {
+            del_verb("HHD.Win32.OpenReadonly");
+        }
+    }
+}
 
 pub fn backup_file(path: &Path) {
     let mut bak = path.as_os_str().to_os_string();
