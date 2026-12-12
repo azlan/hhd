@@ -1955,9 +1955,13 @@ impl App {
                 self.focus_hex(main);
             }
             IDC_BPR_COMBO => {
-                if code == 1 || code == 5 {
-                    // CBN_SELCHANGE / CBN_EDITCHANGE
-                    let t = dialogs::text_of(ctrl);
+                // CBN_SELCHANGE(1) / CBN_EDITCHANGE(5) / CBN_SELENDOK(9);
+                // editable combos report list selection via SELENDOK.
+                if code == 1 || code == 5 || code == 9 {
+                    // List selection: read item text (edit text may lag
+                    // at SELENDOK time); typed entries use edit text.
+                    let sel = dialogs::combo_sel(ctrl);
+                    let t = if sel >= 0 { dialogs::combo_item_text(ctrl, sel) } else { dialogs::text_of(ctrl) };
                     if let Ok(n) = t.trim().parse::<usize>() {
                         if (1..=4096).contains(&n) {
                             self.bytes_per_row = n;
@@ -1971,7 +1975,7 @@ impl App {
                 }
             }
             IDC_CHARSET_COMBO => {
-                if code == 1 {
+                if code == 1 || code == 9 {
                     let sel = dialogs::combo_sel(ctrl);
                     if let Some(cs) = hhd_core::encoding::TextCharset::ALL.get(sel.max(0) as usize) {
                         self.charset = *cs;
@@ -1981,7 +1985,7 @@ impl App {
                 }
             }
             IDC_BASE_COMBO => {
-                if code == 1 {
+                if code == 1 || code == 9 {
                     self.offset_base = match dialogs::combo_sel(ctrl) {
                         1 => hhd_core::document::OffsetBase::Decimal,
                         2 => hhd_core::document::OffsetBase::Octal,

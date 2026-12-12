@@ -60,6 +60,22 @@ pub fn set_text(hwnd: HWND, s: &str) {
     }
 }
 
+pub fn combo_item_text(hwnd: HWND, idx: i32) -> String {
+    // CB_GETLBTEXTLEN = 0x149, CB_GETLBTEXT = 0x148
+    unsafe {
+        let len = SendMessageW(hwnd, 0x149, idx as usize, 0);
+        if len < 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        let n = SendMessageW(hwnd, 0x148, idx as usize, buf.as_mut_ptr() as isize);
+        if n < 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..n as usize])
+    }
+}
+
 pub fn combo_sel(hwnd: HWND) -> i32 {
     unsafe { SendMessageW(hwnd, CB_GETCURSEL, 0, 0) as i32 }
 }
