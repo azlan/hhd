@@ -7,6 +7,8 @@
 //! toolkit (`ui.rs`) mirroring the egui frontend's menus,
 //! dialogs and editing model. See README.md in this crate.
 
+#![recursion_limit = "256"]
+
 mod ui;
 
 use std::fs::File;
@@ -60,6 +62,7 @@ struct WSettings {
     bytes_per_row: usize,
     charset: TextCharset,
     show_inspector: bool,
+    show_results: bool,
     adapt_width: bool,
     visible_columns: VisibleColumns,
     byte_group: usize,
@@ -69,9 +72,33 @@ struct WSettings {
     export_srecord_bpl: usize,
     create_backup: bool,
     open_maximized: bool,
-    window_width: u32,
-    window_height: u32,
+    window_x: i32,
+    window_y: i32,
+    window_w: u32,
+    window_h: u32,
     window_maximized: bool,
+    endian: Endian,
+    hex_basis: bool,
+    inspector_w: i32,
+    results_h: i32,
+    find_text: String,
+    replace_text: String,
+    find_tab: usize,
+    find_case_insensitive: bool,
+    find_direction: usize,
+    find_utf16: bool,
+    find_int_text: String,
+    find_int_bits: u32,
+    find_endian: Endian,
+    find_float_text: String,
+    find_float_kind: hhd_core::search::FloatKind,
+    replace_prompt: bool,
+    warn_disk_write: bool,
+    open_disks_readonly: bool,
+    notify_clipboard_filtered: bool,
+    notify_text_filtered: bool,
+    explorer_open: bool,
+    explorer_readonly: bool,
     parallel_instances: bool,
     config_mode: String,
     theme: String,
@@ -84,10 +111,22 @@ struct WSettings {
     fmt_modified_fg: [u8; 4],
     fmt_sel_bg: [u8; 4],
     fmt_sel_fg: [u8; 4],
+    fmt_offset_bg: [u8; 4],
+    fmt_data_bg: [u8; 4],
+    fmt_data_odd_bg: [u8; 4],
+    fmt_modified_bg: [u8; 4],
     fmt_offset_bold: bool,
     fmt_data_bold: bool,
     fmt_data_odd_bold: bool,
     fmt_modified_bold: bool,
+    fmt_offset_italic: bool,
+    fmt_data_italic: bool,
+    fmt_data_odd_italic: bool,
+    fmt_modified_italic: bool,
+    fmt_offset_underline: bool,
+    fmt_data_underline: bool,
+    fmt_data_odd_underline: bool,
+    fmt_modified_underline: bool,
     inspector_hidden: Vec<String>,
     inspector_order: Vec<String>,
     inspector_renames: Vec<(String, String)>,
@@ -104,6 +143,7 @@ impl Default for WSettings {
             bytes_per_row: 16,
             charset: TextCharset::WindowsAnsi,
             show_inspector: true,
+            show_results: true,
             adapt_width: false,
             visible_columns: VisibleColumns::Both,
             byte_group: 1,
@@ -113,9 +153,33 @@ impl Default for WSettings {
             export_srecord_bpl: 32,
             create_backup: true,
             open_maximized: false,
-            window_width: 1100,
-            window_height: 650,
+            window_x: 0,
+            window_y: 0,
+            window_w: 1100,
+            window_h: 650,
             window_maximized: false,
+            endian: Endian::Little,
+            hex_basis: false,
+            inspector_w: 280,
+            results_h: 150,
+            find_text: String::new(),
+            replace_text: String::new(),
+            find_tab: 0,
+            find_case_insensitive: true,
+            find_direction: 1,
+            find_utf16: false,
+            find_int_text: String::new(),
+            find_int_bits: 0,
+            find_endian: Endian::Little,
+            find_float_text: String::new(),
+            find_float_kind: hhd_core::search::FloatKind::F32,
+            replace_prompt: false,
+            warn_disk_write: true,
+            open_disks_readonly: true,
+            notify_clipboard_filtered: true,
+            notify_text_filtered: true,
+            explorer_open: false,
+            explorer_readonly: false,
             parallel_instances: false,
             config_mode: "preserve".to_string(),
             theme: "default".to_string(),
@@ -128,10 +192,22 @@ impl Default for WSettings {
             fmt_modified_fg: [200, 0, 0, 255],
             fmt_sel_bg: [66, 140, 255, 255],
             fmt_sel_fg: [255, 255, 255, 255],
+            fmt_offset_bg: [0, 0, 0, 0],
+            fmt_data_bg: [0, 0, 0, 0],
+            fmt_data_odd_bg: [0, 0, 0, 0],
+            fmt_modified_bg: [0, 0, 0, 0],
             fmt_offset_bold: false,
             fmt_data_bold: false,
             fmt_data_odd_bold: false,
             fmt_modified_bold: false,
+            fmt_offset_italic: false,
+            fmt_data_italic: false,
+            fmt_data_odd_italic: false,
+            fmt_modified_italic: false,
+            fmt_offset_underline: false,
+            fmt_data_underline: false,
+            fmt_data_odd_underline: false,
+            fmt_modified_underline: false,
             inspector_hidden: Vec::new(),
             inspector_order: Vec::new(),
             inspector_renames: Vec::new(),
@@ -228,19 +304,68 @@ fn load_settings() -> WSettings {
     if let Some(b) = get("open_maximized").and_then(|x| x.as_bool()) {
         s.open_maximized = b;
     }
-    if let Some(n) = get("window_width").and_then(|x| x.as_u64()) {
+    // Canon keys (hhd-win32); legacy window_width/height accepted.
+    if let Some(n) = get("window_w").and_then(|x| x.as_u64()).or_else(|| get("window_width").and_then(|x| x.as_u64())) {
         if (200..=10000).contains(&n) {
-            s.window_width = n as u32;
+            s.window_w = n as u32;
         }
     }
-    if let Some(n) = get("window_height").and_then(|x| x.as_u64()) {
+    if let Some(n) = get("window_h").and_then(|x| x.as_u64()).or_else(|| get("window_height").and_then(|x| x.as_u64())) {
         if (200..=10000).contains(&n) {
-            s.window_height = n as u32;
+            s.window_h = n as u32;
         }
+    }
+    if let Some(n) = get("window_x").and_then(|x| x.as_i64()) {
+        s.window_x = n.clamp(-20000, 20000) as i32;
+    }
+    if let Some(n) = get("window_y").and_then(|x| x.as_i64()) {
+        s.window_y = n.clamp(-20000, 20000) as i32;
     }
     if let Some(b) = get("window_maximized").and_then(|x| x.as_bool()) {
         s.window_maximized = b;
     }
+    if let Some(b) = get("show_results").and_then(|x| x.as_bool()) {
+        s.show_results = b;
+    }
+    if let Some(t) = get("inspector_endian").and_then(|x| x.as_str()) {
+        s.endian = if t == "big" { Endian::Big } else { Endian::Little };
+    }
+    if let Some(b) = get("hex_basis").and_then(|x| x.as_bool()) {
+        s.hex_basis = b;
+    }
+    if let Some(n) = get("inspector_w").and_then(|x| x.as_i64()) {
+        s.inspector_w = n.clamp(120, 2000) as i32;
+    }
+    if let Some(n) = get("results_h").and_then(|x| x.as_i64()) {
+        s.results_h = n.clamp(60, 1200) as i32;
+    }
+    if let Some(t) = get("find_text").and_then(|x| x.as_str()) { s.find_text = t.to_string(); }
+    if let Some(t) = get("replace_text").and_then(|x| x.as_str()) { s.replace_text = t.to_string(); }
+    if let Some(n) = get("find_tab").and_then(|x| x.as_u64()) { s.find_tab = (n as usize).min(3); }
+    if let Some(b) = get("find_case_insensitive").and_then(|x| x.as_bool()) { s.find_case_insensitive = b; }
+    if let Some(n) = get("find_direction").and_then(|x| x.as_u64()) { s.find_direction = (n as usize).min(2); }
+    if let Some(b) = get("find_utf16").and_then(|x| x.as_bool()) { s.find_utf16 = b; }
+    if let Some(t) = get("find_int_text").and_then(|x| x.as_str()) { s.find_int_text = t.to_string(); }
+    if let Some(n) = get("find_int_bits").and_then(|x| x.as_u64()) { s.find_int_bits = n as u32; }
+    if let Some(t) = get("find_endian").and_then(|x| x.as_str()) {
+        s.find_endian = if t == "big" { Endian::Big } else { Endian::Little };
+    }
+    if let Some(t) = get("find_float_text").and_then(|x| x.as_str()) { s.find_float_text = t.to_string(); }
+    if let Some(t) = get("find_float_kind").and_then(|x| x.as_str()) {
+        s.find_float_kind = match t {
+            "real48" => hhd_core::search::FloatKind::Real48,
+            "f64" => hhd_core::search::FloatKind::F64,
+            "f80" => hhd_core::search::FloatKind::Float80,
+            _ => hhd_core::search::FloatKind::F32,
+        };
+    }
+    if let Some(b) = get("replace_prompt").and_then(|x| x.as_bool()) { s.replace_prompt = b; }
+    if let Some(b) = get("warn_disk_write").and_then(|x| x.as_bool()) { s.warn_disk_write = b; }
+    if let Some(b) = get("open_disks_readonly").and_then(|x| x.as_bool()) { s.open_disks_readonly = b; }
+    if let Some(b) = get("notify_clipboard_filtered").and_then(|x| x.as_bool()) { s.notify_clipboard_filtered = b; }
+    if let Some(b) = get("notify_text_filtered").and_then(|x| x.as_bool()) { s.notify_text_filtered = b; }
+    if let Some(b) = get("explorer_open").and_then(|x| x.as_bool()) { s.explorer_open = b; }
+    if let Some(b) = get("explorer_readonly").and_then(|x| x.as_bool()) { s.explorer_readonly = b; }
     if let Some(b) = get("parallel_instances").and_then(|x| x.as_bool()) {
         s.parallel_instances = b;
     }
@@ -295,6 +420,18 @@ fn load_settings() -> WSettings {
     if let Some(b) = get("fmt_modified_bold").and_then(|x| x.as_bool()) {
         s.fmt_modified_bold = b;
     }
+    col("fmt_offset_bg", &mut s.fmt_offset_bg);
+    col("fmt_data_bg", &mut s.fmt_data_bg);
+    col("fmt_data_odd_bg", &mut s.fmt_data_odd_bg);
+    col("fmt_modified_bg", &mut s.fmt_modified_bg);
+    if let Some(b) = get("fmt_offset_italic").and_then(|x| x.as_bool()) { s.fmt_offset_italic = b; }
+    if let Some(b) = get("fmt_data_italic").and_then(|x| x.as_bool()) { s.fmt_data_italic = b; }
+    if let Some(b) = get("fmt_data_odd_italic").and_then(|x| x.as_bool()) { s.fmt_data_odd_italic = b; }
+    if let Some(b) = get("fmt_modified_italic").and_then(|x| x.as_bool()) { s.fmt_modified_italic = b; }
+    if let Some(b) = get("fmt_offset_underline").and_then(|x| x.as_bool()) { s.fmt_offset_underline = b; }
+    if let Some(b) = get("fmt_data_underline").and_then(|x| x.as_bool()) { s.fmt_data_underline = b; }
+    if let Some(b) = get("fmt_data_odd_underline").and_then(|x| x.as_bool()) { s.fmt_data_odd_underline = b; }
+    if let Some(b) = get("fmt_modified_underline").and_then(|x| x.as_bool()) { s.fmt_modified_underline = b; }
     let strs = |k: &str, dst: &mut Vec<String>| {
         if let Some(arr) = get(k).and_then(|x| x.as_array()) {
             *dst = arr
@@ -368,9 +505,39 @@ fn save_settings(s: &WSettings) {
         "export_srecord_bytes_per_line": s.export_srecord_bpl,
         "create_backups": s.create_backup,
         "open_maximized": s.open_maximized,
-        "window_width": s.window_width,
-        "window_height": s.window_height,
+        "window_x": s.window_x,
+        "window_y": s.window_y,
+        "window_w": s.window_w,
+        "window_h": s.window_h,
         "window_maximized": s.window_maximized,
+        "show_results": s.show_results,
+        "inspector_endian": match s.endian { Endian::Little => "little", Endian::Big => "big" },
+        "hex_basis": s.hex_basis,
+        "inspector_w": s.inspector_w,
+        "results_h": s.results_h,
+        "find_text": s.find_text,
+        "replace_text": s.replace_text,
+        "find_tab": s.find_tab,
+        "find_case_insensitive": s.find_case_insensitive,
+        "find_direction": s.find_direction,
+        "find_utf16": s.find_utf16,
+        "find_int_text": s.find_int_text,
+        "find_int_bits": s.find_int_bits,
+        "find_endian": match s.find_endian { Endian::Little => "little", Endian::Big => "big" },
+        "find_float_text": s.find_float_text,
+        "find_float_kind": match s.find_float_kind {
+            hhd_core::search::FloatKind::F32 => "f32",
+            hhd_core::search::FloatKind::Real48 => "real48",
+            hhd_core::search::FloatKind::F64 => "f64",
+            hhd_core::search::FloatKind::Float80 => "f80",
+        },
+        "replace_prompt": s.replace_prompt,
+        "warn_disk_write": s.warn_disk_write,
+        "open_disks_readonly": s.open_disks_readonly,
+        "notify_clipboard_filtered": s.notify_clipboard_filtered,
+        "notify_text_filtered": s.notify_text_filtered,
+        "explorer_open": s.explorer_open,
+        "explorer_readonly": s.explorer_readonly,
         "parallel_instances": s.parallel_instances,
         "config_mode": s.config_mode,
         "theme": s.theme,
@@ -387,6 +554,18 @@ fn save_settings(s: &WSettings) {
         "fmt_data_bold": s.fmt_data_bold,
         "fmt_data_odd_bold": s.fmt_data_odd_bold,
         "fmt_modified_bold": s.fmt_modified_bold,
+        "fmt_offset_bg": s.fmt_offset_bg,
+        "fmt_data_bg": s.fmt_data_bg,
+        "fmt_data_odd_bg": s.fmt_data_odd_bg,
+        "fmt_modified_bg": s.fmt_modified_bg,
+        "fmt_offset_italic": s.fmt_offset_italic,
+        "fmt_data_italic": s.fmt_data_italic,
+        "fmt_data_odd_italic": s.fmt_data_odd_italic,
+        "fmt_modified_italic": s.fmt_modified_italic,
+        "fmt_offset_underline": s.fmt_offset_underline,
+        "fmt_data_underline": s.fmt_data_underline,
+        "fmt_data_odd_underline": s.fmt_data_odd_underline,
+        "fmt_modified_underline": s.fmt_modified_underline,
         "inspector_hidden": s.inspector_hidden,
         "inspector_order": s.inspector_order,
         "inspector_renames": s.inspector_renames.iter().cloned().collect::<std::collections::HashMap<_, _>>(),
@@ -1300,9 +1479,6 @@ enum Dialog {
     Warning {
         text: String,
     },
-    Checksums {
-        scroll: f64,
-    },
     Statistics {
         scroll: f64,
     },
@@ -1978,7 +2154,7 @@ impl App {
         let Some(prepared) = prepared else { return };
         let (clip, warn_nul, n) = prepared;
         self.set_clipboard(qh, clip);
-        if warn_nul {
+        if warn_nul && self.settings.notify_clipboard_filtered {
             self.dialog = Some(Dialog::Warning {
                 text: "The text copied to the clipboard was filtered. It contained null \
                  characters (00h), which are interpreted in Windows' clipboard as \
@@ -2424,7 +2600,40 @@ impl App {
         self.dirty = true;
     }
 
+    /// Persist find/replace dialog state into settings (canon:
+    /// hhd-win32 keeps these across restarts).
+    fn sync_find_to_settings(&mut self) {
+        let f = &self.find;
+        let st = &mut self.settings;
+        st.find_text = match f.tab {
+            FindTab::Hex => f.hex.clone(),
+            _ => f.text.clone(),
+        };
+        st.replace_text = f.replace_text.clone();
+        st.find_tab = match f.tab {
+            FindTab::Text => 0,
+            FindTab::Hex => 1,
+            FindTab::Integer => 2,
+            FindTab::Float => 3,
+        };
+        st.find_case_insensitive = f.case_insensitive;
+        st.find_direction = match f.direction {
+            FindDir::All => 0,
+            FindDir::Forward => 1,
+            FindDir::Backward => 2,
+        };
+        st.find_utf16 = f.utf16le;
+        st.find_int_text = f.int_text.clone();
+        st.find_int_bits = f.int_bits.unwrap_or(0);
+        st.find_endian = f.endian;
+        st.find_float_text = f.float_text.clone();
+        st.find_float_kind = f.float_kind;
+        st.replace_prompt = f.prompt_on_replace;
+        save_settings(&self.settings);
+    }
+
     fn do_find_next(&mut self, forward: bool) {
+        self.sync_find_to_settings();
         if let Err(e) = self.build_find_patterns(&self.find.clone()) {
             self.set_find_status(e);
             return;
@@ -2444,6 +2653,7 @@ impl App {
 
     /// Find honoring the dialog's direction radios (F3).
     fn do_find_direction(&mut self) {
+        self.sync_find_to_settings();
         if let Err(e) = self.build_find_patterns(&self.find.clone()) {
             self.set_find_status(e);
             return;
@@ -2475,6 +2685,7 @@ impl App {
     }
 
     fn do_find_all(&mut self) {
+        self.sync_find_to_settings();
         let pats = match self.build_find_patterns(&self.find.clone()) {
             Ok(p) => p,
             Err(e) => {
@@ -2499,6 +2710,8 @@ impl App {
         self.search_scroll = 0.0;
         self.search_dock_open = true;
         self.search_dock_tab = 1;
+        self.settings.show_results = true;
+        save_settings(&self.settings);
         if let Some(&(h, l)) = hits.last() {
             self.select_range(h, l as u64);
         }
@@ -2595,6 +2808,7 @@ impl App {
     }
 
     fn do_replace_next(&mut self, prompt: bool) {
+        self.sync_find_to_settings();
         let Some((off, len)) = self.find_next_match(true) else {
             let disp = Self::find_display_text(&self.find);
             self.set_find_status(format!("Can't find \"{disp}\""));
@@ -2652,6 +2866,7 @@ impl App {
     }
 
     fn do_replace_all(&mut self) {
+        self.sync_find_to_settings();
         let pats = match self.build_find_patterns(&self.find.clone()) {
             Ok(p) => p,
             Err(e) => {
@@ -3086,10 +3301,8 @@ impl App {
             Action::FindNext => self.do_find_next(true),
             Action::FindPrev => self.do_find_next(false),
             Action::Checksums => {
-                if self.checksum_results.is_empty() && self.checksum_rx.is_none() {
-                    self.spawn_checksums();
-                }
-                self.dialog = Some(Dialog::Checksums { scroll: 0.0 });
+                // Canon: Analysis > Checksums only shows the pane.
+                self.toggle_results_pane(0, true);
             }
             Action::Statistics => {
                 if self.stats_freq.is_none() && self.stats_rx.is_none() {
@@ -3347,11 +3560,10 @@ impl App {
                     save_settings(&self.settings);
                     self.dirty = true;
                 }
-                s if s == KEY_c => self.actions.push(Action::Checksums),
+                s if s == KEY_c => self.toggle_results_pane(0, false),
                 s if s == KEY_o => self.actions.push(Action::Options),
                 s if s == KEY_s => {
-                    self.search_dock_open = !self.search_dock_open;
-                    self.dirty = true;
+                    self.toggle_results_pane(1, false);
                 }
                 _ => {}
             }
@@ -4483,7 +4695,8 @@ impl App {
                     }),
                     MenuItem::sep(),
                     MenuItem::action("Refresh", "F5"),
-                    MenuItem::check("Search results", self.search_dock_open),
+                    MenuItem::check("Checksums", self.search_dock_open && self.search_dock_tab == 0),
+                    MenuItem::check("Search results", self.search_dock_open && self.search_dock_tab == 1),
                 ],
             },
             MenuDef {
@@ -4538,9 +4751,12 @@ impl App {
                 self.dirty = true;
                 return;
             }
+            ["View", "Checksums"] => {
+                self.toggle_results_pane(0, false);
+                return;
+            }
             ["View", "Search results"] => {
-                self.search_dock_open = !self.search_dock_open;
-                self.dirty = true;
+                self.toggle_results_pane(1, false);
                 return;
             }
             ["View", "Bytes per row", v] => {
@@ -4896,6 +5112,7 @@ impl App {
             ui.fill(sr, ui.st.palette.border);
             if let Some(nx) = ui.v_splitter("insp_splitter", sr) {
                 self.inspector.width = (w - nx).clamp(180.0, 650.0);
+                self.settings.inspector_w = self.inspector.width as i32;
                 self.dirty = true;
             }
             let ir = Rect::new(split_x + 3.0, main_y, insp_w - 3.0, main_h);
@@ -4912,6 +5129,7 @@ impl App {
             ui.fill(sr, ui.st.palette.border);
             if let Some(ny) = ui.h_splitter("search_splitter", sr) {
                 self.search_dock_h = (h - status_h - ny).clamp(90.0, (h * 0.6).max(120.0));
+                self.settings.results_h = self.search_dock_h as i32;
                 self.dirty = true;
             }
             let dock = Rect::new(0.0, dy, w, dock_h);
@@ -5313,7 +5531,6 @@ impl App {
 
     fn dialog_wheel(&mut self, steps: i64) {
         match self.dialog.as_mut() {
-            Some(Dialog::Checksums { scroll, .. })
             | Some(Dialog::Statistics { scroll, .. })
             | Some(Dialog::Concat { scroll, .. })
             | Some(Dialog::Options { scroll, .. }) => {
@@ -5397,6 +5614,24 @@ impl App {
         self.dirty = true;
     }
 
+    /// Results-pane toggle (canon): View/Ctrl+Alt entries hide the
+    /// pane when its tab is already showing; Analysis > Checksums
+    /// (show_only) only shows. Persists `show_results`.
+    fn toggle_results_pane(&mut self, tab: usize, show_only: bool) {
+        if !show_only && self.search_dock_open && self.search_dock_tab == tab {
+            self.search_dock_open = false;
+        } else {
+            self.search_dock_open = true;
+            self.search_dock_tab = tab;
+            if tab == 0 && self.checksum_results.is_empty() && self.checksum_rx.is_none() {
+                self.spawn_checksums();
+            }
+        }
+        self.settings.show_results = self.search_dock_open;
+        save_settings(&self.settings);
+        self.dirty = true;
+    }
+
     fn draw_search_dock(&mut self, ui: &mut Ui, rect: Rect) {
         ui.fill(rect, ui.st.palette.panel);
         ui.register_scroll("search_dock", rect);
@@ -5424,6 +5659,8 @@ impl App {
         }
         if ui.button("dock_close_x", Rect::new(rect.right() - 30.0, hy, 24.0, 22.0), "x", true) {
             self.search_dock_open = false;
+            self.settings.show_results = false;
+            save_settings(&self.settings);
             self.dirty = true;
         }
         let by = hy + 28.0;
@@ -5612,11 +5849,13 @@ impl App {
         let le_r = Rect::new(rect.right() - 86.0, ctrl_y + 4.0, 40.0, 20.0);
         if ui.button("insp_le", le_r, "LE", true) {
             self.inspector.endian = Endian::Little;
+            self.settings.endian = Endian::Little;
             self.dirty = true;
         }
         let be_r = Rect::new(rect.right() - 44.0, ctrl_y + 4.0, 40.0, 20.0);
         if ui.button("insp_be", be_r, "BE", true) {
             self.inspector.endian = Endian::Big;
+            self.settings.endian = Endian::Big;
             self.dirty = true;
         }
         let cur = if self.inspector.endian == Endian::Little { le_r } else { be_r };
@@ -5625,6 +5864,7 @@ impl App {
         let mut hex_on = self.inspector.hex_basis;
         if ui.checkbox("insp_hexbasis", Rect::new(rect.x + 8.0, ctrl_y + 28.0, 200.0, 20.0), "Hex basis", &mut hex_on) {
             self.inspector.hex_basis = hex_on;
+            self.settings.hex_basis = hex_on;
             self.dirty = true;
         }
 
@@ -6142,39 +6382,6 @@ impl App {
                     close = true;
                 }
                 if ui.take_key(ui::keys::ESCAPE) || ui.take_key(ui::keys::RETURN) {
-                    close = true;
-                }
-            }
-            Dialog::Checksums { scroll } => {
-                let (content, x_clicked) = ui.dialog(win, "Checksums", 520.0, 420.0);
-                close = x_clicked;
-                let mut y = content.y;
-                let scope_label = if self.checksum_scope.is_empty() {
-                    "Selection, or whole file if nothing is selected".to_string()
-                } else {
-                    self.checksum_scope.clone()
-                };
-                ui.text(content.x, y, &scope_label, FontKind::Sans, 12.0, ui.st.palette.text_dim);
-                y += 22.0;
-                if self.checksum_rx.is_some() {
-                    ui.text(content.x, y, "Calculating...", FontKind::Sans, 13.0, ui.st.palette.text);
-                } else if self.checksum_results.is_empty() {
-                    if ui.button("dlg_calc", Rect::new(content.x, y, 110.0, 26.0), "Calculate", true) {
-                        self.spawn_checksums();
-                    }
-                } else {
-                    let lines: Vec<String> = self
-                        .checksum_results
-                        .iter()
-                        .map(|(l, v)| format!("{l:<20} {v}"))
-                        .collect();
-                    let sub = Rect::new(content.x, y, content.w, content.bottom() - 40.0 - y);
-                    self.draw_lines_dialog(ui, sub, &lines, scroll, "checksums");
-                }
-                if ui.button("dlg_ok", Rect::new(content.right() - 78.0, content.bottom() - 34.0, 70.0, 26.0), "OK", true) {
-                    close = true;
-                }
-                if ui.take_key(ui::keys::ESCAPE) {
                     close = true;
                 }
             }
@@ -7144,35 +7351,6 @@ impl App {
         }
     }
 
-    fn draw_lines_dialog(&mut self, ui: &mut Ui, content: Rect, lines: &[String], scroll: &mut f64, id: &str) {
-        let area = Rect::new(content.x, content.y, content.w, content.h - 38.0);
-        ui.register_scroll(id, area);
-        ui.fill(area, ui.st.palette.surface);
-        ui.stroke(area, ui.st.palette.border, 1.0);
-        let row_h = 20.0;
-        let skip = (*scroll / row_h) as usize;
-        let vis = ((area.h - 8.0) / row_h).floor() as usize;
-        let mut y = area.y + 6.0;
-        for line in lines.iter().skip(skip).take(vis.max(1)) {
-            let mut shown = line.clone();
-            while ui.measure(&shown, FontKind::Mono, 12.0) > area.w - 20.0 && shown.len() > 4 {
-                shown.pop();
-            }
-            ui.text(area.x + 8.0, y, &shown, FontKind::Mono, 12.0, ui.st.palette.text);
-            y += row_h;
-        }
-        // scrollbar track/thumb
-        let total = lines.len() as f64 * row_h;
-        let frac = if total > area.h { (*scroll / total).clamp(0.0, 1.0) } else { 0.0 };
-        let thumb_h = (area.h * area.h / total.max(area.h)).clamp(20.0, area.h);
-        if total > area.h {
-            let tr = Rect::new(area.right() - 10.0, area.y, 8.0, area.h);
-            ui.fill(tr, ui.st.palette.button);
-            let th = Rect::new(tr.x, area.y + frac * (area.h - thumb_h), tr.w, thumb_h);
-            ui.fill(th, ui.st.palette.border_strong);
-        }
-    }
-
     fn draw_find_replace(
         &mut self,
         ui: &mut Ui,
@@ -7743,8 +7921,8 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
                 let maximized = states.iter().any(|s| *s == 1);
                 state.settings.window_maximized = maximized;
                 if !maximized && width > 0 && height > 0 {
-                    state.settings.window_width = width as u32;
-                    state.settings.window_height = height as u32;
+                    state.settings.window_w = width as u32;
+                    state.settings.window_h = height as u32;
                 }
             }
             _ => {}
@@ -8129,7 +8307,43 @@ fn main() {
     let qh = queue.handle();
     conn.display().get_registry(&qh, ());
 
-    let init_size = (settings.window_width.max(200), settings.window_height.max(200));
+    let init_size = ((if settings.window_w >= 200 { settings.window_w } else { 1100 }).max(200), (if settings.window_h >= 200 { settings.window_h } else { 650 }).max(200));
+    // Canon: find-dialog state, inspector prefs and Results-pane
+    // visibility/size persist across restarts (hhd-win32 settings).
+    let init_find = FindState {
+        tab: match settings.find_tab {
+            1 => FindTab::Hex,
+            2 => FindTab::Integer,
+            3 => FindTab::Float,
+            _ => FindTab::Text,
+        },
+        text: settings.find_text.clone(),
+        hex: settings.find_text.clone(),
+        int_text: settings.find_int_text.clone(),
+        float_text: settings.find_float_text.clone(),
+        float_kind: settings.find_float_kind,
+        int_bits: if settings.find_int_bits == 0 {
+            None
+        } else {
+            Some(settings.find_int_bits)
+        },
+        endian: settings.find_endian,
+        case_insensitive: settings.find_case_insensitive,
+        utf16le: settings.find_utf16,
+        direction: match settings.find_direction {
+            0 => FindDir::All,
+            2 => FindDir::Backward,
+            _ => FindDir::Forward,
+        },
+        replace_text: settings.replace_text.clone(),
+        replace_hex: String::new(),
+        prompt_on_replace: settings.replace_prompt,
+    };
+    let init_insp_endian = settings.endian;
+    let init_hex_basis = settings.hex_basis;
+    let init_insp_w = settings.inspector_w as f64;
+    let init_show_results = settings.show_results;
+    let init_results_h = settings.results_h as f64;
     let mut state = App {
         running: true,
         tabs,
@@ -8174,17 +8388,17 @@ fn main() {
         dialog: None,
         confirm_kind: None,
         inspector: InspectorState {
-            width: 330.0,
+            width: init_insp_w,
             selected: None,
-            endian: Endian::Little,
-            hex_basis: false,
+            endian: init_insp_endian,
+            hex_basis: init_hex_basis,
             scroll: 0.0,
         },
-        find: FindState::default(),
+        find: init_find,
         search_results: Vec::new(),
-        search_dock_open: false,
+        search_dock_open: init_show_results,
         search_dock_tab: 1,
-        search_dock_h: 190.0,
+        search_dock_h: init_results_h.clamp(90.0, 1200.0),
         search_selected_row: None,
         search_scroll: 0.0,
         checksum_scroll: 0.0,
