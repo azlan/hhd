@@ -1034,18 +1034,22 @@ impl App {
                 MoveWindow(self.adapt_btn, x, by, s(24), btn_h, 1);
                 x += s(26);
             }
+            // Combos ignore the requested height (comctl sizes them
+            // from the font), so position them by their measured
+            // height, centred on the toolbar button centre line.
             let combo_h = s(22);
             let cy = s(5);
+            let tb_center = by + btn_h / 2;
             if !self.bpr_combo.is_null() {
-                MoveWindow(self.bpr_combo, x, cy, s(58), combo_h, 1);
+                place_combo_centered(self.bpr_combo, x, s(58), tb_center, combo_h, cy);
                 x += s(62);
             }
             if !self.charset_combo.is_null() {
-                MoveWindow(self.charset_combo, x, cy, s(170), combo_h, 1);
+                place_combo_centered(self.charset_combo, x, s(170), tb_center, combo_h, cy);
                 x += s(174);
             }
             if !self.base_combo.is_null() {
-                MoveWindow(self.base_combo, x, cy, s(62), combo_h, 1);
+                place_combo_centered(self.base_combo, x, s(62), tb_center, combo_h, cy);
             }
 
             // results pane
@@ -1068,7 +1072,7 @@ impl App {
                 vis(self.res_scope, true);
                 if is_check {
                     if !self.res_algo.is_null() {
-                        MoveWindow(self.res_algo, s(8), row_y, s(180), s(22), 1);
+                        place_combo_centered(self.res_algo, s(8), s(180), row_y + s(12), s(22), row_y);
                     }
                     if !self.res_refresh.is_null() {
                         MoveWindow(self.res_refresh, w - s(84), row_y, s(76), s(24), 1);
@@ -1186,6 +1190,23 @@ pub fn create_child(parent: HWND, class: &str, text: &str, style: WINDOW_STYLE, 
             SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
         }
         hwnd
+    }
+}
+
+/// Position a combo so its (font-dictated) actual height is centred
+/// on `center_y`: comctl ignores the requested height, so measure
+/// the real rect after a provisional move and re-centre.
+#[cfg(windows)]
+fn place_combo_centered(hwnd: HWND, x: i32, w: i32, center_y: i32, req_h: i32, top_y: i32) {
+    unsafe {
+        if hwnd.is_null() {
+            return;
+        }
+        MoveWindow(hwnd, x, top_y, w, req_h, 1);
+        let mut r = std::mem::zeroed::<RECT>();
+        GetWindowRect(hwnd, &mut r);
+        let hh = (r.bottom - r.top).max(1);
+        MoveWindow(hwnd, x, center_y - hh / 2, w, hh, 1);
     }
 }
 
@@ -1679,17 +1700,24 @@ fn draw_toolbar_glyph(hdc: HDC, id: i32, rc: &RECT, disabled: bool, pressed: boo
                 unpen(hdc, pen, op, brush, 0 as HGDIOBJ);
             }
             IDC_ADAPT => {
+                // "Fit to width": end bars with a double-headed arrow
+                // between them (adapts the row width to the window).
                 let (pen, brush) = pen_brush(hdc, if pressed { blue } else { dark }, 2);
                 let op = SelectObject(hdc, pen as HGDIOBJ);
+                // end bars
+                MoveToEx(hdc, x - px(9.0), y - px(6.0), std::ptr::null_mut());
+                LineTo(hdc, x - px(9.0), y + px(6.0));
+                MoveToEx(hdc, x + px(9.0), y - px(6.0), std::ptr::null_mut());
+                LineTo(hdc, x + px(9.0), y + px(6.0));
+                // shaft
                 MoveToEx(hdc, x - px(9.0), y, std::ptr::null_mut());
                 LineTo(hdc, x + px(9.0), y);
-                MoveToEx(hdc, x - px(9.0), y, std::ptr::null_mut());
-                LineTo(hdc, x - px(5.0), y - px(4.0));
-                MoveToEx(hdc, x - px(9.0), y, std::ptr::null_mut());
+                // arrowheads pointing outward to the bars
+                MoveToEx(hdc, x - px(5.0), y - px(4.0), std::ptr::null_mut());
+                LineTo(hdc, x - px(9.0), y);
                 LineTo(hdc, x - px(5.0), y + px(4.0));
-                MoveToEx(hdc, x + px(9.0), y, std::ptr::null_mut());
-                LineTo(hdc, x + px(5.0), y - px(4.0));
-                MoveToEx(hdc, x + px(9.0), y, std::ptr::null_mut());
+                MoveToEx(hdc, x + px(5.0), y - px(4.0), std::ptr::null_mut());
+                LineTo(hdc, x + px(9.0), y);
                 LineTo(hdc, x + px(5.0), y + px(4.0));
                 unpen(hdc, pen, op, brush, 0 as HGDIOBJ);
             }

@@ -383,8 +383,9 @@ pub fn paint(app: &App, hdc: HDC, client_w: i32, client_h: i32) {
             }
         }
 
-        // inspector-range highlight (multi-byte types only)
-        if tab.caret < doc_len {
+        // inspector-range highlight (multi-byte types only, and only
+        // while the inspector pane is actually visible)
+        if app.show_inspector && tab.caret < doc_len {
             if let Some((hl_start, hl_len)) = app.inspector_highlight(tab) {
                 let hl_end = (hl_start + hl_len as u64).min(doc_len);
                 if hl_end > hl_start {
