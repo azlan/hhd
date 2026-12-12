@@ -577,7 +577,10 @@ impl DialogHandler for ConfirmState {
         self.dont_ask = is_checked(b.get(50));
         match id {
             IDOK => Some(IDOK),
-            _ => Some(IDCANCEL),
+            IDCANCEL => Some(IDCANCEL),
+            // e.g. the "Do not ask again" checkbox (id 50): read state
+            // above but keep the dialog open.
+            _ => None,
         }
     }
 }
