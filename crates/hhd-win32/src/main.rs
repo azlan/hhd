@@ -259,6 +259,7 @@ pub struct App {
 
     pub drag_anchor: Option<u64>,
     pub mouse_dragging: bool,
+    pub hover_btn: i32,
     pub split_drag_x: i32,
     pub split_drag_w: i32,
 }
@@ -362,6 +363,7 @@ impl App {
             results_h: saved.results_h,
             drag_anchor: None,
             mouse_dragging: false,
+            hover_btn: 0,
             split_drag_x: 0,
             split_drag_w: 0,
         };
@@ -556,8 +558,20 @@ impl App {
         }
     }
 
+    pub fn invalidate_toolbar(&self) {
+        for b in &self.tb_buttons {
+            if !b.is_null() {
+                unsafe { InvalidateRect(*b, std::ptr::null(), 0) };
+            }
+        }
+        if !self.adapt_btn.is_null() {
+            unsafe { InvalidateRect(self.adapt_btn, std::ptr::null(), 0) };
+        }
+    }
+
     pub fn after_edit(&mut self) {
         self.reset_blink();
+        self.invalidate_toolbar();
         // inspector edit buffers reset implicitly (rows recomputed)
         self.inspector_caret = self.active_tab().map(|t| t.caret);
         self.refresh_tabs();
@@ -567,6 +581,7 @@ impl App {
     }
 
     pub fn after_action(&mut self) {
+        self.invalidate_toolbar();
         self.refresh_tabs();
         self.update_status();
         self.update_hex_scrollbar();
@@ -1243,9 +1258,11 @@ fn build_children(app: &mut App, parent: HWND) {
                 uif,
             );
             app.tb_buttons.push(b);
+            subclass_toolbar_button(b);
             add_tooltip(parent, b, tip);
         }
         app.adapt_btn = create_child(parent, "BUTTON", "", 0x0000000B | WS_TABSTOP, s(10), s(3), s(24), s(26), IDC_ADAPT, 0, uif);
+        subclass_toolbar_button(app.adapt_btn);
         add_tooltip(parent, app.adapt_btn, "Adapt to window width");
         // combos
         app.bpr_combo = create_child(parent, "COMBOBOX", &app.bytes_per_row.to_string(), 0x0002 | WS_TABSTOP | WS_VSCROLL, s(300), s(5), s(58), s(22), IDC_BPR_COMBO, WS_EX_CLIENTEDGE, uif);
@@ -1567,24 +1584,47 @@ fn draw_toolbar_glyph(hdc: HDC, id: i32, rc: &RECT, disabled: bool, pressed: boo
         let y = rc.top + (rc.bottom - rc.top) / 2;
         let u = ((rc.right - rc.left) as f32 / 30.0).max(0.5);
         let px = |v: f32| -> i32 { (v * u) as i32 };
-        let dark = if disabled { 0x808080 } else { 0x000000 };
-        let blue: u32 = if disabled { 0x808080 } else { hexview::rgb(30, 90, 200) };
-        let green: u32 = if disabled { 0x808080 } else { hexview::rgb(40, 140, 60) };
+        let w1 = px(1.2).max(1);
+        let w2 = px(2.0).max(1);
+        let w3 = px(3.0).max(2);
+        let dark = if disabled { hexview::rgb(130, 130, 130) } else { hexview::rgb(35, 35, 35) };
+        let blue: u32 = if disabled { hexview::rgb(130, 130, 130) } else { hexview::rgb(30, 90, 200) };
+        let green: u32 = if disabled { hexview::rgb(130, 130, 130) } else { hexview::rgb(35, 155, 70) };
+        let gfill = |r: u32, g: u32, b: u32| -> u32 {
+            if disabled { hexview::rgb(175, 175, 175) } else { hexview::rgb(r, g, b) }
+        };
         match id {
             IDC_TB_NEW => {
-                let (pen, brush) = pen_brush(hdc, dark, 1);
+                // soft shadow
+                let sb = CreateSolidBrush(hexview::rgb(185, 185, 185));
+                let sob = SelectObject(hdc, sb as HGDIOBJ);
+                Rectangle(hdc, x - px(6.0), y - px(9.0), x + px(8.0), y + px(10.0));
+                SelectObject(hdc, sob);
+                DeleteObject(sb as HGDIOBJ);
+                // page
+                let (pen, brush) = pen_brush(hdc, dark, w1);
                 let op = SelectObject(hdc, pen as HGDIOBJ);
                 let wb = CreateSolidBrush(0xFFFFFF);
                 let ob = SelectObject(hdc, wb as HGDIOBJ);
                 Rectangle(hdc, x - px(7.0), y - px(10.0), x + px(7.0), y + px(10.0));
                 SelectObject(hdc, ob);
                 DeleteObject(wb as HGDIOBJ);
-                // fold
+                // folded corner
+                let fb = CreateSolidBrush(hexview::rgb(215, 225, 240));
+                let fob = SelectObject(hdc, fb as HGDIOBJ);
+                let fold = [
+                    POINT { x: x + px(3.0), y: y - px(10.0) },
+                    POINT { x: x + px(3.0), y: y - px(6.0) },
+                    POINT { x: x + px(7.0), y: y - px(6.0) },
+                ];
+                Polygon(hdc, fold.as_ptr(), 3);
+                SelectObject(hdc, fob);
+                DeleteObject(fb as HGDIOBJ);
                 MoveToEx(hdc, x + px(3.0), y - px(10.0), std::ptr::null_mut());
                 LineTo(hdc, x + px(3.0), y - px(6.0));
                 LineTo(hdc, x + px(7.0), y - px(6.0));
-                // blue lines
-                let p2 = CreatePen(PS_SOLID, 1, blue);
+                // text lines
+                let p2 = CreatePen(PS_SOLID, w1, blue);
                 let op2 = SelectObject(hdc, p2 as HGDIOBJ);
                 for i in 0..3 {
                     let ly = y - px(2.0) + i * px(4.0);
@@ -1595,63 +1635,110 @@ fn draw_toolbar_glyph(hdc: HDC, id: i32, rc: &RECT, disabled: bool, pressed: boo
                 DeleteObject(p2 as HGDIOBJ);
                 unpen(hdc, pen, op, brush, 0 as HGDIOBJ);
             }
-            IDC_TB_OPEN | IDC_TB_SAVEAS => {
-                // folder (open) / floppy+page (save as shares folderless)
-                if id == IDC_TB_OPEN {
-                    let (pen, brush) = pen_brush(hdc, dark, 1);
-                    let op = SelectObject(hdc, pen as HGDIOBJ);
-                    let yb = CreateSolidBrush(hexview::rgb(255, 210, 90));
-                    let ob = SelectObject(hdc, yb as HGDIOBJ);
-                    // back tab
-                    let pts = [
-                        POINT { x: x - px(11.0), y: y - px(7.0) },
-                        POINT { x: x - px(6.0), y: y - px(7.0) },
-                        POINT { x: x - px(4.0), y: y - px(4.0) },
-                        POINT { x: x + px(11.0), y: y - px(4.0) },
-                        POINT { x: x + px(11.0), y: y + px(9.0) },
-                        POINT { x: x - px(11.0), y: y + px(9.0) },
-                    ];
-                    Polygon(hdc, pts.as_ptr(), 6);
-                    SelectObject(hdc, ob);
-                    DeleteObject(yb as HGDIOBJ);
-                    unpen(hdc, pen, op, brush, 0 as HGDIOBJ);
-                } else {
-                    draw_floppy(hdc, x, y, px, dark, blue);
-                    // pencil
-                    let (pen, brush) = pen_brush(hdc, hexview::rgb(220, 160, 40), 2);
-                    let op = SelectObject(hdc, pen as HGDIOBJ);
-                    MoveToEx(hdc, x + px(6.0), y + px(9.0), std::ptr::null_mut());
-                    LineTo(hdc, x + px(12.0), y + px(2.0));
-                    unpen(hdc, pen, op, brush, 0 as HGDIOBJ);
-                }
-            }
-            IDC_TB_SAVE => draw_floppy(hdc, x, y, px, dark, blue),
-            IDC_TB_UNDO | IDC_TB_REDO => {
-                let dir = if id == IDC_TB_UNDO { -1.0 } else { 1.0 };
-                let (pen, brush) = pen_brush(hdc, blue, 2);
+            IDC_TB_OPEN => {
+                let (pen, brush) = pen_brush(hdc, dark, w1);
                 let op = SelectObject(hdc, pen as HGDIOBJ);
-                // arc (approx with chord segments)
+                // back panel with tab
+                let bb = CreateSolidBrush(gfill(242, 193, 78));
+                let obb = SelectObject(hdc, bb as HGDIOBJ);
+                let pts = [
+                    POINT { x: x - px(11.0), y: y - px(7.0) },
+                    POINT { x: x - px(6.0), y: y - px(7.0) },
+                    POINT { x: x - px(4.0), y: y - px(4.0) },
+                    POINT { x: x + px(11.0), y: y - px(4.0) },
+                    POINT { x: x + px(11.0), y: y + px(9.0) },
+                    POINT { x: x - px(11.0), y: y + px(9.0) },
+                ];
+                Polygon(hdc, pts.as_ptr(), 6);
+                SelectObject(hdc, obb);
+                DeleteObject(bb as HGDIOBJ);
+                // front panel
+                let fb = CreateSolidBrush(gfill(255, 224, 138));
+                let ofb = SelectObject(hdc, fb as HGDIOBJ);
+                Rectangle(hdc, x - px(11.0), y - px(3.0), x + px(11.0), y + px(9.0));
+                SelectObject(hdc, ofb);
+                DeleteObject(fb as HGDIOBJ);
+                unpen(hdc, pen, op, brush, 0 as HGDIOBJ);
+            }
+            IDC_TB_SAVEAS => {
+                draw_floppy(hdc, x - px(1.5), y - px(1.0), px, disabled);
+                // pencil over the bottom-right corner: yellow body,
+                // wood tip + lead, pink eraser end
+                let yellow = gfill(250, 190, 45);
+                let (pen, brush) = pen_brush(hdc, yellow, w3);
+                let op = SelectObject(hdc, pen as HGDIOBJ);
+                MoveToEx(hdc, x + px(5.0), y + px(8.0), std::ptr::null_mut());
+                LineTo(hdc, x + px(11.0), y + px(2.0));
+                SelectObject(hdc, op);
+                let ep = CreatePen(PS_SOLID, w3, gfill(238, 150, 170));
+                let oep = SelectObject(hdc, ep as HGDIOBJ);
+                MoveToEx(hdc, x + px(11.0), y + px(2.0), std::ptr::null_mut());
+                LineTo(hdc, x + px(12.5), y + px(0.5));
+                SelectObject(hdc, oep);
+                DeleteObject(ep as HGDIOBJ);
+                // wood tip
+                let tb = CreateSolidBrush(gfill(242, 205, 150));
+                let otb = SelectObject(hdc, tb as HGDIOBJ);
+                let tip = [
+                    POINT { x: x + px(5.0), y: y + px(8.0) },
+                    POINT { x: x + px(3.5), y: y + px(10.5) },
+                    POINT { x: x + px(7.5), y: y + px(10.0) },
+                ];
+                Polygon(hdc, tip.as_ptr(), 3);
+                SelectObject(hdc, otb);
+                DeleteObject(tb as HGDIOBJ);
+                // lead point
+                let lb2 = CreateSolidBrush(dark);
+                let olb = SelectObject(hdc, lb2 as HGDIOBJ);
+                let lead = [
+                    POINT { x: x + px(4.6), y: y + px(9.2) },
+                    POINT { x: x + px(3.5), y: y + px(10.5) },
+                    POINT { x: x + px(6.2), y: y + px(9.8) },
+                ];
+                Polygon(hdc, lead.as_ptr(), 3);
+                SelectObject(hdc, olb);
+                DeleteObject(lb2 as HGDIOBJ);
+                unpen(hdc, pen, op, brush, 0 as HGDIOBJ);
+            }
+            IDC_TB_SAVE => draw_floppy(hdc, x, y, px, disabled),
+            IDC_TB_UNDO | IDC_TB_REDO => {
+                // Curved arrow: tail sweeps ~200deg around to a head
+                // pointing outward at the upper corner (undo: head at
+                // upper-left pointing left; redo mirrored).
+                let undo = id == IDC_TB_UNDO;
+                let (pen, brush) = pen_brush(hdc, blue, w3);
+                let op = SelectObject(hdc, pen as HGDIOBJ);
+                let (ccx, ccy) = if undo { (x + px(1.0), y + px(1.0)) } else { (x - px(1.0), y + px(1.0)) };
+                let rad = px(8.0) as f32;
                 let mut prev: Option<(i32, i32)> = None;
-                for i in 0..=12 {
-                    let a = ((i as f32) / 12.0) * std::f32::consts::PI * 1.4;
-                    let cx = x + ((a.cos() * 8.0 * dir) as i32) * px(1.0);
-                    let cy = y + ((a.sin() * 8.0) as i32) * px(1.0) - px(2.0);
+                for i in 0..=24 {
+                    let f = i as f32 / 24.0;
+                    let th_deg = if undo { 50.0 - 196.0 * f } else { 130.0 + 196.0 * f };
+                    let th = th_deg.to_radians();
+                    let cxp = ccx + (th.cos() * rad) as i32;
+                    let cyp = ccy + (th.sin() * rad) as i32;
                     if let Some((qx, qy)) = prev {
                         MoveToEx(hdc, qx, qy, std::ptr::null_mut());
-                        LineTo(hdc, cx, cy);
+                        LineTo(hdc, cxp, cyp);
                     }
-                    prev = Some((cx, cy));
+                    prev = Some((cxp, cyp));
                 }
                 SelectObject(hdc, op);
-                // arrowhead at start point
-                let (sx, sy) = prev.unwrap();
-                let tip_x = sx;
-                let tip_y = sy - px(7.0);
-                let pts = [
-                    POINT { x: tip_x, y: tip_y },
-                    POINT { x: tip_x - (px(5.0) * dir as i32), y: sy + px(1.0) },
-                    POINT { x: tip_x + (px(5.0) * dir as i32), y: sy + px(1.0) },
-                ];
+                // filled arrowhead at the arc start (upper corner)
+                let (tip, b1, b2) = if undo {
+                    (
+                        POINT { x: x - px(10.0), y: y - px(3.0) },
+                        POINT { x: x - px(5.0), y: y - px(7.5) },
+                        POINT { x: x - px(5.0), y: y + px(1.5) },
+                    )
+                } else {
+                    (
+                        POINT { x: x + px(10.0), y: y - px(3.0) },
+                        POINT { x: x + px(5.0), y: y - px(7.5) },
+                        POINT { x: x + px(5.0), y: y + px(1.5) },
+                    )
+                };
+                let pts = [tip, b1, b2];
                 let hb = CreateSolidBrush(blue);
                 let oh = SelectObject(hdc, hb as HGDIOBJ);
                 let op2 = SelectObject(hdc, pen as HGDIOBJ);
@@ -1662,7 +1749,20 @@ fn draw_toolbar_glyph(hdc: HDC, id: i32, rc: &RECT, disabled: bool, pressed: boo
                 unpen(hdc, pen, op, brush, 0 as HGDIOBJ);
             }
             IDC_TB_FIND => {
-                let (pen, brush) = pen_brush(hdc, dark, 2);
+                // lens fill
+                let lb = CreateSolidBrush(gfill(185, 218, 246));
+                let olb = SelectObject(hdc, lb as HGDIOBJ);
+                Ellipse(hdc, x - px(7.0), y - px(8.0), x + px(4.0), y + px(3.0));
+                SelectObject(hdc, olb);
+                DeleteObject(lb as HGDIOBJ);
+                // glass highlight
+                let hb = CreateSolidBrush(0xFFFFFF);
+                let ohb = SelectObject(hdc, hb as HGDIOBJ);
+                Ellipse(hdc, x - px(5.0), y - px(6.0), x - px(1.0), y - px(3.0));
+                SelectObject(hdc, ohb);
+                DeleteObject(hb as HGDIOBJ);
+                // rim + handle
+                let (pen, brush) = pen_brush(hdc, dark, w3);
                 let op = SelectObject(hdc, pen as HGDIOBJ);
                 let nb = GetStockObject(NULL_BRUSH);
                 let ob = SelectObject(hdc, nb);
@@ -1673,46 +1773,73 @@ fn draw_toolbar_glyph(hdc: HDC, id: i32, rc: &RECT, disabled: bool, pressed: boo
                 unpen(hdc, pen, op, brush, 0 as HGDIOBJ);
             }
             IDC_TB_GOTO => {
-                let (pen, brush) = pen_brush(hdc, green, 2);
+                // solid arrow to a vertical bar
+                let (pen, brush) = pen_brush(hdc, green, w1);
                 let op = SelectObject(hdc, pen as HGDIOBJ);
-                MoveToEx(hdc, x - px(10.0), y, std::ptr::null_mut());
-                LineTo(hdc, x + px(7.0), y);
-                MoveToEx(hdc, x + px(3.0), y - px(4.0), std::ptr::null_mut());
-                LineTo(hdc, x + px(8.0), y);
-                LineTo(hdc, x + px(3.0), y + px(4.0));
-                MoveToEx(hdc, x + px(10.0), y - px(8.0), std::ptr::null_mut());
-                LineTo(hdc, x + px(10.0), y + px(8.0));
+                let pts = [
+                    POINT { x: x - px(10.0), y: y - px(2.0) },
+                    POINT { x: x + px(4.0), y: y - px(2.0) },
+                    POINT { x: x + px(4.0), y: y - px(5.0) },
+                    POINT { x: x + px(10.0), y: y },
+                    POINT { x: x + px(4.0), y: y + px(5.0) },
+                    POINT { x: x + px(4.0), y: y + px(2.0) },
+                    POINT { x: x - px(10.0), y: y + px(2.0) },
+                ];
+                Polygon(hdc, pts.as_ptr(), 7);
+                Rectangle(hdc, x + px(10.0), y - px(7.0), x + px(12.0), y + px(7.0));
                 unpen(hdc, pen, op, brush, 0 as HGDIOBJ);
             }
             IDC_TB_INSP => {
-                let (pen, brush) = pen_brush(hdc, dark, 1);
+                let (pen, brush) = pen_brush(hdc, dark, w1);
                 let op = SelectObject(hdc, pen as HGDIOBJ);
+                // body
                 let wb = CreateSolidBrush(0xFFFFFF);
                 let ob = SelectObject(hdc, wb as HGDIOBJ);
                 Rectangle(hdc, x - px(10.0), y - px(9.0), x + px(10.0), y + px(9.0));
                 SelectObject(hdc, ob);
                 DeleteObject(wb as HGDIOBJ);
-                let sb = CreateSolidBrush(hexview::rgb(210, 225, 250));
-                let ob2 = SelectObject(hdc, sb as HGDIOBJ);
-                Rectangle(hdc, x + px(3.0), y - px(9.0), x + px(10.0), y + px(9.0));
-                SelectObject(hdc, ob2);
+                // title strip
+                let tb = CreateSolidBrush(gfill(199, 221, 242));
+                let otb = SelectObject(hdc, tb as HGDIOBJ);
+                Rectangle(hdc, x - px(10.0), y - px(9.0), x + px(10.0), y - px(5.0));
+                SelectObject(hdc, otb);
+                DeleteObject(tb as HGDIOBJ);
+                // right sidebar
+                let sb = CreateSolidBrush(gfill(169, 198, 232));
+                let osb = SelectObject(hdc, sb as HGDIOBJ);
+                Rectangle(hdc, x + px(4.0), y - px(5.0), x + px(10.0), y + px(9.0));
+                SelectObject(hdc, osb);
                 DeleteObject(sb as HGDIOBJ);
+                // body lines
+                let gp = CreatePen(PS_SOLID, w1, hexview::rgb(150, 150, 150));
+                let ogp = SelectObject(hdc, gp as HGDIOBJ);
+                for i in 0..3 {
+                    let ly = y - px(1.0) + i * px(4.0);
+                    MoveToEx(hdc, x - px(7.0), ly, std::ptr::null_mut());
+                    LineTo(hdc, x + px(1.0), ly);
+                }
+                SelectObject(hdc, ogp);
+                DeleteObject(gp as HGDIOBJ);
+                // sidebar grip dots
+                let db = CreateSolidBrush(dark);
+                let odb = SelectObject(hdc, db as HGDIOBJ);
+                Rectangle(hdc, x + px(6.0), y + px(1.0), x + px(7.0), y + px(2.0));
+                Rectangle(hdc, x + px(6.0), y + px(4.0), x + px(7.0), y + px(5.0));
+                SelectObject(hdc, odb);
+                DeleteObject(db as HGDIOBJ);
                 unpen(hdc, pen, op, brush, 0 as HGDIOBJ);
             }
             IDC_ADAPT => {
                 // "Fit to width": end bars with a double-headed arrow
                 // between them (adapts the row width to the window).
-                let (pen, brush) = pen_brush(hdc, if pressed { blue } else { dark }, 2);
+                let (pen, brush) = pen_brush(hdc, if pressed { blue } else { dark }, w2);
                 let op = SelectObject(hdc, pen as HGDIOBJ);
-                // end bars
                 MoveToEx(hdc, x - px(9.0), y - px(6.0), std::ptr::null_mut());
                 LineTo(hdc, x - px(9.0), y + px(6.0));
                 MoveToEx(hdc, x + px(9.0), y - px(6.0), std::ptr::null_mut());
                 LineTo(hdc, x + px(9.0), y + px(6.0));
-                // shaft
                 MoveToEx(hdc, x - px(9.0), y, std::ptr::null_mut());
                 LineTo(hdc, x + px(9.0), y);
-                // arrowheads pointing outward to the bars
                 MoveToEx(hdc, x - px(5.0), y - px(4.0), std::ptr::null_mut());
                 LineTo(hdc, x - px(9.0), y);
                 LineTo(hdc, x - px(5.0), y + px(4.0));
@@ -1727,27 +1854,45 @@ fn draw_toolbar_glyph(hdc: HDC, id: i32, rc: &RECT, disabled: bool, pressed: boo
 }
 
 #[cfg(windows)]
-fn draw_floppy(hdc: HDC, x: i32, y: i32, px: impl Fn(f32) -> i32, dark: u32, blue: u32) {
+fn draw_floppy(hdc: HDC, x: i32, y: i32, px: impl Fn(f32) -> i32, disabled: bool) {
     unsafe {
-        let (pen, brush) = pen_brush(hdc, dark, 1);
+        let dark = if disabled { hexview::rgb(130, 130, 130) } else { hexview::rgb(35, 35, 35) };
+        let body_c = if disabled { hexview::rgb(150, 150, 150) } else { hexview::rgb(42, 91, 215) };
+        let (pen, brush) = pen_brush(hdc, dark, px(1.2).max(1));
         let op = SelectObject(hdc, pen as HGDIOBJ);
-        let db = CreateSolidBrush(hexview::rgb(70, 110, 190));
+        // body
+        let db = CreateSolidBrush(body_c);
         let ob = SelectObject(hdc, db as HGDIOBJ);
         Rectangle(hdc, x - px(9.0), y - px(9.0), x + px(9.0), y + px(9.0));
         SelectObject(hdc, ob);
         DeleteObject(db as HGDIOBJ);
-        let wb = CreateSolidBrush(0xFFFFFF);
-        let ob2 = SelectObject(hdc, wb as HGDIOBJ);
+        // shutter
+        let sb = CreateSolidBrush(if disabled { hexview::rgb(190, 190, 190) } else { hexview::rgb(215, 215, 215) });
+        let osb = SelectObject(hdc, sb as HGDIOBJ);
         Rectangle(hdc, x - px(5.0), y - px(9.0), x + px(5.0), y - px(2.0));
-        Rectangle(hdc, x - px(6.0), y + px(2.0), x + px(6.0), y + px(9.0));
+        SelectObject(hdc, osb);
+        DeleteObject(sb as HGDIOBJ);
+        // shutter window slot
+        let kb = CreateSolidBrush(dark);
+        let okb = SelectObject(hdc, kb as HGDIOBJ);
+        Rectangle(hdc, x - px(2.0), y - px(7.0), x + px(2.0), y - px(4.0));
+        SelectObject(hdc, okb);
+        DeleteObject(kb as HGDIOBJ);
+        // label
+        let wb = CreateSolidBrush(if disabled { hexview::rgb(210, 210, 210) } else { 0xFFFFFF });
+        let ob2 = SelectObject(hdc, wb as HGDIOBJ);
+        Rectangle(hdc, x - px(6.0), y + px(2.0), x + px(6.0), y + px(8.0));
         SelectObject(hdc, ob2);
         DeleteObject(wb as HGDIOBJ);
-        let p2 = CreatePen(PS_SOLID, 1, blue);
-        let op2 = SelectObject(hdc, p2 as HGDIOBJ);
-        MoveToEx(hdc, x - px(3.0), y - px(5.0), std::ptr::null_mut());
-        LineTo(hdc, x + px(3.0), y - px(5.0));
-        SelectObject(hdc, op2);
-        DeleteObject(p2 as HGDIOBJ);
+        // label lines
+        let gp = CreatePen(PS_SOLID, px(1.2).max(1), hexview::rgb(140, 140, 140));
+        let ogp = SelectObject(hdc, gp as HGDIOBJ);
+        MoveToEx(hdc, x - px(4.0), y + px(4.0), std::ptr::null_mut());
+        LineTo(hdc, x + px(4.0), y + px(4.0));
+        MoveToEx(hdc, x - px(4.0), y + px(6.0), std::ptr::null_mut());
+        LineTo(hdc, x + px(2.0), y + px(6.0));
+        SelectObject(hdc, ogp);
+        DeleteObject(gp as HGDIOBJ);
         unpen(hdc, pen, op, brush, 0 as HGDIOBJ);
     }
 }
@@ -1903,6 +2048,59 @@ extern "system" {
 }
 
 #[cfg(windows)]
+extern "system" {
+    fn SetWindowSubclass(hwnd: HWND, proc: isize, id: usize, data: usize) -> i32;
+    fn DefSubclassProc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> LRESULT;
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn tb_subclass_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize, _id: usize, _data: usize) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_MOUSEMOVE => {
+                let app_ptr = crate::editor::app_of(hwnd);
+                if !app_ptr.is_null() {
+                    let app = &mut *app_ptr;
+                    let id = GetDlgCtrlID(hwnd) as i32;
+                    if app.hover_btn != id {
+                        app.hover_btn = id;
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                }
+                DefSubclassProc(hwnd, msg, wp, lp)
+            }
+            WM_MOUSELEAVE => {
+                let app_ptr = crate::editor::app_of(hwnd);
+                if !app_ptr.is_null() {
+                    let app = &mut *app_ptr;
+                    let id = GetDlgCtrlID(hwnd) as i32;
+                    if app.hover_btn == id {
+                        app.hover_btn = 0;
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                }
+                DefSubclassProc(hwnd, msg, wp, lp)
+            }
+            _ => DefSubclassProc(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn subclass_toolbar_button(hwnd: HWND) {
+    unsafe {
+        SetWindowSubclass(hwnd, tb_subclass_proc as *const () as isize, 1, 0);
+    }
+}
+
+#[cfg(windows)]
 fn draw_item(app: &App, dis: &DRAWITEMSTRUCT) {
     unsafe {
         let hdc = dis.hDC;
@@ -1910,10 +2108,12 @@ fn draw_item(app: &App, dis: &DRAWITEMSTRUCT) {
         let pressed = (dis.itemState & ODS_SELECTED) != 0;
         let disabled = (dis.itemState & ODS_DISABLED) != 0;
         let focused = (dis.itemState & ODS_FOCUS) != 0;
-        let bg = if disabled {
-            GetSysColor(COLOR_BTNFACE)
-        } else if pressed {
+        let ctl_id = dis.CtlID as i32;
+        let hovered = app.hover_btn == ctl_id && ctl_id != 0;
+        let bg = if pressed {
             hexview::rgb(200, 220, 250)
+        } else if hovered && !disabled {
+            hexview::rgb(229, 241, 251)
         } else {
             GetSysColor(COLOR_BTNFACE)
         };
@@ -1921,16 +2121,18 @@ fn draw_item(app: &App, dis: &DRAWITEMSTRUCT) {
         let mut r2 = *rc;
         FillRect(hdc, &mut r2, brush);
         DeleteObject(brush as HGDIOBJ);
-        // borders
-        let edge = if pressed { hexview::rgb(120, 120, 120) } else { hexview::rgb(190, 190, 190) };
-        let pen = CreatePen(PS_SOLID, 1, edge);
-        let old = SelectObject(hdc, pen as HGDIOBJ);
-        let nb = GetStockObject(NULL_BRUSH);
-        let oldb = SelectObject(hdc, nb);
-        Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
-        SelectObject(hdc, oldb);
-        SelectObject(hdc, old);
-        DeleteObject(pen as HGDIOBJ);
+        // Flat toolbar chrome: border only when pressed/hovered.
+        if pressed || hovered {
+            let edge = if pressed { hexview::rgb(120, 120, 120) } else { hexview::rgb(153, 190, 232) };
+            let pen = CreatePen(PS_SOLID, 1, edge);
+            let old = SelectObject(hdc, pen as HGDIOBJ);
+            let nb = GetStockObject(NULL_BRUSH);
+            let oldb = SelectObject(hdc, nb);
+            Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
+            SelectObject(hdc, oldb);
+            SelectObject(hdc, old);
+            DeleteObject(pen as HGDIOBJ);
+        }
         let mut grc = *rc;
         if pressed {
             grc.left += 1;
