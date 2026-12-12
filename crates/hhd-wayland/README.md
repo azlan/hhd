@@ -14,8 +14,13 @@ painted with Cairo's toy font API.
 
 ```sh
 cargo build --release -p hhd-wayland
-./target/release/hhd-wayland path/to/file.bin [more files...]
+./target/release/hhd path/to/file.bin [more files...]
 ```
+
+The binary target is named `hhd` (same output name as the egui
+frontend): if both frontends are built into the same `target/`
+directory, the last-built one wins the shared `target/release/hhd`
+path — rebuild the frontend you want to run last.
 
 ## Scope
 

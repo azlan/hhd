@@ -7559,7 +7559,7 @@ impl App {
             old.buffers[1].destroy();
             old.pool.destroy();
         }
-        let path = std::env::temp_dir().join(format!("hhd-wayland-{}.img", std::process::id()));
+        let path = std::env::temp_dir().join(format!("hhd-{}.img", std::process::id()));
         let Ok(file) = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -8064,7 +8064,7 @@ fn main() {
     for p in initial.iter() {
         match HexDocument::open_path(p) {
             Ok(doc) => tabs.push(Editor::new(doc)),
-            Err(e) => eprintln!("hhd-wayland: cannot open {}: {e}", p.display()),
+            Err(e) => eprintln!("hhd: cannot open {}: {e}", p.display()),
         }
     }
     if tabs.is_empty() {
@@ -8075,7 +8075,7 @@ fn main() {
     let conn = match Connection::connect_to_env() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("hhd-wayland: no Wayland display ({e}); run under Wayland or use the X11 (egui) build");
+            eprintln!("hhd: no Wayland display ({e}); run under Wayland or use the X11 (egui) build");
             std::process::exit(1);
         }
     };
@@ -8213,7 +8213,7 @@ fn main() {
         match dispatch_timed(&mut queue, &mut state, timeout) {
             Ok(_) => {}
             Err(e) => {
-                eprintln!("hhd-wayland: connection error: {e}");
+                eprintln!("hhd: connection error: {e}");
                 break;
             }
         }

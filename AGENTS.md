@@ -30,7 +30,8 @@ crates/hhd-wayland/ ALT FRONTEND (Linux-only): raw Wayland protocol + Cairo
                    SHM painting, no egui/winit; feature parity with the
                    WINDOWS build (not the egui-on-Linux subset) via a
                    custom widget toolkit (ui.rs: buttons/text fields/
-                   combos/menus/tabs/dialogs). Binary `hhd-wayland`.
+                   combos/menus/tabs/dialogs). Binary `hhd` (same output
+                   name as hhd-app — last-built frontend wins that path).
                    Settings in ~/.config/hhd/hhd-wayland.json (separate
                    from hhd.jsonc). Event loop wakes via prepare_read +
                    poll timeout (caret blink; wl_surface.frame is NOT

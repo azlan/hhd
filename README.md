@@ -104,10 +104,10 @@ cargo test --workspace
 The Linux build runs natively on Wayland (and X11): the clipboard uses
 the Wayland data-control protocol (falling back to X11), and file
 dialogs go through the xdg-desktop-portal, so the native KDE/GNOME
-dialogs appear. There is also an experimental second frontend,
-`hhd-wayland` (`crates/hhd-wayland`), built directly on the Wayland
-protocols + Cairo with no egui/winit — a lean hex view over the same
-`hhd-core` (see its README for scope). The default build already selects X11 at runtime when
+dialogs appear. There is also an experimental second frontend
+(`crates/hhd-wayland`, package `hhd-wayland`, binary target `hhd`),
+built directly on the Wayland protocols + Cairo with no
+egui/winit over the same `hhd-core` (see its README for scope). The default build already selects X11 at runtime when
 Wayland is unavailable; for systems with no Wayland libraries at all,
 `./build.sh x11` builds an X11-only binary (no Wayland window or
 clipboard backends, and no Wayland development libraries needed at
