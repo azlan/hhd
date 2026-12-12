@@ -975,6 +975,15 @@ impl Editor {
         t
     }
 
+    /// Window-menu label: HxD lists the full path for file-backed docs
+    /// (tab labels stay basename-only via `title()`).
+    fn menu_title(&self) -> String {
+        match self.doc.path() {
+            Some(p) => p.display().to_string(),
+            None => self.title(),
+        }
+    }
+
     fn len(&self) -> u64 {
         self.doc.len()
     }
@@ -5156,7 +5165,7 @@ impl App {
             .iter()
             .enumerate()
             .map(|(i, t)| {
-                let mut it = MenuItem::action(&format!("{}. {}", i + 1, t.title()), "");
+                let mut it = MenuItem::action(&format!("{}. {}", i + 1, t.menu_title()), "");
                 if let MenuItem::Action { check, .. } = &mut it {
                     *check = Some(i == self.active);
                 }
@@ -5501,7 +5510,7 @@ impl App {
                 .tabs
                 .iter()
                 .enumerate()
-                .position(|(i, t)| format!("{}. {}", i + 1, t.title()).as_str() == *label)
+                .position(|(i, t)| format!("{}. {}", i + 1, t.menu_title()).as_str() == *label)
                 .map(Action::SwitchTab),
             _ => None,
         };

@@ -71,6 +71,17 @@ impl Tab {
         }
     }
 
+    /// Window-menu label: HxD lists the full path for file-backed docs
+    /// (tab labels stay basename-only via `title()`).
+    pub fn menu_title(&self) -> String {
+        if self.title_override.is_none() {
+            if let Some(p) = self.doc.path() {
+                return p.display().to_string();
+            }
+        }
+        self.title()
+    }
+
     pub fn column_label(&self) -> &'static str {
         match self.column {
             Column::Hex => "Hex",
@@ -258,6 +269,23 @@ mod tests {
         // ...and at EOF (total rows 0x1000, max scroll 0x1000-10)
         t.move_to_centered(0x10000, 16);
         assert_eq!(t.scroll_row, 0x1000 - 10);
+    }
+
+    #[test]
+    fn menu_title_is_full_path_for_file_docs() {
+        // Window menu lists full paths (HxD); tab labels stay basename.
+        let p = std::env::temp_dir().join("hhd-tab-menu-title-test.bin");
+        std::fs::write(&p, b"hello").unwrap();
+        let doc = HexDocument::open_path(&p).unwrap();
+        let t = Tab::new(doc);
+        assert_eq!(t.title(), "hhd-tab-menu-title-test.bin");
+        assert_eq!(t.menu_title(), p.display().to_string());
+        let _ = std::fs::remove_file(&p);
+        // Untitled docs fall back to the tab title.
+        let mut t2 = Tab::new(HexDocument::new_empty());
+        assert_eq!(t2.menu_title(), t2.title());
+        t2.title_override = Some("Untitled-1".into());
+        assert_eq!(t2.menu_title(), "Untitled-1");
     }
 
     #[test]

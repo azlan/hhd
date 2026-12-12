@@ -2814,14 +2814,17 @@ impl App {
                     // Analysis: End compare enable
                     enable(menu, IDM_END_COMPARE, self.compare.is_some());
                 }
-                7 => {
-                    // Window: rebuild doc list (dynamic items are the
-                    // last entries after the second separator)
+                6 if GetSubMenu(self.menu_bar, 6) == menu => {
+                    // Window (bar index 6 of File/Edit/Search/View/
+                    // Analysis/Tools/Window/Help; the handle check keeps
+                    // same-index submenu popups from matching): rebuild
+                    // doc list (dynamic items are the last entries after
+                    // the second separator)
                     // Delete existing doc items by id range first.
                     for i in 0..32 {
                         DeleteMenu(menu, (IDM_DOC0 + i) as u32, MF_BYCOMMAND);
                     }
-                    let tabs: Vec<(String, bool)> = self.tabs.iter().enumerate().map(|(i, t)| (t.title(), i == self.active)).collect();
+                    let tabs: Vec<(String, bool)> = self.tabs.iter().enumerate().map(|(i, t)| (t.menu_title(), i == self.active)).collect();
                     for (i, (title, active)) in tabs.iter().enumerate() {
                         let text = format!("{}. {}", i + 1, title);
                         AppendMenuW(menu, MF_STRING, (IDM_DOC0 + i as i32) as usize, wide(&text).as_ptr());
