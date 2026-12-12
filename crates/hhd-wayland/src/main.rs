@@ -15,6 +15,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsFd;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use hhd_core::document::{HexDocument, Offset, OffsetBase};
 use hhd_core::encoding::{decode_char, encode_char, TextCharset};
@@ -537,7 +538,14 @@ impl Editor {
         Some((byte, slot, col))
     }
 
-    fn draw(&mut self, ctx: &cairo::Context, area: Rect, opts: &ViewOpts) {
+    fn draw(
+        &mut self,
+        ctx: &cairo::Context,
+        area: Rect,
+        opts: &ViewOpts,
+        show_caret: bool,
+        blink_on: bool,
+    ) {
         ctx.set_font_size(14.0);
         ctx.select_font_face("Monospace", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
         let cw = ctx.text_extents("0").map(|e| e.x_advance()).unwrap_or(8.5);
@@ -674,9 +682,11 @@ impl Editor {
             }
         }
 
-        // caret (steady bar; dashed ghost in the inactive column)
+        // caret (blinking bar; steady dashed ghost in the inactive
+        // column). Hidden entirely while a dialog/text field owns
+        // the keyboard (show_caret = false from the App).
         let caret_row = self.caret / bpr;
-        if caret_row >= self.scroll_row && caret_row < self.scroll_row + rows {
+        if show_caret && caret_row >= self.scroll_row && caret_row < self.scroll_row + rows {
             let r = (caret_row - self.scroll_row) as f64;
             let y_top = area.y + header_h + r * row_h;
             let idx = self.caret % bpr;
@@ -687,11 +697,13 @@ impl Editor {
             } else {
                 (hex_cx, self.byte_text_x(idx), cw)
             };
-            ctx.set_source_rgb(0.0, 0.0, 0.0);
-            ctx.set_line_width(1.5);
-            ctx.move_to(ax - 0.75, y_top + 3.0);
-            ctx.line_to(ax - 0.75, y_top + row_h - 3.0);
-            let _ = ctx.stroke();
+            if blink_on {
+                ctx.set_source_rgb(0.0, 0.0, 0.0);
+                ctx.set_line_width(1.5);
+                ctx.move_to(ax - 0.75, y_top + 3.0);
+                ctx.line_to(ax - 0.75, y_top + row_h - 3.0);
+                let _ = ctx.stroke();
+            }
             let ghost_visible = if self.text_col { opts.show_hex } else { opts.show_text };
             if ghost_visible {
                 ctx.set_dash(&[3.0, 2.0], 0.0);
@@ -1027,6 +1039,10 @@ struct App {
     conn_stored: Option<Connection>,
     shift_down: bool,
     last_title_modified: bool,
+    // caret blink state (HxD: 530 ms toggle, reset on caret move)
+    blink_visible: bool,
+    blink_last: Instant,
+    blink_sig: (usize, u64, bool, Option<u64>),
 }
 
 impl App {
@@ -3053,6 +3069,16 @@ impl App {
         // Actions pushed by the keyboard handler between frames must
         // survive until execution at the end of this frame.
         let pre_actions: Vec<Action> = std::mem::take(&mut self.actions);
+        // Blink phase resets whenever the caret state changes.
+        {
+            let ed0 = &self.tabs[self.active];
+            let sig = (self.active, ed0.caret_g(), ed0.text_col, ed0.anchor);
+            if sig != self.blink_sig {
+                self.blink_sig = sig;
+                self.blink_visible = true;
+                self.blink_last = Instant::now();
+            }
+        }
         let menus = self.build_menus();
         let win = Rect::new(0.0, 0.0, w, h);
         // Take UiState out so widget drawing (holding &mut UiState
@@ -3185,8 +3211,12 @@ impl App {
         self.editor_rect = editor_rect;
         let opts = view_opts(&self.settings);
         {
+            // Caret is painted only while the editor owns the
+            // keyboard (no dialog, no focused text field).
+            let show_caret = self.dialog.is_none() && ui.st.focus.is_none();
+            let blink_on = self.blink_visible;
             let ed = &mut self.tabs[self.active];
-            ed.draw(ctx, editor_rect, &opts);
+            ed.draw(ctx, editor_rect, &opts, show_caret, blink_on);
         }
         if self.settings.show_inspector {
             let split_x = editor_w;
@@ -4443,6 +4473,32 @@ impl App {
         Ok(())
     }
 
+    /// Caret blink tick: toggle visibility every 530 ms while the
+    /// editor owns the keyboard. Returns true if it toggled.
+    fn blink_tick(&mut self) -> bool {
+        if self.dialog.is_none()
+            && self.ui.focus.is_none()
+            && self.blink_last.elapsed() >= Duration::from_millis(530)
+        {
+            self.blink_visible = !self.blink_visible;
+            self.blink_last = Instant::now();
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Poll timeout (ms) until the next blink toggle, or -1 to
+    /// block indefinitely (caret hidden: dialog or text focus).
+    fn blink_timeout_ms(&self) -> i32 {
+        if self.dialog.is_some() || self.ui.focus.is_some() {
+            return -1;
+        }
+        let elapsed = self.blink_last.elapsed().as_millis() as i64;
+        (530 - elapsed).clamp(0, 530) as i32
+    }
+
     // ---- redraw / pool ----
 
     /// Returns true if a frame was drawn+presented. False means
@@ -4908,6 +4964,46 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for App {
     }
 }
 
+/// Dispatch pending Wayland events, waiting at most `timeout_ms`
+/// (-1 = forever) for new ones. Gives the caret blink a periodic
+/// wakeup even when the compositor sends nothing.
+fn dispatch_timed(
+    queue: &mut wayland_client::EventQueue<App>,
+    state: &mut App,
+    timeout_ms: i32,
+) -> Result<usize, String> {
+    let n = queue.dispatch_pending(state).map_err(|e| e.to_string())?;
+    if n > 0 {
+        return Ok(n);
+    }
+    queue.flush().map_err(|e| e.to_string())?;
+    if let Some(guard) = queue.prepare_read() {
+        let fd = guard.connection_fd();
+        let mut pfd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let r = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if r > 0 && (pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
+            match guard.read() {
+                Ok(_) => {}
+                Err(e) => {
+                    // WaylandError is not nameable here; a WouldBlock
+                    // io error just means "no events yet" (same
+                    // tolerance as wayland-client's blocking_read).
+                    let s = format!("{e:?}");
+                    if !s.contains("WouldBlock") {
+                        return Err(s);
+                    }
+                }
+            }
+        }
+        // Timeout/EINTR: dropping the guard cancels the read.
+    }
+    queue.dispatch_pending(state).map_err(|e| e.to_string())
+}
+
 fn main() {
     let initial: Vec<PathBuf> = std::env::args()
         .skip(1)
@@ -4998,6 +5094,9 @@ fn main() {
         conn_stored: None,
         shift_down: false,
         last_title_modified: false,
+        blink_visible: true,
+        blink_last: Instant::now(),
+        blink_sig: (usize::MAX, 0, false, None),
     };
     state.qh_stored = Some(qh.clone());
     state.conn_stored = Some(conn.clone());
@@ -5017,13 +5116,21 @@ fn main() {
         if state.dirty && state.configured && state.redraw(&qh) {
             continue;
         }
-        match queue.blocking_dispatch(&mut state) {
+        // Caret blink: fire a timed tick, then wait at most until
+        // the next toggle (or forever while a dialog owns focus).
+        state.blink_tick();
+        if state.dirty && state.configured && state.redraw(&qh) {
+            continue;
+        }
+        let timeout = state.blink_timeout_ms();
+        match dispatch_timed(&mut queue, &mut state, timeout) {
             Ok(_) => {}
             Err(e) => {
                 eprintln!("hhd-wayland: connection error: {e}");
                 break;
             }
         }
+        state.blink_tick();
         let modified_now = state.tabs[state.active].doc.is_modified();
         if state.title_dirty || modified_now != state.last_title_modified {
             if let Some(tl) = state.toplevel.as_ref() {
