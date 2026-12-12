@@ -280,6 +280,7 @@ struct Editor {
     insert_mode: bool,
     anchor: Option<u64>,
     scroll_row: u64,
+    bookmarks: [Option<u64>; 10],
     metrics: Metrics,
 }
 
@@ -293,6 +294,7 @@ impl Editor {
             insert_mode: false,
             anchor: None,
             scroll_row: 0,
+            bookmarks: [None; 10],
             metrics: Metrics {
                 cw: 8.5,
                 row_h: 20.0,
@@ -637,6 +639,15 @@ impl Editor {
             let baseline = y_top + row_h * 0.78;
             let off_text = format!("{:0>width$}", fmt_offset_case(row_start, opts.offset_base, opts.hex_upper), width = digits);
             draw_str(ctx, area.x + pad, baseline, &off_text, cols);
+            // Orange gutter marker on rows starting at a bookmark.
+            if self.bookmarks.iter().any(|b| *b == Some(row_start)) {
+                ctx.set_source_rgb(1.0, 0.55, 0.0);
+                ctx.move_to(area.x + 1.0, y_top + 4.0);
+                ctx.line_to(area.x + 1.0, y_top + row_h - 4.0);
+                ctx.line_to(area.x + 8.0, y_top + row_h / 2.0);
+                ctx.close_path();
+                let _ = ctx.fill();
+            }
             let infos = self.doc.read_range_info(row_start, bpr).unwrap_or_default();
             for (i, info) in infos.iter().enumerate() {
                 let byte = row_start + i as u64;
@@ -2452,6 +2463,46 @@ impl App {
             return;
         }
         if ctrl {
+            // Bookmarks: Ctrl+0-9 go, Ctrl+Shift+0-9 set (HxD).
+            // Shifted digits arrive as symbols (! @ # ...), plain
+            // digits as '0'..'9'; keypad digits are 0xffb0.. .
+            let digit: Option<usize> = match sym {
+                0x30..=0x39 => Some((sym - 0x30) as usize),
+                0xffb0..=0xffb9 => Some((sym - 0xffb0) as usize),
+                0x21 => Some(1),
+                0x40 => Some(2),
+                0x23 => Some(3),
+                0x24 => Some(4),
+                0x25 => Some(5),
+                0x5e => Some(6),
+                0x26 => Some(7),
+                0x2a => Some(8),
+                0x28 => Some(9),
+                0x29 => Some(0),
+                _ => None,
+            };
+            if let Some(i) = digit {
+                if shift {
+                    let pos = {
+                        let ed = &mut self.tabs[self.active];
+                        ed.bookmarks[i] = Some(ed.caret);
+                        ed.caret
+                    };
+                    self.status_msg =
+                        Some(format!("Bookmark {i} set at 0x{pos:X}"));
+                } else {
+                    let target = self.tabs[self.active].bookmarks[i];
+                    if let Some(off) = target {
+                        let ed = &mut self.tabs[self.active];
+                        ed.caret = off.min(ed.len());
+                        ed.slot = 0;
+                        ed.anchor = None;
+                        ed.ensure_visible();
+                    }
+                }
+                self.dirty = true;
+                return;
+            }
             match sym {
                 s if s == KEY_q => self.actions.push(Action::Quit),
                 s if s == KEY_s && shift => self.actions.push(Action::SaveAs),
@@ -3286,6 +3337,16 @@ impl App {
         let mut st = format!("{col} | {cs}", cs = self.settings.charset.label());
         if let Some(msg) = &self.status_msg {
             st.push_str(&format!("    {msg}"));
+        }
+        // First set bookmark slot (HxD status-bar label).
+        if let Some((i, v)) = ed
+            .bookmarks
+            .iter()
+            .enumerate()
+            .find_map(|(i, b)| b.map(|v| (i, v)))
+        {
+            let vs = fmt_offset_case(v, OffsetBase::Hex, self.settings.hex_upper);
+            st.push_str(&format!("    Bookmark {i}: 0x{vs}"));
         }
         ui.text(sx + 4.0, sy + 5.0, &st, FontKind::Sans, 13.0, ui::C_TEXT_DIM);
 
