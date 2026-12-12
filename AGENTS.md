@@ -24,7 +24,7 @@ crates/hhd-cli/    headless CLI over hhd-core (info/checksum/find/stats/dump)
 crates/hhd-wayland/ FRONTEND (Linux-only): raw Wayland protocol + Cairo
                    SHM painting, no toolkit; full feature parity via a
                    custom widget toolkit (ui.rs: buttons/text fields/
-                   combos/menus/tabs/dialogs). Binary `hhd-wayland`.
+                   combos/menus/tabs/dialogs). Binary `hhd`.
                    Settings in ~/.config/hhd/hhd-wayland.json.
 crates/hhd-win32/  FRONTEND (Windows-only): pure Win32 API via
                    windows-sys (no egui/winit, no .rc resources), GDI
@@ -34,7 +34,7 @@ crates/hhd-win32/  FRONTEND (Windows-only): pure Win32 API via
                    Special editors inspector, bottom Results pane,
                    segmented status bar). Per-monitor DPI aware v2
                    (HxD itself is DPI-unaware/blurry at 200%). Binary
-                   `hhd-win32`. Settings in %APPDATA%\HHD\hhd-win32.json.
+                   `hhd`. Settings in %APPDATA%\HHD\hhd-win32.json.
                    Non-Windows builds stub out.
 ```
 
@@ -51,10 +51,10 @@ Future disk/RAM editors = new `ByteSource` impls (platform cfg), core unchanged.
 ```powershell
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"   # rustc may not be on PATH in fresh shells
 cargo test -p hhd-core -p hhd-cli -p hhd-win32   # core logic + win32 tab/settings tests (hhd-wayland is Linux-only)
-cargo build -p hhd-win32      # debug: target\debug\hhd-win32.exe
-cargo build --release -p hhd-win32 -p hhd-cli --locked   # production: target\release\hhd-win32.exe
+cargo build -p hhd-win32      # debug: target\debug\hhd.exe
+cargo build --release -p hhd-win32 -p hhd-cli --locked   # production: target\release\hhd.exe
 cargo run -p hhd-win32 -- path\to\file.bin
-./build.sh                    # Linux release: hhd-wayland + hhd-cli (on Linux)
+./build.sh                    # Linux release: hhd + hhd-cli (on Linux)
 ```
 
 Pinned deps (do not casually upgrade): `rfd` 0.15, `iced-x86` 1.21+,

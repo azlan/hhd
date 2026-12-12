@@ -87,14 +87,14 @@ sudo dnf install gcc pkgconf-pkg-config wayland-devel libxkbcommon-devel cairo-d
 `xkbcommon` and `cairo`.)
 
 ```powershell
-build.bat                                   # release: target\release\hhd-win32.exe + hhd-cli.exe
+build.bat                                   # release: target\release\hhd.exe + hhd-cli.exe
 cargo build -p hhd-win32                    # debug frontend
 cargo run -p hhd-win32 -- path\to\file.bin  # run (several files may be given)
 cargo test -p hhd-core -p hhd-cli -p hhd-win32
 ```
 
 ```sh
-./build.sh                                  # release: target/release/hhd-wayland + hhd-cli
+./build.sh                                  # release: target/release/hhd + hhd-cli
 cargo build -p hhd-wayland                  # debug frontend
 cargo run -p hhd-wayland -- path/to/file.bin
 cargo test -p hhd-core -p hhd-cli -p hhd-wayland
@@ -107,7 +107,7 @@ xdg-desktop-portal (rfd), so the native KDE/GNOME dialogs appear. See
 `crates/hhd-wayland/README.md` for its scope.
 
 Running with no argument opens an empty editor; file paths open as tabs and
-drag & drop works too. On Windows `hhd-win32.exe` is a GUI-subsystem binary
+drag & drop works too. On Windows `hhd.exe` is a GUI-subsystem binary
 (no console window); on Linux `hhd-wayland` is a plain ELF binary.
 `hhd-cli` stays a console tool:
 

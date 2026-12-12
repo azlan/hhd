@@ -26,7 +26,7 @@ layout scale with the window DPI and are rebuilt on
 
 ```powershell
 cargo build --release -p hhd-win32
-.\target\release\hhd-win32.exe path\to\file.bin
+.\target\release\hhd.exe path\to\file.bin
 ```
 
 ## Scope (v1)

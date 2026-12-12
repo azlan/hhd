@@ -14,7 +14,7 @@ painted with Cairo's toy font API.
 
 ```sh
 cargo build --release -p hhd-wayland
-./target/release/hhd-wayland path/to/file.bin
+./target/release/hhd path/to/file.bin
 ```
 
 ## Scope (v1)
