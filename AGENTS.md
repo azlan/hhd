@@ -233,7 +233,9 @@ Deliverables: `build.sh` (release parity with `build.bat`),
 the default destination (else first queue), mirroring the Windows
 build's limits and status texts. System build deps (Fedora):
 `gcc pkgconf-pkg-config wayland-devel libxkbcommon-devel
-cairo-devel` (pkg-config modules wayland-client, xkbcommon, cairo).
+cairo-devel freetype-devel` (pkg-config modules wayland-client,
+xkbcommon, cairo, freetype2; the frontend links libfreetype
+directly for font_path loading).
 GUI automation on Linux: `wdotool` (KDE libei portal, cached token) for
 key/click/window ops + Pillow `ImageGrab` screenshots — see GUI testing
 lessons. The Windows build also cross-compiles from Linux (verified:
@@ -256,11 +258,10 @@ context menus, inspector inline editing, dual-pane comparison,
 status-bar segment semantics (mode double-click toggles), CUPS
 printing, size/maximized restore, scrollbar + horizontal scrolling,
 text-field click-to-position + Ctrl+C/X/V, file drag-and-drop,
-`--readonly` tabs, and debug-print cleanup. Remaining gaps:
-
-1. **font_path loading:** the setting is stored but not applied
-   (Cairo toy API has no file-font entry point without the freetype
-   backend dep); family name (fontconfig) and size do apply.
+`--readonly` tabs, debug-print cleanup, and font_path loading
+(system FreeType + Cairo FT backend via direct FFI — no
+freetype-rs crate; bold/italic use the same single face).
+Remaining gaps: none known.
 
 Deliberate divergences: window position (compositor-owned; only
 size + maximized restore), Explorer shell verbs (stored-only

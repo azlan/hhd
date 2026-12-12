@@ -157,6 +157,9 @@ pub struct UiState {
     pub font_family: String,
     /// Editor font size override (0 = per-widget default).
     pub font_size: f64,
+    /// Custom font-file face (canon font_path); Mono kinds use it
+    /// when set instead of the toy family name.
+    pub font_face: Option<cairo::FontFace>,
     /// Text copied with Ctrl+C/X in a field (drained by the app).
     pub clipboard_out: Option<String>,
     /// Field id requesting a paste (Ctrl+V in a field).
@@ -329,12 +332,16 @@ impl<'a> Ui<'a> {
                     size
                 };
                 self.ctx.set_font_size(sz);
-                let fam: &str = if self.st.font_family.is_empty() {
-                    "Monospace"
+                if let Some(face) = &self.st.font_face {
+                    self.ctx.set_font_face(face);
                 } else {
-                    &self.st.font_family
-                };
-                self.ctx.select_font_face(fam, cairo::FontSlant::Normal, cairo::FontWeight::Normal)
+                    let fam: &str = if self.st.font_family.is_empty() {
+                        "Monospace"
+                    } else {
+                        &self.st.font_family
+                    };
+                    self.ctx.select_font_face(fam, cairo::FontSlant::Normal, cairo::FontWeight::Normal)
+                }
             }
             FontKind::MonoBold => {
                 let sz = if self.st.font_size > 0.0 {
@@ -343,12 +350,18 @@ impl<'a> Ui<'a> {
                     size
                 };
                 self.ctx.set_font_size(sz);
-                let fam: &str = if self.st.font_family.is_empty() {
-                    "Monospace"
+                if let Some(face) = &self.st.font_face {
+                    // Single face from the file; no synthetic bold
+                    // in Cairo's FT backend.
+                    self.ctx.set_font_face(face);
                 } else {
-                    &self.st.font_family
-                };
-                self.ctx.select_font_face(fam, cairo::FontSlant::Normal, cairo::FontWeight::Bold)
+                    let fam: &str = if self.st.font_family.is_empty() {
+                        "Monospace"
+                    } else {
+                        &self.st.font_family
+                    };
+                    self.ctx.select_font_face(fam, cairo::FontSlant::Normal, cairo::FontWeight::Bold)
+                }
             }
         }
     }

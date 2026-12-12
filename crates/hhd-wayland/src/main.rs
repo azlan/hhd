@@ -16,8 +16,10 @@ use std::io::{Read, Seek};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsFd;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use hhd_core::document::{HexDocument, Offset, OffsetBase};
@@ -616,6 +618,75 @@ fn src_bytes_per_line(chars_mode: bool, chars: usize, bytes: usize) -> usize {
     }
 }
 
+// Custom font file (canon font_path) via system FreeType + Cairo's
+// FT backend. cairo-rs's `freetype` feature would need the
+// freetype-rs crate; linking libfreetype directly avoids a new
+// dependency (Cairo already pulls it in at runtime on Linux).
+// Faces are cached process-wide and intentionally never freed:
+// Cairo borrows the FT_Face, and distinct font files are few.
+#[link(name = "freetype")]
+extern "C" {
+    fn FT_Init_FreeType(library: *mut *mut std::ffi::c_void) -> i32;
+    fn FT_New_Face(
+        library: *mut std::ffi::c_void,
+        filepath: *const std::ffi::c_char,
+        face_index: libc::c_long,
+        face: *mut *mut std::ffi::c_void,
+    ) -> i32;
+    fn FT_Done_Face(face: *mut std::ffi::c_void) -> i32;
+}
+
+extern "C" {
+    fn cairo_ft_font_face_create_for_ft_face(
+        face: *mut std::ffi::c_void,
+        load_flags: i32,
+    ) -> *mut cairo::ffi::cairo_font_face_t;
+    fn cairo_font_face_status(face: *mut cairo::ffi::cairo_font_face_t) -> cairo::ffi::cairo_status_t;
+}
+
+thread_local! {
+    static FONT_FACE_CACHE: RefCell<HashMap<String, Option<cairo::FontFace>>> =
+        RefCell::new(HashMap::new());
+}
+
+static FT_LIBRARY: OnceLock<usize> = OnceLock::new();
+
+fn load_font_face(path: &str) -> Option<cairo::FontFace> {
+    if path.is_empty() {
+        return None;
+    }
+    FONT_FACE_CACHE.with(|cache| {
+        if let Some(f) = cache.borrow().get(path) {
+            return f.clone();
+        }
+        let lib = *FT_LIBRARY.get_or_init(|| unsafe {
+            let mut l: *mut std::ffi::c_void = std::ptr::null_mut();
+            if FT_Init_FreeType(&mut l) != 0 {
+                0
+            } else {
+                l as usize
+            }
+        });
+        let loaded = (lib != 0).then(|| unsafe {
+            let cpath = std::ffi::CString::new(path).ok()?;
+            let mut ft_face: *mut std::ffi::c_void = std::ptr::null_mut();
+            if FT_New_Face(lib as *mut _, cpath.as_ptr(), 0, &mut ft_face) != 0 || ft_face.is_null() {
+                return None;
+            }
+            let ptr = cairo_ft_font_face_create_for_ft_face(ft_face, 0);
+            if ptr.is_null() {
+                FT_Done_Face(ft_face);
+                return None;
+            }
+            let face = cairo::FontFace::from_raw_full(ptr);
+            (cairo_font_face_status(ptr) == 0).then_some(face)
+        });
+        let loaded = loaded.flatten();
+        cache.borrow_mut().insert(path.to_string(), loaded.clone());
+        loaded
+    })
+}
+
 fn view_opts(s: &WSettings) -> ViewOpts {
     ViewOpts {
         bpr: s.bytes_per_row,
@@ -652,6 +723,7 @@ fn view_opts(s: &WSettings) -> ViewOpts {
         },
         font_size: if s.font_size > 0.0 { s.font_size as f64 } else { 14.0 },
         font_family: s.font_family.clone(),
+        font_face: load_font_face(&s.font_path),
     }
 }
 
@@ -693,6 +765,7 @@ struct ViewOpts {
     fmt: FmtColors,
     font_size: f64,
     font_family: String,
+    font_face: Option<cairo::FontFace>,
 }
 
 // ------------------------------------------------------------------ editor
@@ -1078,7 +1151,11 @@ impl Editor {
             &opts.font_family
         };
         ctx.set_font_size(opts.font_size);
-        ctx.select_font_face(family, cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+        if let Some(face) = &opts.font_face {
+            ctx.set_font_face(face);
+        } else {
+            ctx.select_font_face(family, cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+        }
         let cw = ctx.text_extents("0").map(|e| e.x_advance()).unwrap_or(8.5);
         let font_h = ctx.font_extents().map(|e| e.height()).unwrap_or(17.0);
         let row_h = font_h * 1.35;
@@ -1154,7 +1231,7 @@ impl Editor {
             OffsetBase::Decimal => "d",
             OffsetBase::Octal => "o",
         };
-        draw_str(ctx, area.x + pad, hy, &format!("Offset({base_letter})"), cols, opts.font_size, family, opts.fmt.offset_bold, opts.fmt.offset_italic, opts.fmt.offset_underline);
+        draw_str(ctx, area.x + pad, hy, &format!("Offset({base_letter})"), cols, opts.font_size, family, opts.font_face.as_ref(), opts.fmt.offset_bold, opts.fmt.offset_italic, opts.fmt.offset_underline);
         if opts.show_hex {
             for i in 0..bpr {
                 if i % opts.byte_group.max(1) as u64 != 0 {
@@ -1165,11 +1242,11 @@ impl Editor {
                 } else {
                     format!("{i:02x}")
                 };
-                draw_str(ctx, self.byte_hex_x(i), hy, &lbl, cols, opts.font_size, family, opts.fmt.offset_bold, opts.fmt.offset_italic, opts.fmt.offset_underline);
+                draw_str(ctx, self.byte_hex_x(i), hy, &lbl, cols, opts.font_size, family, opts.font_face.as_ref(), opts.fmt.offset_bold, opts.fmt.offset_italic, opts.fmt.offset_underline);
             }
         }
         if opts.show_text {
-            draw_str(ctx, self.byte_text_x(0), hy, "Decoded text", cols, opts.font_size, family, opts.fmt.offset_bold, opts.fmt.offset_italic, opts.fmt.offset_underline);
+            draw_str(ctx, self.byte_text_x(0), hy, "Decoded text", cols, opts.font_size, family, opts.font_face.as_ref(), opts.fmt.offset_bold, opts.fmt.offset_italic, opts.fmt.offset_underline);
         }
         ctx.set_source_rgb(0.75, 0.75, 0.75);
         ctx.set_line_width(1.0);
@@ -1193,7 +1270,7 @@ impl Editor {
                 let _ = ctx.fill();
             }
             let off_text = format!("{:0>width$}", fmt_offset_case(row_start, opts.offset_base, opts.hex_upper), width = digits);
-            draw_str(ctx, area.x + pad, baseline, &off_text, cols, opts.font_size, family, opts.fmt.offset_bold, opts.fmt.offset_italic, opts.fmt.offset_underline);
+            draw_str(ctx, area.x + pad, baseline, &off_text, cols, opts.font_size, family, opts.font_face.as_ref(), opts.fmt.offset_bold, opts.fmt.offset_italic, opts.fmt.offset_underline);
             // Orange gutter marker on rows starting at a bookmark.
             if self.bookmarks.iter().any(|b| *b == Some(row_start)) {
                 ctx.set_source_rgb(1.0, 0.55, 0.0);
@@ -1297,7 +1374,7 @@ impl Editor {
                     } else {
                         base_col
                     };
-                    draw_str(ctx, bx, baseline, &hx, col, opts.font_size, family, bold, italic, underline);
+                    draw_str(ctx, bx, baseline, &hx, col, opts.font_size, family, opts.font_face.as_ref(), bold, italic, underline);
                 }
                 if opts.show_text {
                     let ch = if info.undefined {
@@ -1311,7 +1388,7 @@ impl Editor {
                     } else {
                         base_col
                     };
-                    draw_str(ctx, tx, baseline, &ch.to_string(), col, opts.font_size, family, bold, italic, underline);
+                    draw_str(ctx, tx, baseline, &ch.to_string(), col, opts.font_size, family, opts.font_face.as_ref(), bold, italic, underline);
                 }
             }
         }
@@ -1423,24 +1500,29 @@ fn draw_str(
     rgb: (f64, f64, f64),
     size: f64,
     family: &str,
+    face: Option<&cairo::FontFace>,
     bold: bool,
     italic: bool,
     underline: bool,
 ) {
     ctx.set_font_size(size);
-    ctx.select_font_face(
-        family,
-        if italic {
-            cairo::FontSlant::Italic
-        } else {
-            cairo::FontSlant::Normal
-        },
-        if bold {
-            cairo::FontWeight::Bold
-        } else {
-            cairo::FontWeight::Normal
-        },
-    );
+    if let Some(f) = face {
+        ctx.set_font_face(f);
+    } else {
+        ctx.select_font_face(
+            family,
+            if italic {
+                cairo::FontSlant::Italic
+            } else {
+                cairo::FontSlant::Normal
+            },
+            if bold {
+                cairo::FontWeight::Bold
+            } else {
+                cairo::FontWeight::Normal
+            },
+        );
+    }
     ctx.set_source_rgb(rgb.0, rgb.1, rgb.2);
     let width = ctx.text_extents(s).map(|e| e.x_advance()).unwrap_or(0.0);
     ctx.move_to(x, baseline);
@@ -5062,6 +5144,7 @@ impl App {
             ui::PALETTE_LIGHT
         };
         ui_state.font_family = self.settings.font_family.clone();
+        ui_state.font_face = load_font_face(&self.settings.font_path);
         ui_state.font_size = self.settings.font_size as f64;
         let mut ui = Ui::new(ctx, &mut ui_state);
         ui.begin_frame();

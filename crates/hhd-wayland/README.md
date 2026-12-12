@@ -83,10 +83,13 @@ bar with submenus, tabs, modal dialogs, splitters, scroll regions):
   open-maximized, parallel-instances (stored), config reset
   mode, theme (light/dark), editor font family/size, format
   colours/backgrounds + bold/italic/underline flags, inspector hidden/order/renames, export
-  record lengths and C-export char/byte mode. Note: the
-  font-*file* setting is stored but not loaded (Cairo toy API
-  has no file-font entry point without the freetype backend);
-  family name (resolved via fontconfig) and size do apply.
+  record lengths and C-export char/byte mode. The font-*file*
+  setting (TTF/OTF path) is loaded via system FreeType +
+  Cairo's FT backend (linked directly, no extra crate); the
+  file's single face is used for all editor text (bold/italic
+  attributes fall back to that same face), and an unreadable
+  path silently falls back to the family-name font. Family
+  name (resolved via fontconfig) and size apply as before.
 - Output scaling (HiDPI via `wl_output.scale` + buffer scale),
   server-side decorations, multiple files from the command line
   and by drag-and-drop, Open/Save dialogs via the xdg portal (rfd).
