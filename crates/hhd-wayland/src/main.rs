@@ -69,6 +69,9 @@ struct WSettings {
     export_srecord_bpl: usize,
     create_backup: bool,
     open_maximized: bool,
+    window_width: u32,
+    window_height: u32,
+    window_maximized: bool,
     parallel_instances: bool,
     config_mode: String,
     theme: String,
@@ -110,6 +113,9 @@ impl Default for WSettings {
             export_srecord_bpl: 32,
             create_backup: true,
             open_maximized: false,
+            window_width: 1100,
+            window_height: 650,
+            window_maximized: false,
             parallel_instances: false,
             config_mode: "preserve".to_string(),
             theme: "default".to_string(),
@@ -221,6 +227,19 @@ fn load_settings() -> WSettings {
     }
     if let Some(b) = get("open_maximized").and_then(|x| x.as_bool()) {
         s.open_maximized = b;
+    }
+    if let Some(n) = get("window_width").and_then(|x| x.as_u64()) {
+        if (200..=10000).contains(&n) {
+            s.window_width = n as u32;
+        }
+    }
+    if let Some(n) = get("window_height").and_then(|x| x.as_u64()) {
+        if (200..=10000).contains(&n) {
+            s.window_height = n as u32;
+        }
+    }
+    if let Some(b) = get("window_maximized").and_then(|x| x.as_bool()) {
+        s.window_maximized = b;
     }
     if let Some(b) = get("parallel_instances").and_then(|x| x.as_bool()) {
         s.parallel_instances = b;
@@ -349,6 +368,9 @@ fn save_settings(s: &WSettings) {
         "export_srecord_bytes_per_line": s.export_srecord_bpl,
         "create_backups": s.create_backup,
         "open_maximized": s.open_maximized,
+        "window_width": s.window_width,
+        "window_height": s.window_height,
+        "window_maximized": s.window_maximized,
         "parallel_instances": s.parallel_instances,
         "config_mode": s.config_mode,
         "theme": s.theme,
@@ -1513,6 +1535,7 @@ struct App {
     applied_scale: i32,
     size: (u32, u32),
     configured: bool,
+    maximize_pending: bool,
     pool: Option<PoolData>,
     next_pool_gen: usize,
     pending_redraw: bool,
@@ -1597,8 +1620,10 @@ impl App {
         let xs = wm_base.get_xdg_surface(&surface, qh, ());
         let tl = xs.get_toplevel(qh, ());
         tl.set_app_id("hhd".to_string());
-        if self.settings.open_maximized {
-            tl.set_maximized();
+        if self.settings.open_maximized || self.settings.window_maximized {
+            // Deferred until after the first configure ack
+            // (KWin ignores maximize requests sent before map).
+            self.maximize_pending = true;
         }
         xs.set_window_geometry(0, 0, self.size.0 as i32, self.size.1 as i32);
         self.update_title(&tl);
@@ -7680,6 +7705,12 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for App {
             xs.ack_configure(serial);
             state.configured = true;
             state.dirty = true;
+            if state.maximize_pending {
+                state.maximize_pending = false;
+                if let Some(tl) = state.toplevel.as_ref() {
+                    tl.set_maximized();
+                }
+            }
         }
     }
 }
@@ -7694,10 +7725,22 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
                     state.request_quit();
                 }
             }
-            xdg_toplevel::Event::Configure { width, height, .. } => {
+            xdg_toplevel::Event::Configure { width, height, states } => {
                 if width > 0 && height > 0 {
                     state.size = (width as u32, height as u32);
                     state.dirty = true;
+                }
+                // Persist size + maximized state for restart
+                // restore (Wayland has no client-set position).
+                // The maximized size is NOT stored as the normal
+                // size, mirroring Win32's separate normal rect.
+                // states arrive as raw enum bytes; maximized = 1
+                // (xdg-shell.xml <entry name="maximized" value="1"/>).
+                let maximized = states.iter().any(|s| *s == 1);
+                state.settings.window_maximized = maximized;
+                if !maximized && width > 0 && height > 0 {
+                    state.settings.window_width = width as u32;
+                    state.settings.window_height = height as u32;
                 }
             }
             _ => {}
@@ -8082,6 +8125,7 @@ fn main() {
     let qh = queue.handle();
     conn.display().get_registry(&qh, ());
 
+    let init_size = (settings.window_width.max(200), settings.window_height.max(200));
     let mut state = App {
         running: true,
         tabs,
@@ -8098,8 +8142,9 @@ fn main() {
         toplevel_decoration: None,
         scale: 1,
         applied_scale: 0,
-        size: (1100, 650),
+        size: init_size,
         configured: false,
+        maximize_pending: false,
         pool: None,
         next_pool_gen: 0,
         pending_redraw: false,
