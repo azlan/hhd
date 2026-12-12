@@ -15,7 +15,7 @@ use std::collections::{HashMap, VecDeque};
 
 pub type Rgb = (f64, f64, f64);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Rect {
     pub x: f64,
     pub y: f64,
@@ -135,6 +135,9 @@ pub struct UiState {
     pub press_claimed: bool,
     pub active: Option<String>,
     pub wheel: i64,
+    pub wheel_x: i64,
+    /// Fractional horizontal-axis accumulator (smooth scroll).
+    pub wheel_x_acc: f64,
     pub keys: VecDeque<KeyEv>,
     pub focus: Option<String>,
     pub submitted: Option<String>,
@@ -179,6 +182,9 @@ impl UiState {
     }
     pub fn on_wheel(&mut self, steps: i64) {
         self.wheel += steps;
+    }
+    pub fn on_wheel_x(&mut self, steps: i64) {
+        self.wheel_x += steps;
     }
     pub fn push_key(&mut self, key: KeyEv) {
         self.keys.push_back(key);
@@ -294,6 +300,7 @@ impl<'a> Ui<'a> {
         self.st.right_press = None;
         self.st.release = None;
         self.st.wheel = 0;
+        self.st.wheel_x = 0;
         self.st.keys.clear();
     }
 

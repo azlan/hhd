@@ -512,6 +512,9 @@ struct Metrics {
     group: usize,
     show_hex: bool,
     show_text: bool,
+    hscroll: u64,
+    vis: u64,
+    sb_rect: Rect,
 }
 
 struct Editor {
@@ -522,6 +525,7 @@ struct Editor {
     insert_mode: bool,
     anchor: Option<u64>,
     scroll_row: u64,
+    hscroll_bytes: i64,
     bookmarks: [Option<u64>; 10],
     metrics: Metrics,
 }
@@ -536,6 +540,7 @@ impl Editor {
             insert_mode: false,
             anchor: None,
             scroll_row: 0,
+            hscroll_bytes: 0,
             bookmarks: [None; 10],
             metrics: Metrics {
                 cw: 8.5,
@@ -764,16 +769,20 @@ impl Editor {
         }
         let row = self.scroll_row + rowf.floor() as u64;
         let row_start = row * m.bpr;
+        let vis_count = if m.vis == 0 && m.hscroll == 0 { m.bpr } else { m.vis };
+        if vis_count == 0 {
+            return None;
+        }
         // nearest nibble slot by center distance (handles group gaps)
         let mut best: Option<(f64, u64, u8, Column)> = None;
-        for i in 0..m.bpr {
+        for i in 0..vis_count {
             if m.show_hex {
                 let bx = self.byte_hex_x(i);
                 for slot in 0..2u8 {
                     let cx = bx + slot as f64 * m.cw + m.cw / 2.0;
                     let d = (x - cx).abs();
                     if best.is_none_or(|(bd, _, _, _)| d < bd) {
-                        best = Some((d, row_start + i, slot, Column::Hex));
+                        best = Some((d, row_start + m.hscroll + i, slot, Column::Hex));
                     }
                 }
             }
@@ -783,15 +792,15 @@ impl Editor {
                     let cx = tx + slot as f64 * m.cw / 2.0 + if slot == 0 { m.cw * 0.25 } else { m.cw * 0.75 };
                     let d = (x - cx).abs();
                     if best.is_none_or(|(bd, _, _, _)| d < bd) {
-                        best = Some((d, row_start + i, slot, Column::Text));
+                        best = Some((d, row_start + m.hscroll + i, slot, Column::Text));
                     }
                 }
             }
         }
         let (_, byte, slot, col) = best?;
         // only accept clicks in the column areas (not header/gaps far away)
-        let in_hex = m.show_hex && x >= m.hex_x0 - m.cw && x <= self.byte_hex_x(m.bpr - 1) + 3.0 * m.cw;
-        let in_text = m.show_text && x >= m.text_x0 - m.cw && x <= self.byte_text_x(m.bpr - 1) + 2.0 * m.cw;
+        let in_hex = m.show_hex && x >= m.hex_x0 - m.cw && x <= self.byte_hex_x(vis_count - 1) + 3.0 * m.cw;
+        let in_text = m.show_text && x >= m.text_x0 - m.cw && x <= self.byte_text_x(vis_count - 1) + 2.0 * m.cw;
         if !in_hex && !in_text {
             return None;
         }
@@ -846,6 +855,9 @@ impl Editor {
             };
         let text_x0 = hex_x0 + hex_width + 2.0 * cw;
         let rows = (((area.h - header_h) / row_h).floor() as i64).max(1) as u64;
+        self.hscroll_bytes = self.hscroll_bytes.clamp(0, bpr as i64);
+        let hs = self.hscroll_bytes as u64;
+        let vis = bpr - hs;
         self.metrics = Metrics {
             cw,
             row_h,
@@ -858,6 +870,14 @@ impl Editor {
             group: opts.byte_group,
             show_hex: opts.show_hex,
             show_text: opts.show_text,
+            hscroll: hs,
+            vis,
+            sb_rect: Rect::new(
+                area.right() - 14.0,
+                area.y + header_h,
+                14.0,
+                (area.h - header_h).max(0.0),
+            ),
         };
 
         // Background only inside our area (menu/toolbar/tabs are
@@ -914,7 +934,12 @@ impl Editor {
                 ctx.close_path();
                 let _ = ctx.fill();
             }
-            let infos = self.doc.read_range_info(row_start, bpr).unwrap_or_default();
+            let vis_start = row_start + hs;
+            let infos = if vis > 0 && vis_start <= self.len() {
+                self.doc.read_range_info(vis_start, vis).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             for (i, info) in infos.iter().enumerate() {
                 let byte = row_start + i as u64;
                 let g = byte * 2;
@@ -986,13 +1011,14 @@ impl Editor {
             for r in 0..rows {
                 let row_idx = self.scroll_row + r;
                 let row_start = row_idx * bpr;
-                let row_end = row_start + bpr;
-                if row_end <= hstart || row_start >= hend {
+                let vis_start = row_start + hs;
+                let row_end = vis_start + vis;
+                if row_end <= hstart || vis_start >= hend || vis == 0 {
                     continue;
                 }
                 let y_top = area.y + header_h + r as f64 * row_h;
-                let first = hstart.max(row_start) - row_start;
-                let last = hend.min(row_end) - row_start;
+                let first = hstart.max(vis_start) - vis_start;
+                let last = hend.min(row_end) - vis_start;
                 if opts.show_hex {
                     let x0 = self.byte_hex_x(first) - 1.0;
                     let x1 = self.byte_hex_x(last - 1) + 2.0 * cw + 1.0;
@@ -1012,10 +1038,18 @@ impl Editor {
         // column). Hidden entirely while a dialog/text field owns
         // the keyboard (show_caret = false from the App).
         let caret_row = self.caret / bpr;
-        if show_caret && caret_row >= self.scroll_row && caret_row < self.scroll_row + rows {
+        let caret_idx = self
+            .caret
+            .checked_sub(caret_row * bpr + hs)
+            .filter(|d| *d < vis);
+        if show_caret
+            && caret_row >= self.scroll_row
+            && caret_row < self.scroll_row + rows
+            && caret_idx.is_some()
+        {
             let r = (caret_row - self.scroll_row) as f64;
             let y_top = area.y + header_h + r * row_h;
-            let idx = self.caret % bpr;
+            let idx = caret_idx.unwrap();
             let hex_cx = self.byte_hex_x(idx) + self.slot as f64 * cw;
             let text_cx = self.byte_text_x(idx) + self.slot as f64 * (cw / 2.0);
             let (ax, gx, gw) = if self.text_col {
@@ -1037,6 +1071,31 @@ impl Editor {
                 ctx.rectangle(gx - 1.0, y_top + 2.0, gw + 1.0, row_h - 4.0);
                 let _ = ctx.stroke();
                 ctx.set_dash(&[], 0.0);
+            }
+        }
+
+        // Vertical scrollbar (14px track below the header).
+        {
+            let sb = self.metrics.sb_rect;
+            if sb.h > 0.0 {
+                ctx.set_source_rgb(0.87, 0.87, 0.87);
+                ctx.rectangle(sb.x, sb.y, sb.w, sb.h);
+                let _ = ctx.fill();
+                let total_rows = (self.len() / bpr).saturating_add(1);
+                let max_scroll = total_rows.saturating_sub(rows);
+                let thumb_h = if total_rows > 0 {
+                    ((rows as f64 / total_rows as f64) * sb.h).clamp(20.0, sb.h)
+                } else {
+                    sb.h
+                };
+                let thumb_y = if max_scroll > 0 {
+                    sb.y + (self.scroll_row as f64 / max_scroll as f64) * (sb.h - thumb_h)
+                } else {
+                    sb.y
+                };
+                ctx.set_source_rgb(0.55, 0.55, 0.55);
+                ctx.rectangle(sb.x + 1.0, thumb_y, sb.w - 2.0, thumb_h);
+                let _ = ctx.fill();
             }
         }
     }
@@ -1506,6 +1565,7 @@ struct App {
     // pointer drag / double-click tracking
     left_down: bool,
     dragging: bool,
+    sb_dragging: bool,
     drag_anchor_g: u64,
     last_click: Option<(Instant, (f64, f64))>,
     // right-click context menu
@@ -4008,6 +4068,18 @@ impl App {
         Some((s, e))
     }
 
+    /// Set a tab's scroll_row from a scrollbar pointer Y
+    /// (ratio over the whole track, clamped to max scroll).
+    fn scroll_from_sb(&mut self, tab: usize, py: f64) {
+        let ed = &mut self.tabs[tab];
+        let sb = ed.metrics.sb_rect;
+        let bpr = ed.metrics.bpr.max(1);
+        let total = (ed.len() / bpr).saturating_add(1);
+        let max_scroll = total.saturating_sub(ed.metrics.rows);
+        let ratio = ((py - sb.y) / sb.h.max(1.0)).clamp(0.0, 1.0);
+        ed.scroll_row = ((ratio * total as f64) as u64).min(max_scroll);
+    }
+
     fn word_select_at(&mut self, byte: u64) {
         let range = self.word_range_at(byte);
         let ed = &mut self.tabs[self.active];
@@ -4812,7 +4884,17 @@ impl App {
                     if let Some(tab) = pane_tab {
                         self.active = tab;
                     }
-                    if pane_tab.is_some() {
+                    let sb_hit = pane_tab.is_some_and(|tab| {
+                        let sb = self.tabs[tab].metrics.sb_rect;
+                        sb.h > 0.0 && sb.contains(px, py)
+                    });
+                    if sb_hit {
+                        // Scrollbar takes precedence over cell picking.
+                        self.sb_dragging = true;
+                        let tab = self.active;
+                        self.scroll_from_sb(tab, py);
+                        self.dirty = true;
+                    } else if pane_tab.is_some() {
                         if let Some((byte, slot, col)) = self.tabs[self.active].caret_at(px, py) {
                         let is_double = self.last_click.is_some_and(|(t, (lx, ly))| {
                             t.elapsed() < Duration::from_millis(400)
@@ -4848,6 +4930,13 @@ impl App {
                     }
                 }
             }
+        }
+        // Scrollbar drag: row follows the pointer ratio.
+        if self.sb_dragging && self.left_down && self.dialog.is_none() {
+            let py = ui.st.pointer.1;
+            let tab = self.active;
+            self.scroll_from_sb(tab, py);
+            self.dirty = true;
         }
         // Editor drag: while the left button is held after an
         // editor press, the caret follows the pointer slot and
@@ -4925,11 +5014,27 @@ impl App {
                 }
             } else if editor_rect.contains(ui.st.pointer.0, ui.st.pointer.1) {
                 let ed = &mut self.tabs[self.active];
-                let max_row = (ed.len() / ed.metrics.bpr.max(1)).saturating_add(1);
-                let cur = ed.scroll_row as i64;
-                ed.scroll_row = (cur + steps * 3).clamp(0, max_row as i64) as u64;
+                if self.shift_down {
+                    // Shift+wheel scrolls horizontally (HxD).
+                    let bpr = ed.metrics.bpr.max(1) as i64;
+                    ed.hscroll_bytes = (ed.hscroll_bytes + steps).clamp(0, bpr);
+                } else {
+                    let max_row = (ed.len() / ed.metrics.bpr.max(1)).saturating_add(1);
+                    let cur = ed.scroll_row as i64;
+                    ed.scroll_row = (cur + steps * 3).clamp(0, max_row as i64) as u64;
+                }
                 self.dirty = true;
             }
+        }
+        // Horizontal wheel / trackpad X scroll.
+        if ui.st.wheel_x != 0
+            && self.dialog.is_none()
+            && editor_rect.contains(ui.st.pointer.0, ui.st.pointer.1)
+        {
+            let ed = &mut self.tabs[self.active];
+            let bpr = ed.metrics.bpr.max(1) as i64;
+            ed.hscroll_bytes = (ed.hscroll_bytes + ui.st.wheel_x).clamp(0, bpr);
+            self.dirty = true;
         }
         ui.end_frame();
         drop(ui);
@@ -7495,6 +7600,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                             state.ui.on_release(x, y);
                             state.left_down = false;
                             state.dragging = false;
+                            state.sb_dragging = false;
                         }
                     }
                     _ => {}
@@ -7503,11 +7609,21 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
             wl_pointer::Event::AxisDiscrete { axis, discrete } => {
                 if axis == WEnum::Value(wl_pointer::Axis::VerticalScroll) {
                     state.ui.on_wheel(discrete as i64);
+                } else if axis == WEnum::Value(wl_pointer::Axis::HorizontalScroll) {
+                    state.ui.on_wheel_x(discrete as i64);
                 }
             }
             wl_pointer::Event::Axis { axis, value, .. } => {
                 if axis == WEnum::Value(wl_pointer::Axis::VerticalScroll) && value.abs() >= 10.0 {
                     state.ui.on_wheel(if value > 0.0 { 1 } else { -1 });
+                } else if axis == WEnum::Value(wl_pointer::Axis::HorizontalScroll) {
+                    // Accumulate smooth trackpad values into steps.
+                    state.ui.wheel_x_acc += value / 10.0;
+                    let steps = state.ui.wheel_x_acc.trunc() as i64;
+                    if steps != 0 {
+                        state.ui.wheel_x_acc -= steps as f64;
+                        state.ui.on_wheel_x(steps);
+                    }
                 }
             }
             _ => {}
@@ -7742,6 +7858,7 @@ fn main() {
         blink_sig: (usize::MAX, 0, false, None),
         left_down: false,
         dragging: false,
+        sb_dragging: false,
         drag_anchor_g: 0,
         last_click: None,
         ctx_menu: None,
