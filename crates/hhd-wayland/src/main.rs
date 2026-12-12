@@ -1219,7 +1219,9 @@ impl Editor {
             return None;
         }
         let byte = byte.min(self.len());
-        let slot = if byte >= self.len() { 0 } else { slot };
+        // Text column: caret always at the char start (canon
+        // pos_to_offset returns nibble 0 for text hits).
+        let slot = if col == Column::Text || byte >= self.len() { 0 } else { slot };
         Some((byte, slot, col))
     }
 
@@ -5902,7 +5904,6 @@ impl App {
                         if is_double && col == Column::Text {
                             self.word_select_at(byte);
                         } else {
-                            let press_g = byte * 2 + slot as u64;
                             let ed = &mut self.tabs[self.active];
                             ed.text_col = col == Column::Text;
                             if self.shift_down {
@@ -5912,7 +5913,11 @@ impl App {
                                 self.drag_anchor_g = ed.anchor.unwrap();
                             } else {
                                 ed.anchor = None;
-                                self.drag_anchor_g = press_g;
+                                // Drag anchor snaps to the byte's
+                                // slot 0 (canon WM_LBUTTONDOWN +
+                                // first MOUSEMOVE), even when the
+                                // press landed on the second nibble.
+                                self.drag_anchor_g = byte * 2;
                             }
                             ed.caret = byte;
                             ed.slot = slot;
@@ -5948,7 +5953,10 @@ impl App {
                     }
                     ed.text_col = col == Column::Text;
                     ed.caret = byte;
-                    ed.slot = slot;
+                    // Dragging end snaps to slot 0 (canon: caret
+                    // bar at the byte start, never between
+                    // nibbles mid-drag).
+                    ed.slot = 0;
                     if ed.anchor == Some(ed.caret_g()) {
                         ed.anchor = None;
                     }
