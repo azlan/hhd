@@ -5036,6 +5036,12 @@ impl App {
             ed.hscroll_bytes = (ed.hscroll_bytes + ui.st.wheel_x).clamp(0, bpr);
             self.dirty = true;
         }
+        // Text-field Ctrl+C/X: publish to the Wayland clipboard.
+        if let Some(txt) = ui.st.clipboard_out.take() {
+            if let Some(qh) = self.qh_stored.clone() {
+                self.set_clipboard(&qh, txt);
+            }
+        }
         ui.end_frame();
         drop(ui);
         self.ui = ui_state;
@@ -7879,6 +7885,17 @@ fn main() {
         }
         // background checksum/statistics results
         state.poll_background();
+        // Text-field Ctrl+V: fetch clipboard text for the field.
+        if let Some(fid) = state.ui.paste_request.take() {
+            if let Some(text) = state.receive_clipboard_text(&conn) {
+                if !text.is_empty() {
+                    // Single-line fields: strip newlines.
+                    let text: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+                    state.ui.pending_paste = Some((fid, text));
+                    state.dirty = true;
+                }
+            }
+        }
         // Redraw before blocking: actions executed during the last
         // draw (e.g. opening a dialog) set dirty again. If both
         // buffers are busy, redraw returns false and we dispatch

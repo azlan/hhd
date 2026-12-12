@@ -157,6 +157,12 @@ pub struct UiState {
     pub font_family: String,
     /// Editor font size override (0 = per-widget default).
     pub font_size: f64,
+    /// Text copied with Ctrl+C/X in a field (drained by the app).
+    pub clipboard_out: Option<String>,
+    /// Field id requesting a paste (Ctrl+V in a field).
+    pub paste_request: Option<String>,
+    /// Clipboard text to splice into a field (set by the app).
+    pub pending_paste: Option<(String, String)>,
     fields: HashMap<String, FieldState>,
 }
 
@@ -523,8 +529,31 @@ impl<'a> Ui<'a> {
             self.claim_press(id, r);
             if self.st.active.as_deref() == Some(id) {
                 self.st.focus = Some(id.to_string());
+                // Click-to-position: cursor at the char boundary
+                // nearest the press X (accounting for scroll dx).
+                // Computed before borrowing the field state.
+                let mut new_cursor = value.len();
+                if let Some((px, _)) = self.st.press {
+                    let avail0 = (r.w - 10.0).max(10.0);
+                    let w_before = self.measure(value, FontKind::Sans, 13.0);
+                    let dx = if w_before > avail0 { avail0 - w_before } else { 0.0 };
+                    let target = (px - r.x - 5.0 - dx).max(0.0);
+                    let mut bestd = f64::MAX;
+                    let mut idx = 0usize;
+                    loop {
+                        let d = (self.measure(&value[..idx], FontKind::Sans, 13.0) - target).abs();
+                        if d < bestd {
+                            bestd = d;
+                            new_cursor = idx;
+                        }
+                        if idx >= value.len() {
+                            break;
+                        }
+                        idx = next_char_boundary(value, idx);
+                    }
+                }
                 let st = self.st.fields.entry(id.to_string()).or_default();
-                st.cursor = value.len();
+                st.cursor = new_cursor;
                 st.anchor = None;
                 self.st.active = None;
             }
@@ -536,6 +565,17 @@ impl<'a> Ui<'a> {
 
         let mut outcome = FieldOutcome::None;
         if focused {
+            // Extract app-delivered paste text before borrowing st.
+            let paste_text = if self
+                .st
+                .pending_paste
+                .as_ref()
+                .is_some_and(|(fid, _)| fid == id)
+            {
+                Some(self.st.pending_paste.take().unwrap().1)
+            } else {
+                None
+            };
             let st = self.st.fields.entry(id.to_string()).or_default();
             if st.cursor > value.len() {
                 st.cursor = value.len();
@@ -543,21 +583,53 @@ impl<'a> Ui<'a> {
             if st.anchor.is_some_and(|a| a > value.len()) {
                 st.anchor = Some(value.len());
             }
+            let sel_range = |st: &FieldState, len: usize| -> (usize, usize) {
+                match st.anchor {
+                    Some(a) => (a.min(st.cursor).min(len), a.max(st.cursor).min(len)),
+                    None => (st.cursor.min(len), st.cursor.min(len)),
+                }
+            };
+            // Splice clipboard text delivered by the app (Ctrl+V).
+            if let Some(text) = paste_text {
+                let (lo, hi) = sel_range(st, value.len());
+                value.replace_range(lo..hi, &text);
+                st.cursor = lo + text.len();
+                st.anchor = None;
+                outcome = FieldOutcome::Changed;
+            }
             let mut keys: Vec<KeyEv> = Vec::new();
             while let Some(k) = self.st.keys.pop_front() {
                 keys.push(k);
             }
+            let mut clip_out: Option<String> = None;
+            let mut paste_req = false;
             for k in keys {
-                let sel_range = |st: &FieldState, len: usize| -> (usize, usize) {
-                    match st.anchor {
-                        Some(a) => (a.min(st.cursor).min(len), a.max(st.cursor).min(len)),
-                        None => (st.cursor.min(len), st.cursor.min(len)),
-                    }
-                };
                 if k.ctrl {
-                    if k.sym == KEY_a {
-                        st.anchor = Some(0);
-                        st.cursor = value.len();
+                    match k.sym {
+                        s if s == KEY_a => {
+                            st.anchor = Some(0);
+                            st.cursor = value.len();
+                        }
+                        s if s == KEY_c => {
+                            let (lo, hi) = sel_range(st, value.len());
+                            if lo < hi {
+                                clip_out = Some(value[lo..hi].to_string());
+                            }
+                        }
+                        s if s == KEY_x => {
+                            let (lo, hi) = sel_range(st, value.len());
+                            if lo < hi {
+                                clip_out = Some(value[lo..hi].to_string());
+                                value.replace_range(lo..hi, "");
+                                st.cursor = lo;
+                                st.anchor = None;
+                                outcome = FieldOutcome::Changed;
+                            }
+                        }
+                        s if s == KEY_v => {
+                            paste_req = true;
+                        }
+                        _ => {}
                     }
                     continue;
                 }
@@ -652,6 +724,12 @@ impl<'a> Ui<'a> {
                         }
                     }
                 }
+            }
+            if let Some(t) = clip_out {
+                self.st.clipboard_out = Some(t);
+            }
+            if paste_req {
+                self.st.paste_request = Some(id.to_string());
             }
             if matches!(outcome, FieldOutcome::Submitted) {
                 self.st.submitted = Some(id.to_string());
