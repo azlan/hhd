@@ -283,6 +283,12 @@ impl Builder {
             if sel >= 0 {
                 SendMessageW(hwnd, CB_SETCURSEL, sel as usize, 0);
             }
+            // Taller fixed items: the default item height clips font
+            // descenders (g/y/p) at high DPI. CB_SETITEMHEIGHT = 0x153;
+            // wParam 0 = list items, -1 (usize::MAX) = edit field.
+            let item_h = scale(20, self.dpi);
+            SendMessageW(hwnd, 0x153, 0, item_h as isize);
+            SendMessageW(hwnd, 0x153, usize::MAX, item_h as isize);
         }
         hwnd
     }
