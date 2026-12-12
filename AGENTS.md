@@ -32,6 +32,16 @@ crates/hhd-wayland/ ALT FRONTEND (Linux-only): raw Wayland protocol + Cairo
                    combos/menus/tabs/dialogs). Binary `hhd-wayland`.
                    Settings in ~/.config/hhd/hhd-wayland.json (separate
                    from hhd.jsonc).
+crates/hhd-win32/  ALT FRONTEND (Windows-only): pure Win32 API via
+                   windows-sys (no egui/winit, no .rc resources), GDI
+                   painting, native controls/menus/file dialogs. Main
+                   window replicates the HxD layout from live screenshots
+                   (menu bar, icon toolbar + combos, tabs, hex view,
+                   Special editors inspector, bottom Results pane,
+                   segmented status bar). Per-monitor DPI aware v2
+                   (HxD itself is DPI-unaware/blurry at 200%). Binary
+                   `hhd-win32`. Settings in %APPDATA%\HHD\hhd-win32.json
+                   (separate from hhd.jsonc). Non-Windows builds stub out.
 ```
 
 Rules: frontend never parses formats or interprets bytes itself — it only
