@@ -5,7 +5,7 @@ Cairo — no toolkit. The same `hhd-core` backend
 (piece-table document, search, inspector data, encodings) drives it;
 all platform code lives in `main.rs` plus the `ui.rs` widget toolkit.
 
-Dependencies: `wayland-client`, `wayland-protocols`, `cairo-rs`
+Dependencies: `wayland-client`, `wayland-cursor`, `wayland-protocols`, `cairo-rs`
 (system Cairo library), `xkbcommon` (system libxkbcommon for keymap
 handling). Window decorations are server-side (negotiated via
 `zxdg-decoration-v1`), the app_id is `hhd` (same desktop file/icon

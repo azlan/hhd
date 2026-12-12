@@ -151,6 +151,8 @@ pub struct UiState {
     /// late by `combo_overlay()`: (id, header rect, options, current).
     pub combo_overlay: Option<(String, Rect, Vec<String>, String)>,
     pub block_rects: Vec<Rect>,
+    /// Text-field rects drawn this frame (pointer cursor shape).
+    pub text_rects: Vec<Rect>,
     pub scroll_regions: Vec<(String, Rect)>,
     pub palette: Palette,
     /// Editor font family override (empty = "Monospace").
@@ -308,6 +310,7 @@ impl<'a> Ui<'a> {
     pub fn begin_frame(&mut self) {
         self.st.block_rects.clear();
         self.st.scroll_regions.clear();
+        self.st.text_rects.clear();
         self.st.press_claimed = false;
         self.st.claim_priority = false;
     }
@@ -568,6 +571,7 @@ impl<'a> Ui<'a> {
     /// field has focus (focus set by clicking it). Returns outcome.
     pub fn text_field(&mut self, id: &str, r: Rect, value: &mut String, enabled: bool) -> FieldOutcome {
         use xkbcommon::xkb::keysyms::*;
+        self.st.text_rects.push(r);
         if enabled {
             self.claim_press(id, r);
             if self.st.active.as_deref() == Some(id) {

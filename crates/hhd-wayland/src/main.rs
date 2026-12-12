@@ -40,6 +40,11 @@ use wayland_client::{
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
+use wayland_protocols::wp::cursor_shape::v1::client::{
+    wp_cursor_shape_device_v1::WpCursorShapeDeviceV1,
+    wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+    wp_cursor_shape_device_v1::Shape as CursorShapeEnum,
+};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use xkbcommon::xkb::{
     self, Context, KeyDirection, Keymap, State, STATE_MODS_DEPRESSED, STATE_MODS_LATCHED,
@@ -2005,6 +2010,19 @@ struct CtxMenu {
     highlight: Option<usize>,
 }
 
+struct CursorDevice {
+    pointer: wl_pointer::WlPointer,
+    device: WpCursorShapeDeviceV1,
+    enter_serial: u32,
+    shape: Option<CursorShape>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CursorShape {
+    Arrow,
+    Text,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum ToolFocus {
     Editor,
@@ -2082,6 +2100,11 @@ struct App {
     inspector_rect: Rect,
     results_rect: Rect,
     tool_focus: ToolFocus,
+    cursor_theme: Option<wayland_cursor::CursorTheme>,
+    cursor_surface: Option<wl_surface::WlSurface>,
+    cursor_shape: Option<CursorShape>,
+    cursor_shape_manager: Option<WpCursorShapeManagerV1>,
+    cursor_devices: Vec<CursorDevice>,
     dialog_rect: Option<Rect>,
     pending_clipboard: Option<Action>,
     qh_stored: Option<QueueHandle<App>>,
@@ -3837,6 +3860,135 @@ impl App {
                 self.dirty = true;
             }
         }
+    }
+
+    /// Record a pointer enter (device + latest enter serial,
+    /// which set_shape/set_cursor must use).
+    fn note_pointer_enter(&mut self, pointer: &wl_pointer::WlPointer, qh: &QueueHandle<Self>, serial: u32) {
+        if let Some(d) = self.cursor_devices.iter_mut().find(|d| &d.pointer == pointer) {
+            d.enter_serial = serial;
+            return;
+        }
+        if let Some(manager) = self.cursor_shape_manager.clone() {
+            let device = manager.get_pointer(pointer, qh, ());
+            self.cursor_devices.push(CursorDevice {
+                pointer: pointer.clone(),
+                device,
+                enter_serial: serial,
+                shape: None,
+            });
+        }
+    }
+
+    /// Set the pointer cursor shape for the current position:
+    /// text beam over the editor and text fields, arrow
+    /// elsewhere. Without this the compositor keeps whatever
+    /// shape the previous surface set (sticky I-beam bug).
+    fn update_pointer_cursor(
+        &mut self,
+        pointer: &wl_pointer::WlPointer,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+        force: bool,
+    ) {
+        let (x, y) = self.ui.pointer;
+        let in_text = self.ui.text_rects.iter().any(|r| r.contains(x, y));
+        let desired = if in_text || (self.dialog.is_none() && self.editor_rect.contains(x, y)) {
+            CursorShape::Text
+        } else {
+            CursorShape::Arrow
+        };
+        // Preferred: cursor-shape-v1 set_shape (no buffer
+        // surface). Serial must be this pointer's latest
+        // enter serial.
+        if self.cursor_shape_manager.is_some() {
+            let pos = self
+                .cursor_devices
+                .iter()
+                .position(|d| &d.pointer == pointer);
+            if let Some(pos) = pos {
+                let d = &mut self.cursor_devices[pos];
+                if !force && d.shape == Some(desired) {
+                    return;
+                }
+                if d.enter_serial == 0 {
+                    return;
+                }
+                let shape = match desired {
+                    CursorShape::Arrow => CursorShapeEnum::Default,
+                    CursorShape::Text => CursorShapeEnum::Text,
+                };
+                d.device.set_shape(d.enter_serial, shape);
+                d.shape = Some(desired);
+                if std::env::var_os("HHD_CURSOR_DEBUG").is_some() {
+                    eprintln!(
+                        "cursor: set_shape {desired:?} serial={} pos=({x:.0},{y:.0}) force={force}",
+                        d.enter_serial
+                    );
+                }
+                self.cursor_shape = Some(desired);
+                return;
+            }
+        }
+        if !force && self.cursor_shape == Some(desired) && self.cursor_surface.is_some() {
+            return;
+        }
+        let Some(shm) = self.shm.clone() else {
+            return;
+        };
+        let Some(compositor) = self.compositor.clone() else {
+            return;
+        };
+        if self.cursor_theme.is_none() {
+            // Nominal logical size: the compositor applies
+            // output scaling to cursor buffers itself, so
+            // multiplying by the output scale here doubles
+            // the rendered pointer. XCURSOR_SIZE (read by
+            // load_or) still overrides when set.
+            self.cursor_theme =
+                wayland_cursor::CursorTheme::load_or(conn, shm, "default", 24).ok();
+        }
+        let Some(theme) = self.cursor_theme.as_mut() else {
+            return;
+        };
+        let name = match desired {
+            CursorShape::Arrow => "left_ptr",
+            CursorShape::Text => "xterm",
+        };
+        let mut grabbed = theme.get_cursor(name).map(|c| {
+            let img = &c[0];
+            (img.clone(), img.hotspot())
+        });
+        if grabbed.is_none() {
+            grabbed = theme.get_cursor("left_ptr").map(|c| {
+                let img = &c[0];
+                (img.clone(), img.hotspot())
+            });
+        }
+        let Some((buffer, hotspot)) = grabbed else {
+            if std::env::var_os("HHD_CURSOR_DEBUG").is_some() {
+                eprintln!("cursor: no cursor image for {desired:?}");
+            }
+            return;
+        };
+        if std::env::var_os("HHD_CURSOR_DEBUG").is_some() {
+            eprintln!(
+                "cursor: set {desired:?} serial={} hotspot={hotspot:?} pos=({x:.0},{y:.0}) force={force}",
+                self.serial
+            );
+        }
+        if self.cursor_surface.is_none() {
+            self.cursor_surface = Some(compositor.create_surface(qh, ()));
+        }
+        let surface = self.cursor_surface.as_ref().unwrap();
+        // Attach before set_cursor: the compositor snapshots
+        // the surface buffer at set_cursor time, so attaching
+        // first is what makes the new shape (not the shape
+        // inherited from the previous surface) take effect.
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        pointer.set_cursor(self.serial, Some(surface), hotspot.0 as i32, hotspot.1 as i32);
+        self.cursor_shape = Some(desired);
     }
 
     /// Alt+F7 / Shift+Alt+F7: cycle keyboard focus between the
@@ -8354,6 +8506,8 @@ fn utc_stamp_now() -> String {
 
 delegate_noop!(App: ignore wl_compositor::WlCompositor);
 delegate_noop!(App: ignore wl_surface::WlSurface);
+delegate_noop!(App: ignore WpCursorShapeManagerV1);
+delegate_noop!(App: ignore WpCursorShapeDeviceV1);
 delegate_noop!(App: ignore wl_shm::WlShm);
 delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(App: ignore wl_data_device_manager::WlDataDeviceManager);
@@ -8392,6 +8546,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
                 }
                 "wl_output" => {
                     registry.bind::<wl_output::WlOutput, _, _>(name, version.min(2), qh, ());
+                }
+                "wp_cursor_shape_manager_v1" => {
+                    state.cursor_shape_manager =
+                        Some(registry.bind::<WpCursorShapeManagerV1, _, _>(name, version.min(2), qh, ()));
                 }
                 "zxdg_decoration_manager_v1" => {
                     state.decoration_manager = Some(registry.bind::<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1, _, _>(name, version.min(1), qh, ()));
@@ -8588,14 +8746,17 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
 }
 
 impl Dispatch<wl_pointer::WlPointer, ()> for App {
-    fn event(state: &mut Self, _: &wl_pointer::WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(state: &mut Self, pointer: &wl_pointer::WlPointer, event: wl_pointer::Event, _: &(), conn: &Connection, qh: &QueueHandle<Self>) {
         match event {
             wl_pointer::Event::Enter { serial, surface_x, surface_y, .. } => {
                 state.serial = serial;
                 state.ui.on_move(surface_x, surface_y);
+                state.note_pointer_enter(pointer, qh, serial);
+                state.update_pointer_cursor(pointer, conn, qh, true);
             }
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
                 state.ui.on_move(surface_x, surface_y);
+                state.update_pointer_cursor(pointer, conn, qh, false);
             }
             wl_pointer::Event::Button { serial, button, state: btn_state, .. } => {
                 state.serial = serial;
@@ -8617,6 +8778,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                         } else if button == 0x111 {
                             state.ui.on_right_press(x, y);
                         }
+                        state.update_pointer_cursor(pointer, conn, qh, true);
                     }
                     WEnum::Value(wl_pointer::ButtonState::Released) => {
                         if button == 0x110 {
@@ -8964,6 +9126,11 @@ fn main() {
         inspector_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
         results_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
         tool_focus: ToolFocus::Editor,
+        cursor_theme: None,
+        cursor_surface: None,
+        cursor_shape: None,
+        cursor_shape_manager: None,
+        cursor_devices: Vec::new(),
         dialog_rect: None,
         pending_clipboard: None,
         qh_stored: None,
