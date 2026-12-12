@@ -49,6 +49,7 @@ Future disk/RAM editors = new `ByteSource` impls (platform cfg), core unchanged.
 ## Build / test / run
 
 ```powershell
+taskkill /IM hhd.exe /F       # Windows: ALWAYS kill the running app before rebuilding — the linker cannot overwrite a running exe (os error 5 / "Access is denied")
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"   # rustc may not be on PATH in fresh shells
 cargo test -p hhd-core -p hhd-cli -p hhd-win32   # core logic + win32 tab/settings tests (hhd-wayland is Linux-only)
 cargo build -p hhd-win32      # debug: target\debug\hhd.exe
