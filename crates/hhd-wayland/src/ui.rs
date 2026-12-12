@@ -486,8 +486,23 @@ impl<'a> Ui<'a> {
         self.fill(r, bg);
         self.stroke(r, self.st.palette.border, 1.0);
         let fg = if enabled { self.st.palette.text } else { self.st.palette.text_dim };
-        let tw = self.measure(label, FontKind::Sans, 13.0);
-        self.text(r.x + (r.w - tw) / 2.0, r.y + (r.h - 16.0) / 2.0, label, FontKind::Sans, 13.0, fg);
+        // Close glyphs (tab ×, dialog ×): larger, and centred on
+        // the ink box rather than the generic 16px label shift.
+        let (fs, ty) = if label == "×" {
+            let fs = 17.0;
+            self.set_font(FontKind::Sans, fs);
+            let fh = self.ctx.font_extents().map(|e| e.height()).unwrap_or(fs * 1.2);
+            let ink_cy = self
+                .ctx
+                .text_extents(label)
+                .map(|e| e.y_bearing() + e.height() / 2.0)
+                .unwrap_or(0.0);
+            (fs, r.y + r.h / 2.0 - fh * 0.82 - ink_cy)
+        } else {
+            (13.0, r.y + (r.h - 16.0) / 2.0)
+        };
+        let tw = self.measure(label, FontKind::Sans, fs);
+        self.text(r.x + (r.w - tw) / 2.0, ty, label, FontKind::Sans, fs, fg);
         if enabled && self.released_inside(id, r) {
             self.st.active = None;
             self.st.focus = None;
