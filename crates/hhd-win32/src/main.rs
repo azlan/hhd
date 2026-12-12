@@ -107,6 +107,7 @@ pub const IDM_NEXT_TOOL: i32 = 20363;
 pub const IDM_PREV_TOOL: i32 = 20364;
 pub const IDM_REFRESH: i32 = 20365;
 pub const IDM_END_COMPARE: i32 = 20366;
+pub const IDM_CHECKSUM_SHOW: i32 = 20367; // Analysis > Checksums (show-only)
 pub const IDM_STATS: i32 = 20400;
 pub const IDM_COMPARE: i32 = 20402;
 pub const IDM_STUB_MEM: i32 = 20500;
@@ -1423,6 +1424,9 @@ impl App {
             if self.show_results {
                 let rt_h = s(22);
                 mv(self.res_tab_hwnd, 0, ry, w, rt_h);
+                if !self.res_tab_hwnd.is_null() {
+                    ShowWindow(self.res_tab_hwnd, SW_SHOW);
+                }
                 let row_y = ry + rt_h + s(3);
                 let is_check = self.results_tab == 0;
                 let vis = |hwnd: HWND, on: bool| {
@@ -1462,6 +1466,9 @@ impl App {
                 let list_y = row_y + s(28);
                 let exp_h = if is_check { s(24) } else { 0 };
                 mv(self.res_list, 0, list_y, w, (ry + results_h_px - list_y - exp_h).max(0));
+                if !self.res_list.is_null() {
+                    ShowWindow(self.res_list, SW_SHOW);
+                }
                 if is_check {
                     // expected-result row implemented as combo-algo row's
                     // edit positioned at the bottom via res_expected
@@ -1872,7 +1879,7 @@ fn build_menu() -> HMENU {
         // Analysis
         let analysis = mi_sub(bar, "&Analysis");
         mi(analysis, "&Statistics", IDM_STATS);
-        mi(analysis, "&Checksums...", IDM_CHECKSUM_PANE);
+        mi(analysis, "&Checksums...", IDM_CHECKSUM_SHOW);
         let dc = mi_sub(analysis, "&Data comparison");
         mi(dc, "Compare two files...", IDM_COMPARE);
         mi(dc, "End data comparison", IDM_END_COMPARE);
@@ -3046,23 +3053,32 @@ impl App {
                 self.layout_all(main);
                 self.invalidate_all();
             }
-            IDM_CHECKSUM_PANE | IDM_SEARCH_PANE => {
-                self.show_results = true;
-                self.results_tab = if id == IDM_SEARCH_PANE { 1 } else { 0 };
-                unsafe {
-                    SendMessageW(self.res_tab_hwnd, TCM_SETCURSEL, self.results_tab, 0);
-                }
-                self.layout_all(main);
-                self.refresh_results_list();
-                if self.results_tab == 0 && self.checksum_results.is_empty() && !self.checksum_calculating {
-                    self.spawn_checksums(main);
-                }
-                if self.results_tab == 1 {
-                    let lbl = format!("Search ({} hits)", self.search_results.len());
-                    let buf = wide(&lbl);
+            IDM_CHECKSUM_PANE | IDM_SEARCH_PANE | IDM_CHECKSUM_SHOW => {
+                // View-menu entries toggle (clicking the already-visible
+                // pane hides it); Analysis > Checksums only shows.
+                let tab = if id == IDM_SEARCH_PANE { 1 } else { 0 };
+                if id != IDM_CHECKSUM_SHOW && self.show_results && self.results_tab == tab {
+                    self.show_results = false;
+                    self.layout_all(main);
+                    self.invalidate_all();
+                } else {
+                    self.show_results = true;
+                    self.results_tab = tab;
                     unsafe {
-                        let mut tc = TCITEMW { mask: TCIF_TEXT, dwState: 0, dwStateMask: 0, pszText: buf.as_ptr() as *mut u16, cchTextMax: 0, iImage: -1, lParam: 0 };
-                        SendMessageW(self.res_tab_hwnd, TCM_SETITEMW, 1, &mut tc as *mut _ as isize);
+                        SendMessageW(self.res_tab_hwnd, TCM_SETCURSEL, self.results_tab, 0);
+                    }
+                    self.layout_all(main);
+                    self.refresh_results_list();
+                    if self.results_tab == 0 && self.checksum_results.is_empty() && !self.checksum_calculating {
+                        self.spawn_checksums(main);
+                    }
+                    if self.results_tab == 1 {
+                        let lbl = format!("Search ({} hits)", self.search_results.len());
+                        let buf = wide(&lbl);
+                        unsafe {
+                            let mut tc = TCITEMW { mask: TCIF_TEXT, dwState: 0, dwStateMask: 0, pszText: buf.as_ptr() as *mut u16, cchTextMax: 0, iImage: -1, lParam: 0 };
+                            SendMessageW(self.res_tab_hwnd, TCM_SETITEMW, 1, &mut tc as *mut _ as isize);
+                        }
                     }
                 }
             }
