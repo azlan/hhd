@@ -1,8 +1,11 @@
 fn main() {
-    // Embed hhd.ico so Explorer/taskbar show the app icon.
-    // Gate on the TARGET (not HOST cfg) so cross-compiling the
-    // Windows build from Linux also embeds the icon.
+    // Embed hhd.ico + the Common-Controls v6 / PerMonitorV2
+    // manifest so Explorer/taskbar show the app icon and combo
+    // dropdowns size correctly under per-monitor DPI. Gate on
+    // the TARGET (not HOST cfg) so cross-compiling the Windows
+    // build from Linux also embeds resources.
     println!("cargo:rerun-if-changed=hhd.ico");
+    println!("cargo:rerun-if-changed=hhd-win32.manifest");
     println!("cargo:rerun-if-changed=build.rs");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" {
@@ -12,23 +15,27 @@ fn main() {
     if target_env == "msvc" {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("hhd.ico");
+        res.set_manifest_file("hhd-win32.manifest");
         if let Err(e) = res.compile() {
-            println!("cargo:warning=icon embed failed: {e}");
+            println!("cargo:warning=icon/manifest embed failed: {e}");
         }
         return;
     }
-    // gnu target: compile the icon to a COFF object with windres
-    // and link it in directly.
-    let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
-    let ico = format!("{manifest}/hhd.ico").replace('\\', "\\\\");
+    // gnu target: compile icon + manifest to a COFF object with
+    // windres and link it in directly.
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let esc = |p: &str| p.replace('\\', "\\\\");
+    let ico = esc(&format!("{manifest_dir}/hhd.ico"));
+    let man = esc(&format!("{manifest_dir}/hhd-win32.manifest"));
     let out_dir = match std::env::var("OUT_DIR") {
         Ok(d) => d,
         Err(_) => return,
     };
-    let rc_path = format!("{out_dir}/hhd_icon.rc");
-    let obj_path = format!("{out_dir}/hhd_icon.o");
-    if std::fs::write(&rc_path, format!("1 ICON \"{ico}\"\n")).is_err() {
-        println!("cargo:warning=icon embed failed: cannot write .rc");
+    let rc_path = format!("{out_dir}/hhd_win32.rc");
+    let obj_path = format!("{out_dir}/hhd_win32_res.o");
+    let rc = format!("1 ICON \"{ico}\"\n1 RT_MANIFEST \"{man}\"\n");
+    if std::fs::write(&rc_path, rc).is_err() {
+        println!("cargo:warning=icon/manifest embed failed: cannot write .rc");
         return;
     }
     let windres = std::env::var("RC")
@@ -37,7 +44,7 @@ fn main() {
         .or_else(|| which("x86_64-w64-mingw32-windres"))
         .or_else(|| which("windres"));
     let Some(windres) = windres else {
-        println!("cargo:warning=icon embed skipped: no windres found");
+        println!("cargo:warning=icon/manifest embed skipped: no windres found");
         return;
     };
     let ok = std::process::Command::new(&windres)
@@ -48,7 +55,7 @@ fn main() {
     if ok {
         println!("cargo:rustc-link-arg={obj_path}");
     } else {
-        println!("cargo:warning=icon embed failed: windres failed");
+        println!("cargo:warning=icon/manifest embed failed: windres failed");
     }
 }
 

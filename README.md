@@ -5,9 +5,10 @@ hex/text editing, data inspector, find/replace, checksums, import/export,
 file tools, comparison and printing — built from observing the real HxD
 (2.5.0.0) as a black box. Strict backend/frontend split: `hhd-core` is a
 platform-agnostic library with no GUI dependencies (piece-table document,
-search, inspector, formats, encodings), `hhd-app` is the egui/eframe frontend
-(Windows and Linux/Wayland from the same eframe code), and `hhd-cli`
-drives the core headlessly, which also serves as proof the backend needs no GUI.
+search, inspector, formats, encodings), `hhd-win32` is the Windows frontend
+(pure Win32 API + GDI), `hhd-wayland` is the Linux frontend (direct Wayland
+protocols + Cairo), and `hhd-cli` drives the core headlessly, which also
+serves as proof the backend needs no GUI.
 
 **Highlights**
 
@@ -53,8 +54,9 @@ drives the core headlessly, which also serves as proof the backend needs no GUI.
   tables — cross-checked against HxD captures.
 
 - **Preferences** (`Extras > Options`, Ctrl+Alt+O): General/View/Format/
-  Data-inspector/Export pages editing a draft settings copy, persisted to
-  `hhd.jsonc` (JSONC — comments and trailing commas OK). Analysis menu,
+  Data-inspector/Export pages editing a draft settings copy, persisted
+  per frontend (`hhd-win32.json` on Windows, `hhd-wayland.json` on Linux).
+  Analysis menu,
   HxD-layout menus throughout (File with Recent/Import/Export submenus,
   Edit with Copy-as, View setting submenus, Window document list).
 
@@ -71,53 +73,43 @@ Options dialog (Extras > Options):
 
 ## Build
 
-Requirements: a stable Rust toolchain (`cargo`). Windows and Linux are
-both supported from the same code (printing is Windows-only and reports
-so on Linux). On Fedora, the system libraries eframe links against come
-with e.g.:
+Requirements: a stable Rust toolchain (`cargo`). The Windows frontend
+(`hhd-win32`) builds with `build.bat`; the Linux frontend
+(`hhd-wayland`, direct Wayland protocols + Cairo) builds with
+`build.sh` (printing works on Windows and reports unsupported on Linux).
+On Fedora, the Linux build's system libraries come with e.g.:
 
 ```sh
-sudo dnf install gcc pkgconf-pkg-config libxkbcommon-devel \
-    wayland-devel libX11-devel libxcb-devel fontconfig-devel freetype-devel
+sudo dnf install gcc pkgconf-pkg-config wayland-devel libxkbcommon-devel cairo-devel
 ```
 
-On other distros install the equivalents of the pkg-config modules
-`xkbcommon`, `wayland-client`, `x11`, `xcb` (+ render/shape/xfixes),
-`fontconfig` and `freetype2`.
+(on other distros: the equivalents of pkg-config `wayland-client`,
+`xkbcommon` and `cairo`.)
 
 ```powershell
 build.bat                                   # release: target\release\hhd.exe + hhd-cli.exe
-cargo build -p hhd-app                      # debug frontend
-cargo run -p hhd-app -- path\to\file.bin    # run (several files may be given)
-cargo test --workspace                      # tests: core logic + frontend logic + settings
+cargo build -p hhd-win32                    # debug frontend
+cargo run -p hhd-win32 -- path\to\file.bin  # run (several files may be given)
+cargo test -p hhd-core -p hhd-cli -p hhd-win32
 ```
 
 ```sh
 ./build.sh                                  # release: target/release/hhd + hhd-cli
-./build.sh x11                              # X11-only release (no Wayland deps, see below)
-cargo build -p hhd-app                      # debug frontend
-cargo run -p hhd-app -- path/to/file.bin    # run (several files may be given)
-cargo test --workspace
+cargo build -p hhd-wayland                  # debug frontend
+cargo run -p hhd-wayland -- path/to/file.bin
+cargo test -p hhd-core -p hhd-cli -p hhd-wayland
 ./packaging/install.sh                      # optional: install to ~/.local (menu entry + icon)
 ```
 
-The Linux build runs natively on Wayland (and X11): the clipboard uses
-the Wayland data-control protocol (falling back to X11), and file
-dialogs go through the xdg-desktop-portal, so the native KDE/GNOME
-dialogs appear. There is also an experimental second frontend
-(`crates/hhd-wayland`, package `hhd-wayland`, binary target `hhd`),
-built directly on the Wayland protocols + Cairo with no
-egui/winit over the same `hhd-core` (see its README for scope). The default build already selects X11 at runtime when
-Wayland is unavailable; for systems with no Wayland libraries at all,
-`./build.sh x11` builds an X11-only binary (no Wayland window or
-clipboard backends, and no Wayland development libraries needed at
-compile time — the equivalent cargo invocation is
-`cargo build -p hhd-app --no-default-features`).
+The Linux frontend runs natively on Wayland: HiDPI via `wl_output`
+scale, clipboard via `wl_data_device`, file dialogs through the
+xdg-desktop-portal (rfd), printing via CUPS (`lp`), and its binary
+is also named `hhd`. See `crates/hhd-wayland/README.md` for its scope.
 
 Running with no argument opens an empty editor; file paths open as tabs and
 drag & drop works too. On Windows `hhd.exe` is a GUI-subsystem binary
-(no console window); on Linux both are plain ELF binaries and `hhd`
-simply opens its window. `hhd-cli` stays a console tool:
+(no console window); on Linux the wayland `hhd` is a plain ELF binary.
+`hhd-cli` stays a console tool:
 
 ```sh
 hhd-cli info HxD.exe                        # size + inspector rows at offset 0
@@ -165,9 +157,9 @@ confirmation). `Ctrl+V` is paste-insert, `Ctrl+B` paste-write, as in HxD.
 | F5 | Refresh (reload from disk if unmodified) |
 | Esc | Clear selection; from a text field, back to the editor |
 
-Settings live in `hhd.jsonc`: `%APPDATA%\HHD\hhd.jsonc` on Windows,
-`~/.config/hhd/hhd.jsonc` on Linux — or beside the executable in portable
-mode (a `hhd.jsonc` already there, or `HHD_PORTABLE=1`). Keys cover the
+Settings live per frontend: `%APPDATA%\HHD\hhd-win32.json` on Windows,
+`~/.config/hhd/hhd-wayland.json` on Linux — or beside the executable in
+portable mode (the settings file already there, or `HHD_PORTABLE=1`). Keys cover the
 size-change prompt, offset base, bytes-per-row, charset (by label),
 inspector visibility, adapt-width, visible columns, byte group, recent
 files, hex case, backups, theme, font, format colours and inspector

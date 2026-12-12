@@ -1,0 +1,34 @@
+[package]
+name = "hhd-win32"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HHD hex editor frontend (pure Win32 API, no egui/winit)"
+
+[target.'cfg(windows)'.dependencies]
+hhd-core.workspace = true
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Printing",
+    "Win32_Storage_Xps",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_Threading",
+] }
+serde_json = "1"
+
+[build-dependencies]
+# Unconditional so the build script can reference it when
+# cross-compiling TO Windows from a Linux host; the MSVC
+# branch in build.rs only runs for msvc targets.
+winresource = "0.1.20"
+
+[[bin]]
+name = "hhd"
+path = "src/main.rs"

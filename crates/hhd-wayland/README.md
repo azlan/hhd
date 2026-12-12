@@ -1,7 +1,7 @@
 # hhd-wayland (experimental)
 
-A second HHD frontend built directly on the Wayland protocols +
-Cairo — no egui, no winit, no glow. The same `hhd-core` backend
+The Linux HHD frontend, built directly on the Wayland protocols +
+Cairo — no toolkit. The same `hhd-core` backend
 (piece-table document, search, inspector data, encodings) drives it;
 all platform code lives in `main.rs` plus the `ui.rs` widget toolkit.
 
@@ -17,7 +17,7 @@ cargo build --release -p hhd-wayland
 ./target/release/hhd path/to/file.bin [more files...]
 ```
 
-The binary target is named `hhd` (same output name as the egui
+The binary target is named `hhd` (same output name as the win32
 frontend): if both frontends are built into the same `target/`
 directory, the last-built one wins the shared `target/release/hhd`
 path — rebuild the frontend you want to run last.
@@ -76,8 +76,8 @@ bar with submenus, tabs, modal dialogs, splitters, scroll regions):
   selection, page range) spooling the Editor-view dump to the
   default destination (else first queue), mirroring the Windows
   build's limits and status/error texts. Requires `lp` on PATH.
-- Settings (`~/.config/hhd/hhd-wayland.json`, separate from the
-  egui frontend's `hhd.jsonc`): size-change prompt, offset base,
+- Settings (`~/.config/hhd/hhd-wayland.json`, separate from
+  hhd-win32.json): size-change prompt, offset base,
   bytes-per-row, charset, inspector, adapt-width, visible
   columns, byte group, hex case, backups (.bak on save),
   open-maximized, parallel-instances (stored), config reset

@@ -57,19 +57,16 @@ renders — and the Windows build would need a *second* implementation
 Wayland/X11 features on) + `rfd 0.15` (native file dialogs; on Linux it
 uses xdg-desktop-portal, which is the correct Wayland citizen) +
 `arboard` for clipboard read (API-driven paste behaves the same everywhere).
-The hex view is a custom egui widget: it asks the backend only for the
-visible rows' `ByteInfo`s and paints offset/hex/text columns — the same
-virtualization trick HxD uses for flicker-free multi-GiB scrolling.
-Versions are pinned to well-known stable APIs (eframe 0.38 exists; an
-upgrade is a separate, mechanical task). If GPU rendering is ever needed
-(e.g. huge statistics plots), eframe's `wgpu` feature is a drop-in switch;
-if PDF/print export is ever needed, Cairo can be added *inside* an export
-module without touching the UI stack.
+The hex view is a custom widget in each frontend: it asks the backend
+only for the visible rows' `ByteInfo`s and paints offset/hex/text
+columns — the same virtualization trick HxD uses for flicker-free
+multi-GiB scrolling. The Windows frontend (`hhd-win32`) paints with GDI;
+the Linux frontend (`hhd-wayland`) with Cairo over Wayland SHM buffers.
 
 ## 3. Backend/frontend split
 
 ```
-┌──────────────────────────── hhd-app (frontend, egui) ───────────────────────────┐
+┌──────────────────── hhd-win32 / hhd-wayland (frontends) ────────────────────┐
 │ menus/toolbar/tabs · hexview painter · inspector pane · dialogs · status bar    │
 │ subscribes to: ByteInfo rows, InspectorRow[], checksum results (mpsc thread)    │
 └───────▲──────────────────────────────────────────────┬───────────────────────────┘
@@ -112,9 +109,9 @@ is the seam for future platforms: disk editor
   (CRC catalogue `"123456789"` values), inspector rows at offset 0 against
   HxD's own output for the same bytes, LEB128 round-trips, Intel HEX /
   S-Record round-trips with gaps, hex-dump paste parsing.
-- `hhd-app`: logic tests (no window needed) for hex/text typing, insert
-  mode, selection replacement undo grouping, shift-selection, find.
-- Manual: launch both editors on the same binary and compare views;
+- `hhd-win32`: logic tests (no window needed) for the tab/selection model
+  and the settings round-trip.
+- Manual: launch the frontend on the same binary as HxD and compare views;
   `hhd-cli checksum` vs `certutil -hashfile` / Python hashlib.
 
 ## 5. Navigation & editing model (probed in the real HxD)
@@ -122,7 +119,7 @@ is the seam for future platforms: disk editor
 Probed by driving HxD 2.5.0.0 with synthetic input on a 64 KiB pattern
 file and reading back the status bar (`Offset(h)`, `Block(h)`, `Length(h)`,
 `* Modified *`, Overwrite/Insert), on-screen bytes, and caret/ghost-caret
-pixels. Findings now implemented in `hhd-app`:
+pixels. Findings now implemented in the frontends:
 
 - **Caret blink:** the active caret toggles ~530 ms (measured by pixel
   counts in the caret cell); the ghost caret in the inactive column is

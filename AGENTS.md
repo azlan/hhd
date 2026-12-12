@@ -20,27 +20,33 @@ crates/hhd-core/   BACKEND, platform-agnostic, zero GUI deps
   checksum.rs      CRCs (own tables), MD5/SHA via digest crates, statistics
   formats.rs       Intel HEX / S-Record import/export (sparse undefined gaps), C export
   encoding.rs      Windows-1252 full; DOS/Mac/EBCDIC = Latin-1 fallback (TODO: real CP437/Mac/EBCDIC tables)
-crates/hhd-app/    FRONTEND (egui/eframe), binary name `hhd`
-  main.rs          entry, window size 1100x650 logical (NOT maximized: 200% DPI issues)
-  app.rs           App/Tab state, menus, dialogs, keyboard handling, inspector pane
-  hexview.rs       custom virtualized hex widget (paint + mouse)
-  settings.rs      JSONC persistence (see below)
 crates/hhd-cli/    headless CLI over hhd-core (info/checksum/find/stats/dump)
-crates/hhd-wayland/ ALT FRONTEND (Linux-only): raw Wayland protocol + Cairo
-                   SHM painting, no egui/winit; feature parity with the
-                   WINDOWS build (not the egui-on-Linux subset) via a
-                   custom widget toolkit (ui.rs: buttons/text fields/
-                   combos/menus/tabs/dialogs). Binary `hhd` (same output
-                   name as hhd-app — last-built frontend wins that path).
-                   Settings in ~/.config/hhd/hhd-wayland.json (separate
-                   from hhd.jsonc). Event loop wakes via prepare_read +
+crates/hhd-wayland/ FRONTEND (Linux-only): raw Wayland protocol + Cairo
+                   SHM painting, no toolkit; feature parity with
+                   hhd-win32 via a custom widget toolkit (ui.rs:
+                   buttons/text fields/combos/menus/tabs/dialogs).
+                   Binary `hhd`. Settings in
+                   ~/.config/hhd/hhd-wayland.json (separate from
+                   hhd-win32.json). Event loop wakes via prepare_read +
                    poll timeout (caret blink; wl_surface.frame is NOT
                    delivered periodically on KWin). Printing via CUPS
-                   `lp` (needs lp on PATH; -d falls back to first queue).
-                   Known gaps: font_path stored but not loaded (no
-                   cairo freetype backend dep), print page estimate is
-                   fixed 60 lines/page (no printer-DC probe).
+                   `lp` (needs lp on PATH; -d falls back to first
+                   queue). Known gaps: see "Wayland parity backlog
+                   (remaining)" in Status/roadmap below.
+crates/hhd-win32/  FRONTEND (Windows-only): pure Win32 API via
+                   windows-sys (no egui/winit, no .rc resources), GDI
+                   painting, native controls/menus/file dialogs. Main
+                   window replicates the HxD layout from live screenshots
+                   (menu bar, icon toolbar + combos, tabs, hex view,
+                   Special editors inspector, bottom Results pane,
+                   segmented status bar). Per-monitor DPI aware v2
+                   (HxD itself is DPI-unaware/blurry at 200%). Binary
+                   `hhd`. Settings in %APPDATA%\HHD\hhd-win32.json.
+                   Non-Windows builds stub out.
 ```
+
+The former egui frontend (`hhd-app`) was removed 2026-12-12; the
+remaining frontends are `hhd-win32` (Windows) and `hhd-wayland` (Linux).
 
 Rules: frontend never parses formats or interprets bytes itself — it only
 renders `ByteInfo`/inspector rows and calls `HexDocument` ops. Background
@@ -50,20 +56,18 @@ Future disk/RAM editors = new `ByteSource` impls (platform cfg), core unchanged.
 ## Build / test / run
 
 ```powershell
+taskkill /IM hhd.exe /F       # Windows: ALWAYS kill the running app before rebuilding — the linker cannot overwrite a running exe (os error 5 / "Access is denied")
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"   # rustc may not be on PATH in fresh shells
-cargo test --workspace        # ~39 tests: core logic + frontend logic + settings round-trip
-cargo build -p hhd-app        # debug: target\debug\hhd.exe
-cargo build --release -p hhd-app -p hhd-cli --locked   # production: target\release\hhd.exe (~5.7 MB)
-cargo run -p hhd-app -- path\to\file.bin
+cargo test -p hhd-core -p hhd-cli -p hhd-win32   # core logic + win32 tab/settings tests (hhd-wayland is Linux-only)
+cargo build -p hhd-win32      # debug: target\debug\hhd.exe
+cargo build --release -p hhd-win32 -p hhd-cli --locked   # production: target\release\hhd.exe
+cargo run -p hhd-win32 -- path\to\file.bin
+./build.sh                    # Linux release: hhd + hhd-cli (on Linux)
 ```
 
-Pinned deps (do not casually upgrade): `eframe`/`egui` **0.31.1** (API known;
-0.38 exists but is a separate migration), `rfd` 0.15, `iced-x86` 1.21+,
-`serde_json` 1 (settings only), `arboard` 3 (clipboard), digest crates.
-egui 0.31 API gotchas: `ComboBox::from_id_salt` (not `from_id_source`),
-`rect_stroke(..., StrokeKind::Inside)`, `raw_scroll_delta` (not `scroll_delta`),
-logical `Key` names (`Equals`, `OpenBracket`, `Exclamationmark`, … — see
-`key_to_char` in app.rs), `Painter::layout_no_wrap` for measuring glyphs.
+Pinned deps (do not casually upgrade): `rfd` 0.15, `iced-x86` 1.21+,
+`serde_json` 1 (settings only), digest crates; `windows-sys` 0.59
+(win32 frontend), `wayland-client` 0.31 / `cairo-rs` 0.22 (wayland frontend).
 
 ## HxD behaviour model (implemented — keep in sync when touching input)
 
@@ -106,20 +110,22 @@ logical `Key` names (`Equals`, `OpenBracket`, `Exclamationmark`, … — see
   F5=Refresh (reload from disk if unmodified), Esc=clear selection / blur
   text field back to editor, Ins=toggle insert, bookmarks Ctrl(+Shift)+0-9.
 
-## Settings persistence (`hhd.jsonc`, JSONC via serde_json + comment stripper)
+## Settings persistence (per frontend)
 
-- Installed: Windows `%APPDATA%\HHD\hhd.jsonc`, Linux `$XDG_CONFIG_HOME/hhd/`
-  (or `~/.config/hhd/`), macOS `~/Library/Application Support/HHD/`.
-- Portable: beside the exe if `hhd.jsonc` exists there or `HHD_PORTABLE` set.
-- Keys: `ask_on_size_change`, `offset_base`, `bytes_per_row`, `charset`
-  (by label), `show_inspector`, `adapt_width`, `visible_columns`,
-  `byte_group`, `recent_files`. Saved when "Do not ask again" is ticked and
-  on window close; loaded in `App::new`. This file is *user prefs* — this
-  AGENTS.md is *developer knowledge*; don't confuse them.
+- Windows frontend (`hhd-win32`): `%APPDATA%\HHD\hhd-win32.json`; portable
+  beside the exe if `hhd-win32.json` exists there or `HHD_PORTABLE` set.
+- Linux frontend (`hhd-wayland`): `$XDG_CONFIG_HOME/hhd/hhd-wayland.json`
+  (or `~/.config/hhd/`).
+- Keys mirror each other where they exist (`ask_on_size_change`, `offset_base`,
+  `bytes_per_row`, `charset` (by label), `show_inspector`, `adapt_width`,
+  `visible_columns`, `byte_group`, `recent_files`, …). Saved when "Do not
+  ask again" is ticked and on window close; loaded at startup. These files
+  are *user prefs* — this AGENTS.md is *developer knowledge*; don't confuse
+  them.
 
-## GUI testing lessons (hard-won — read before probing either app)
+## GUI testing lessons (hard-won — read before probing HxD or the app)
 
-- **Unit tests bypass egui's event system** and gave false confidence twice.
+- **Unit tests bypass the GUI event system** and gave false confidence twice.
   Always verify GUI behaviour live with PyAutoGUI/pywinauto (Windows;
   installed user-level: pyautogui 0.9.54, pywinauto 0.6.9, Pillow)
   driving the real binary, and assert on saved file bytes where
@@ -128,8 +134,8 @@ logical `Key` names (`Equals`, `OpenBracket`, `Exclamationmark`, … — see
 - Screen is 3840×2160 physical @200% scaling. PyAutoGUI uses physical
   pixels; compute clicks as fractions of the pywinauto window rect.
   PrintWindow/PowerShell captures under DPI virtualization are unreliable
-  for egui/glow windows — prefer `pyautogui.screenshot()` (physical).
-- For egui buttons/menus prefer pywinauto UIA `click_input()` (Invoke) over
+  for GPU-composited windows — prefer `pyautogui.screenshot()` (physical).
+- For app buttons/menus prefer pywinauto UIA `click_input()` (Invoke) over
   pyautogui clicks at UIA-rect centers: at 200% DPI the latter repeatedly
   only *focused* small buttons (~100px: OK, Replace, Statistics menu item)
   without activating them, while `click_input()` worked every time
@@ -207,55 +213,76 @@ File tools (Split/Concatenate/Shredder) + best-effort ETL import,
 full DOS/Mac/EBCDIC charset tables, data comparison (Ctrl+K, F6),
 printing (Ctrl+P, Win32 PrintDlg+GDI), and the Options dialog
 (Extras > Options, Ctrl+Alt+O: General/View/Format/Data-inspector/
-Export pages editing a draft Settings copy, persisted to hhd.jsonc).
+Export pages editing a draft Settings copy, persisted per frontend
+(hhd-win32.json / hhd-wayland.json)).
 Remaining known gap vs HxD: disk/RAM editors (out of scope).
 
-**Linux port (done — verified live 2026-12-11 on Fedora 45, KDE
-Wayland):** `hhd-core` needed no changes (the `FILE_SHARE_*` cfg in
-`FileSource::open` is Windows-gated); `hhd-app` runs on Wayland and X11
-from the same eframe code; `windows_subsystem` is a no-op off Windows;
-settings use `$XDG_CONFIG_HOME/hhd/` (verified: `hhd.jsonc` written on
-close). Deliverables:
-`build.sh` (release parity with `build.bat`), `strip = true` in the
-release profile (16 MB binary), `packaging/hhd.desktop` +
+**Linux frontend (`hhd-wayland`, verified live 2026-12-11 on Fedora 45,
+KDE Wayland; brought to parity with `hhd-win32` 2026-12-12):**
+`hhd-core` needed no changes (the `FILE_SHARE_*` cfg in
+`FileSource::open` is Windows-gated). The frontend speaks raw Wayland
+protocol + Cairo SHM painting (no toolkit), app_id `hhd` (matches
+`packaging/hhd.desktop` + icon), settings in
+`$XDG_CONFIG_HOME/hhd/hhd-wayland.json`. Clipboard via `wl_data_device`;
+`rfd` dialogs verified through the xdg portal (native KDE Open dialog).
+Deliverables: `build.sh` (release parity with `build.bat`),
+`strip = true` in the release profile, `packaging/hhd.desktop` +
 `packaging/install.sh` (user-local `~/.local` install: bin + hicolor
-256 icon + desktop entry), and `.with_app_id("hhd")` in `main.rs` so
-the Wayland app_id matches the desktop file/icon name.
-Clipboard: arboard feature `wayland-data-control` enabled (tries
-Wayland data-control when `WAYLAND_DISPLAY` is set, falls back to X11;
-feature is a no-op on Windows/macOS) — verified both directions against
-`wl-copy`/`wl-paste` under KWin; `rfd` dialogs verified through the
-xdg portal (native KDE Open dialog). X11-only builds: hhd-app's
-default Cargo feature `wayland` forwards to `eframe/wayland` +
-`arboard/wayland-data-control` (eframe itself is
-`default-features = false` with x11 always enabled), so
-`./build.sh x11` / `cargo build -p hhd-app --no-default-features`
-links no Wayland libs (ldd: libc/libm only) and compiles even with
-Wayland pkg-config files hidden — verified live on a pure X11 session
-(no `WAYLAND_DISPLAY`): edit+save byte assert and X11 clipboard
-(xclip) both pass. The default binary auto-selects X11 at runtime
-when Wayland is absent. The Windows build also cross-compiles
-from Linux (verified: PE32+ GUI exe, icon embedded via
-windres, runs under Wine): `rustup target add
-x86_64-pc-windows-gnu`, then with mingw64-gcc installed:
+256 icon + desktop entry). Printing via CUPS (`lp`): a Print dialog
+(copies/collate/selection/page range) spools the Editor-view dump to
+the default destination (else first queue), mirroring the Windows
+build's limits and status texts. System build deps (Fedora):
+`gcc pkgconf-pkg-config wayland-devel libxkbcommon-devel
+cairo-devel` (pkg-config modules wayland-client, xkbcommon, cairo).
+GUI automation on Linux: `wdotool` (KDE libei portal, cached token) for
+key/click/window ops + Pillow `ImageGrab` screenshots — see GUI testing
+lessons. The Windows build also cross-compiles from Linux (verified:
+PE32+ GUI exe, icon embedded via windres, runs under Wine) with
+`rustup target add x86_64-pc-windows-gnu` + mingw64-gcc:
 `RC=x86_64-w64-mingw32-windres
 CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
-RUSTFLAGS="-C target-feature=+crt-static" cargo build --release
---target x86_64-pc-windows-gnu -p hhd-app -p hhd-cli` (output in
-`target/x86_64-pc-windows-gnu/release/`; build.rs keys off
-CARGO_CFG_TARGET_* so the icon embeds when cross-building).
-System fonts: `find_system_font`
-in app.rs searches the usual font dirs (depth-limited, stem fallback
-so `.otf` installs match `.ttf` mappings) for the symbol fallback
-(DejaVu Sans/Noto Sans) and Options family→file resolution.
-Printing remains the Windows-only stub (`print.rs` reports unsupported
-on Linux; CUPS parity deferrable). System build deps (Fedora):
-`gcc pkgconf-pkg-config libxkbcommon-devel wayland-devel libX11-devel
-libxcb-devel fontconfig-devel freetype-devel` (pkg-config modules
-xkbcommon, wayland-client, x11, xcb + render/shape/xfixes,
-fontconfig, freetype2). GUI automation on Linux: `wdotool` (KDE libei
-portal, cached token) for key/click/window ops + Pillow `ImageGrab`
-screenshots — see GUI testing lessons.
+RUSTFLAGS="-C target-feature=+crt-static" cargo build
+--target x86_64-pc-windows-gnu -p hhd-win32` (see build.rs).
+
+## Wayland parity backlog (remaining, hhd-wayland vs hhd-win32)
+
+`hhd-win32` is the reference frontend (features land there first and
+are live-verified against HxD). The 2026-12-12 parity batches (A–K)
+closed most of the original backlog: full Settings + 5-tab Options
+dialog, fmt_* paint wiring (colours/bold; italic/underline still
+win32-only), bottom Results pane with toggle semantics, caret blink,
+drag selection, bookmarks, double-click word select, context menus,
+inspector inline editing, dual-pane comparison, CUPS printing,
+size/maximized window restore, scrollbar + horizontal scrolling,
+text-field click-to-position + Ctrl+C/X/V, file drag-and-drop.
+Remaining gaps, roughly in priority order:
+
+1. **Persistence details:** `endian`/`hex_basis` reset each launch
+   (win32 persists); inspector width and results-pane height are
+   dragged but not saved; find-dialog state is not persisted;
+   `notify_*`, `warn_disk_write`, `open_disks_readonly` and the
+   `--readonly` launch flag are unported. Settings JSON keys mirror
+   the former egui names — align any stragglers with
+   `hhd-win32/src/settings.rs` so the two files stay interchangeable.
+2. **Go-to centring:** win32 `Tab::move_to_centered` centres the
+   target row; wayland uses minimal `ensure_visible`.
+3. **Format attrs:** per-element italic/underline exist in win32
+   settings; wayland paints bold only (Cairo slant/weight available;
+   underline needs a manual line or a Cairo attribute).
+4. **Status-bar segment semantics:** HxD probed — Ins key toggles
+   overwrite/insert; mode segment single-click = no-op, double-click
+   = toggle; Offset segment click → Go to; Block segment → Select
+   block. Wayland currently toggles mode on single click.
+5. **Cleanup:** `HHD_WL_DEBUG`-gated `eprintln!` diagnostics remain
+   in keymap/loop paths; the no-Wayland-display fallback message
+   still references the removed egui build.
+6. **Not applicable — skip deliberately:** Explorer shell verbs,
+   per-monitor-DPI dialog centering (dialogs are embedded), win32
+   window position (Wayland compositors own placement; size +
+   maximized restore only — implemented).
+
+Verify each item live on KDE Wayland (wdotool + Pillow screenshots,
+assert on saved bytes + wl-paste).
 Known approximations: adapt-width formula includes text column width
 (HxD appears to overflow text under the inspector at 44 cols);
 double-click word = identifier run in text column only (one HxD probe
@@ -267,18 +294,19 @@ byte-exact).
 ## Conventions
 
 - Comments concise (`//` why, not what). No emojis in code/UI text.
-- Verify with `cargo test --workspace` **and** a live PyAutoGUI pass for
-  any input/focus/rendering change. Logic areas that GUI automation
-  covers only flakily (selection model, find directions, replace
-  prompt, excerpt layout, save/close-all) have deterministic unit
-  tests in `app.rs`/`hhd-core` — prefer adding those over more
-  PyAutoGUI steps; keep one manual GUI smoke pass per release
-  (launch, click-caret placement, type+save byte assert, open
-  Find/Replace/Search-all). Rebuild `target\release` before
-  handing off a binary for the user to try (debug egui feels sluggish —
-  don't judge performance from it). Unit tests must isolate from machine
-  state: `App::new` loads `hhd.jsonc`, so tests reset
-  `confirm_size_suppress` (see `app_with` in app.rs tests).
+- Verify with `cargo test -p hhd-core -p hhd-cli -p hhd-win32` **and** a
+  live GUI pass for any input/focus/rendering change (Windows:
+  PyAutoGUI/pywinauto; Linux: wdotool/Pillow). Logic areas that GUI
+  automation covers only flakily (selection model, find directions,
+  replace prompt, excerpt layout, pane toggles) have deterministic unit
+  tests (`hhd-core`, `hhd-win32/src/tab.rs`, `settings.rs`) — prefer
+  adding those over more automation steps; keep one manual GUI smoke
+  pass per release (launch, click-caret placement, type+save byte
+  assert, open Find/Replace/Search-all, Options). Rebuild
+  `target\release` (after `taskkill /IM hhd.exe /F`) before handing off
+  a binary for the user to try (debug builds feel sluggish — don't
+  judge performance from them). Unit tests must isolate from machine
+  state: settings tests use temp-dir paths, never the real config dir.
 - Git: repo initialized 2026-12-11 (`851514a` initial commit on `main`,
   identity already configured). Commit proactively at sensible,
   verified checkpoints (tests green + live check for GUI changes);

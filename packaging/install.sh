@@ -15,7 +15,7 @@ done
 
 install -Dm755 target/release/hhd "$PREFIX/bin/hhd"
 install -Dm755 target/release/hhd-cli "$PREFIX/bin/hhd-cli"
-install -Dm644 crates/hhd-app/hhd-icon.png \
+install -Dm644 packaging/hhd-icon.png \
     "$PREFIX/share/icons/hicolor/256x256/apps/hhd.png"
 install -Dm644 packaging/hhd.desktop \
     "$PREFIX/share/applications/hhd.desktop"

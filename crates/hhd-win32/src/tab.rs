@@ -1,0 +1,273 @@
+//! Per-document editor state (caret/selection/scroll), ported from the
+//! egui frontend's `Tab` so the HxD caret model matches exactly:
+//! selection is the byte interval overlapped by anchor..caret slots
+//! (end-exclusive), plain arrows move by byte, Ctrl+arrows by nibble.
+
+use hhd_core::document::{HexDocument, Offset};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Column {
+    Hex,
+    Text,
+}
+
+pub struct Tab {
+    pub doc: HexDocument,
+    pub caret: Offset,
+    pub anchor: Option<Offset>,
+    pub anchor_nibble: u8,
+    pub nibble_pos: u8,
+    /// A doc undo group is open for the nibble pair being typed.
+    pub edit_group_open: bool,
+    pub column: Column,
+    pub scroll_row: u64,
+    pub visible_rows: u64,
+    pub hscroll_bytes: i64,
+    pub insert_mode: bool,
+    pub bookmarks: [Option<Offset>; 10],
+    pub title_override: Option<String>,
+    pub editor_focused: bool,
+    /// Opened read-only (via --readonly): saves go through Save As.
+    pub readonly: bool,
+}
+
+impl Tab {
+    pub fn new(doc: HexDocument) -> Self {
+        Self {
+            doc,
+            caret: 0,
+            anchor: None,
+            anchor_nibble: 0,
+            nibble_pos: 0,
+            edit_group_open: false,
+            column: Column::Hex,
+            scroll_row: 0,
+            visible_rows: 24,
+            hscroll_bytes: 0,
+            insert_mode: false,
+            bookmarks: [None; 10],
+            title_override: None,
+            editor_focused: true,
+            readonly: false,
+        }
+    }
+
+    pub fn title(&self) -> String {
+        let base = if let Some(t) = &self.title_override {
+            t.clone()
+        } else {
+            match self.doc.path() {
+                Some(p) => p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Untitled".into()),
+                None => "Untitled".into(),
+            }
+        };
+        if self.readonly {
+            format!("{base} (read-only)")
+        } else {
+            base
+        }
+    }
+
+    pub fn column_label(&self) -> &'static str {
+        match self.column {
+            Column::Hex => "Hex",
+            Column::Text => "Text",
+        }
+    }
+
+    /// (start, end_exclusive) selection, HxD caret-position model.
+    pub fn selection_range(&self) -> Option<(Offset, Offset)> {
+        let a = self.anchor?;
+        let apos = a as i128 * 2 + self.anchor_nibble as i128;
+        let cpos = self.slot();
+        let (lo, hi) = if apos <= cpos { (apos, cpos) } else { (cpos, apos) };
+        if lo == hi {
+            return None;
+        }
+        let lo_byte = (lo / 2) as u64;
+        let hi_byte = ((hi - 1) / 2 + 1) as u64;
+        let hi_byte = hi_byte.min(self.doc.len());
+        if lo_byte < hi_byte {
+            Some((lo_byte, hi_byte))
+        } else {
+            None
+        }
+    }
+
+    pub fn select_range(&mut self, start: Offset, end_exclusive: Offset) {
+        self.close_nibble_group();
+        self.anchor = Some(start);
+        self.anchor_nibble = 0;
+        if end_exclusive > start {
+            self.caret = end_exclusive - 1;
+            self.nibble_pos = 1;
+        } else {
+            self.caret = start;
+            self.nibble_pos = 0;
+        }
+    }
+
+    pub fn close_nibble_group(&mut self) {
+        if self.edit_group_open {
+            self.doc.end_group();
+            self.edit_group_open = false;
+        }
+    }
+
+    pub fn slot(&self) -> i128 {
+        self.caret as i128 * 2 + self.nibble_pos as i128
+    }
+
+    fn apply_slot_move(&mut self, new_caret: Offset, new_pos: u8, extend: bool, bpr: usize) {
+        self.close_nibble_group();
+        let len = self.doc.len();
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some(self.caret);
+                self.anchor_nibble = self.nibble_pos;
+            }
+        } else {
+            self.anchor = None;
+        }
+        self.caret = new_caret.min(len);
+        self.nibble_pos = if self.caret >= len { 0 } else { new_pos.min(1) };
+        self.ensure_visible(bpr);
+    }
+
+    fn set_slot(&mut self, slot: i128, extend: bool, bpr: usize) {
+        let max_slot = self.doc.len() as i128 * 2;
+        let slot = slot.clamp(0, max_slot);
+        self.apply_slot_move((slot / 2) as u64, (slot % 2) as u8, extend, bpr);
+    }
+
+    pub fn move_to(&mut self, offset: Offset, bpr: usize, extend: bool) {
+        self.apply_slot_move(offset, 0, extend, bpr);
+    }
+
+    /// Move caret to `offset` and centre its row in the viewport
+    /// (Go-to behaviour), clamped to the document's scroll range.
+    pub fn move_to_centered(&mut self, offset: Offset, bpr: usize) {
+        self.move_to(offset, bpr, false);
+        let bpru = bpr.max(1) as u64;
+        let vis = self.visible_rows.max(1);
+        let row = self.caret / bpru;
+        let total = if self.doc.len() == 0 { 1 } else { self.doc.len().div_ceil(bpru) };
+        let max_scroll = total.saturating_sub(vis);
+        self.scroll_row = row.saturating_sub(vis / 2).min(max_scroll);
+    }
+
+    pub fn plain_right(&mut self, bpr: usize, extend: bool) {
+        self.apply_slot_move(self.caret + 1, 0, extend, bpr);
+    }
+
+    pub fn plain_left(&mut self, bpr: usize, extend: bool) {
+        if self.nibble_pos == 1 {
+            self.apply_slot_move(self.caret, 0, extend, bpr);
+        } else {
+            self.apply_slot_move(self.caret.saturating_sub(1), 0, extend, bpr);
+        }
+    }
+
+    pub fn ctrl_right(&mut self, bpr: usize, extend: bool) {
+        let s = self.slot() + 1;
+        self.set_slot(s, extend, bpr);
+    }
+
+    pub fn ctrl_left(&mut self, bpr: usize, extend: bool) {
+        let s = self.slot() - 1;
+        self.set_slot(s, extend, bpr);
+    }
+
+    pub fn move_vertical(&mut self, down: bool, bpr: usize, extend: bool) {
+        let bpru = bpr.max(1) as u64;
+        let target = if down {
+            self.caret + bpru
+        } else {
+            self.caret.saturating_sub(bpru)
+        };
+        let pos = self.nibble_pos;
+        self.apply_slot_move(target, pos, extend, bpru as usize);
+    }
+
+    pub fn move_home(&mut self, bpr: usize, extend: bool) {
+        let bpru = bpr.max(1) as u64;
+        let row_start = (self.caret / bpru) * bpru;
+        self.apply_slot_move(row_start, 0, extend, bpr);
+    }
+
+    /// HxD End: caret moves to *after* the last byte of the row.
+    pub fn move_end(&mut self, bpr: usize, extend: bool) {
+        let bpru = bpr.max(1) as u64;
+        let row_start = (self.caret / bpru) * bpru;
+        self.apply_slot_move(row_start + bpru, 0, extend, bpr);
+    }
+
+    pub fn move_page(&mut self, down: bool, bpr: usize, extend: bool) {
+        let bpru = bpr.max(1) as u64;
+        let delta = bpru * self.visible_rows.max(1);
+        let target = if down {
+            self.caret + delta
+        } else {
+            self.caret.saturating_sub(delta)
+        };
+        let pos = self.nibble_pos;
+        self.apply_slot_move(target, pos, extend, bpr);
+    }
+
+    pub fn ensure_visible(&mut self, bpr: usize) {
+        let bpru = bpr.max(1) as u64;
+        let row = self.caret / bpru;
+        let vis = self.visible_rows.max(1);
+        if row < self.scroll_row {
+            self.scroll_row = row;
+        } else if row >= self.scroll_row + vis {
+            self.scroll_row = row + 1 - vis;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_model_matches_hxd() {
+        let mut t = Tab::new(HexDocument::from_memory(b"Hello".to_vec()));
+        assert_eq!(t.selection_range(), None);
+        t.ctrl_right(16, true); // extend onto fresh byte at nibble 0? slot 1
+        // anchor 0@slot0, caret slot1 -> selection covers byte 0
+        assert_eq!(t.selection_range(), Some((0, 1)));
+        let mut t2 = Tab::new(HexDocument::from_memory(b"Hello".to_vec()));
+        t2.plain_right(16, true);
+        assert_eq!(t2.selection_range(), Some((0, 1)));
+    }
+
+    #[test]
+    fn move_to_centered_scrolls_target_mid_viewport() {
+        let mut t = Tab::new(HexDocument::from_memory(vec![0u8; 0x10000]));
+        t.visible_rows = 10;
+        t.move_to_centered(0x800, 16);
+        assert_eq!(t.caret, 0x800);
+        assert_eq!(t.scroll_row, 0x80 - 5);
+        // clamped at the start...
+        t.move_to_centered(0x10, 16);
+        assert_eq!(t.scroll_row, 0);
+        // ...and at EOF (total rows 0x1000, max scroll 0x1000-10)
+        t.move_to_centered(0x10000, 16);
+        assert_eq!(t.scroll_row, 0x1000 - 10);
+    }
+
+    #[test]
+    fn plain_left_from_nibble1_stays_in_byte() {
+        let mut t = Tab::new(HexDocument::from_memory(b"Hello".to_vec()));
+        t.caret = 2;
+        t.nibble_pos = 1;
+        t.plain_left(16, false);
+        assert_eq!((t.caret, t.nibble_pos), (2, 0));
+        t.plain_left(16, false);
+        assert_eq!((t.caret, t.nibble_pos), (1, 0));
+    }
+}

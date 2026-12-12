@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/hhd-core", "crates/hhd-app", "crates/hhd-cli", "crates/hhd-wayland"]
+members = ["crates/hhd-core", "crates/hhd-cli", "crates/hhd-wayland", "crates/hhd-win32"]
 
 [workspace.package]
 edition = "2021"
