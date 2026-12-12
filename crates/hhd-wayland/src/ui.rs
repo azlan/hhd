@@ -476,12 +476,16 @@ impl<'a> Ui<'a> {
     }
 
     pub fn checkbox(&mut self, id: &str, r: Rect, label: &str, value: &mut bool) -> bool {
-        let claimed = self.claim_press(id, r);
+        // Claim the press (sets active); the click fires on
+        // release-inside in a later frame, like buttons. Gating
+        // on this frame's claim broke slow (human) clicks.
+        self.claim_press(id, r);
         let box_r = Rect::new(r.x + 1.0, r.y + (r.h - 14.0) / 2.0, 14.0, 14.0);
         self.fill(box_r, self.st.palette.surface);
         self.stroke(box_r, self.st.palette.border_strong, 1.0);
         if *value {
-            self.ctx.set_source_rgb(0.1, 0.1, 0.1);
+            let c = self.st.palette.text;
+            self.ctx.set_source_rgb(c.0, c.1, c.2);
             self.ctx.set_line_width(1.6);
             self.ctx.move_to(box_r.x + 3.0, box_r.y + 7.0);
             self.ctx.line_to(box_r.x + 6.0, box_r.y + 10.0);
@@ -489,7 +493,7 @@ impl<'a> Ui<'a> {
             let _ = self.ctx.stroke();
         }
         self.text(r.x + 20.0, r.y + (r.h - 16.0) / 2.0, label, FontKind::Sans, 13.0, self.st.palette.text);
-        let clicked = claimed && self.released_inside(id, r);
+        let clicked = self.released_inside(id, r);
         if clicked {
             *value = !*value;
             self.st.active = None;
@@ -499,9 +503,11 @@ impl<'a> Ui<'a> {
 
     #[allow(dead_code)]
     pub fn radio(&mut self, id: &str, r: Rect, label: &str, selected: bool) -> bool {
-        let claimed = self.claim_press(id, r);
+        // Fire on release-inside (see checkbox note).
+        self.claim_press(id, r);
         let c = (r.x + 8.0, r.y + r.h / 2.0);
-        self.ctx.set_source_rgb(1.0, 1.0, 1.0);
+        let surf = self.st.palette.surface;
+        self.ctx.set_source_rgb(surf.0, surf.1, surf.2);
         self.ctx.arc(c.0, c.1, 7.0, 0.0, std::f64::consts::TAU);
         let _ = self.ctx.fill();
         self.ctx.set_source_rgb(self.st.palette.border_strong.0, self.st.palette.border_strong.1, self.st.palette.border_strong.2);
@@ -509,12 +515,13 @@ impl<'a> Ui<'a> {
         self.ctx.arc(c.0, c.1, 7.0, 0.0, std::f64::consts::TAU);
         let _ = self.ctx.stroke();
         if selected {
-            self.ctx.set_source_rgb(0.1, 0.1, 0.1);
+            let tc = self.st.palette.text;
+            self.ctx.set_source_rgb(tc.0, tc.1, tc.2);
             self.ctx.arc(c.0, c.1, 3.2, 0.0, std::f64::consts::TAU);
             let _ = self.ctx.fill();
         }
         self.text(r.x + 20.0, r.y + (r.h - 16.0) / 2.0, label, FontKind::Sans, 13.0, self.st.palette.text);
-        let clicked = claimed && self.released_inside(id, r);
+        let clicked = self.released_inside(id, r);
         if clicked {
             self.st.active = None;
         }
