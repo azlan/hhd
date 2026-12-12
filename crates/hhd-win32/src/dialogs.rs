@@ -2055,7 +2055,7 @@ pub fn options_dialog(parent: HWND, draft: &crate::settings::Settings) -> Option
         b.checkbox(OPT_UNDER, "Underlined", 424, 112, 120, 20, false);
         let prev = b.create("HHDFmtPreview", "", 0, 12, 188, 536, 124, OPT_PREVIEW);
         s.preview_hwnd = prev;
-        b.groupbox_id(234, "Font", 12, 324, 536, 108);
+        b.groupbox_id(234, "Font", 12, 324, 536, 124);
         let fl = b.create("STATIC", &font_desc, 0x00000001, 12, 348, 536, 20, OPT_FONTLABEL); // SS_CENTER
         let _ = fl;
         b.button(OPT_FONT_CHOOSE, "Choose...", 232, 376, 96, 26);
