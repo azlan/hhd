@@ -4291,6 +4291,9 @@ impl App {
     }
 
     fn map_menu_hit(&mut self, path: Vec<String>) {
+        // Any menu selection closes the menu (HxD behaviour).
+        self.ui.open_menu = None;
+        self.ui.open_submenu = None;
         let p: Vec<&str> = path.iter().map(|s| s.as_str()).collect();
         let s = self.settings.clone();
         // View settings applied directly
@@ -5177,7 +5180,9 @@ impl App {
                 ui.text(rect.x + 190.0, y, "Checksum", FontKind::Sans, 12.0, ui.st.palette.text_dim);
                 y += row_h;
                 let skip = (self.checksum_scroll / row_h) as usize;
-                let vis = ((rect.bottom() - y) / row_h).floor().max(1.0) as usize;
+                let vis = (((rect.bottom() - 30.0) - y) / row_h)
+                    .floor()
+                    .max(1.0) as usize;
                 for (algo, val) in self.checksum_results.iter().skip(skip).take(vis) {
                     ui.text(rect.x + 8.0, y, algo, FontKind::Sans, 12.0, ui.st.palette.text);
                     ui.text(rect.x + 190.0, y, val, FontKind::Mono, 12.0, ui.st.palette.text);
@@ -5219,9 +5224,24 @@ impl App {
             };
             let row_h = 20.0;
             let mut y = by + 2.0;
+            // Text column sits after the widest hex excerpt (grid layout).
+            let hex_w = excerpts
+                .iter()
+                .map(|(a, b, c, _, _, _)| {
+                    let joined = [a.as_str(), b.as_str(), c.as_str()]
+                        .iter()
+                        .filter(|p| !p.is_empty())
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    ui.measure(&joined, FontKind::Mono, 12.0)
+                })
+                .fold(0.0f64, f64::max)
+                .max(ui.measure("Excerpt (hex)", FontKind::Sans, 12.0));
+            let text_x = rect.x + 130.0 + hex_w + 16.0;
             ui.text(rect.x + 8.0, y, "Offset", FontKind::Sans, 12.0, ui.st.palette.text_dim);
             ui.text(rect.x + 130.0, y, "Excerpt (hex)", FontKind::Sans, 12.0, ui.st.palette.text_dim);
-            ui.text(rect.x + 480.0, y, "Excerpt (text)", FontKind::Sans, 12.0, ui.st.palette.text_dim);
+            ui.text(text_x, y, "Excerpt (text)", FontKind::Sans, 12.0, ui.st.palette.text_dim);
             y += row_h;
             let skip = (self.search_scroll / row_h) as usize;
             let vis = ((rect.bottom() - y) / row_h).floor().max(1.0) as usize;
@@ -5254,7 +5274,7 @@ impl App {
                 ui.text(rect.x + 8.0, ry, &off, FontKind::Mono, 12.0, ui.st.palette.text);
                 let (pre_h, main_h, post_h, pre_t, main_t, post_t) = &excerpts[idx];
                 seg(ui, rect.x + 130.0, ry, [pre_h.as_str(), main_h.as_str(), post_h.as_str()], true);
-                seg(ui, rect.x + 480.0, ry, [pre_t.as_str(), main_t.as_str(), post_t.as_str()], false);
+                seg(ui, text_x, ry, [pre_t.as_str(), main_t.as_str(), post_t.as_str()], false);
                 if ui.clickable(&format!("dock_row_{idx}"), r) {
                     let now = Instant::now();
                     let dbl = self
