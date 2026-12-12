@@ -11,7 +11,7 @@
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("hhd-win32 is a Windows-only frontend; build hhd-app or hhd-wayland on this platform.");
+    eprintln!("hhd-win32 is a Windows-only frontend; build hhd-wayland on this platform.");
 }
 
 #[cfg(windows)]

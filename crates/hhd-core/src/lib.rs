@@ -2,10 +2,9 @@
 //!
 //! Everything that does not draw pixels lives here: the piece-table document
 //! model, search/replace, the data inspector, checksums/statistics and the
-//! Intel HEX / S-Record / C importers and exporters. The frontend
-//! (`hhd-app`) only renders `ByteInfo` rows and turns key/mouse events into
-//! calls on [`HexDocument`]; a future Linux frontend (Wayland via winit)
-//! reuses this crate unchanged.
+//! Intel HEX / S-Record / C importers and exporters. The frontends
+//! (`hhd-win32`, `hhd-wayland`) only render `ByteInfo` rows and turn
+//! key/mouse events into calls on [`HexDocument`].
 
 pub mod checksum;
 pub mod copyas;

@@ -1,7 +1,7 @@
 # hhd-wayland (experimental)
 
-A second HHD frontend built directly on the Wayland protocols +
-Cairo — no egui, no winit, no glow. The same `hhd-core` backend
+The Linux HHD frontend, built directly on the Wayland protocols +
+Cairo — no toolkit. The same `hhd-core` backend
 (piece-table document, search, inspector data, encodings) drives it;
 all platform code lives in this one `main.rs` (~1100 lines).
 
@@ -19,7 +19,7 @@ cargo build --release -p hhd-wayland
 
 ## Scope (v1)
 
-Implemented (feature parity with the egui frontend, on a custom
+Implemented (feature parity with the Windows frontend, on a custom
 immediate-mode widget toolkit in `ui.rs` — buttons, text fields,
 combos, checkboxes, menu bar with submenus, tabs, dialogs,
 splitter): full HxD-layout menus (File/Edit/Search/View/Analysis/
@@ -46,7 +46,6 @@ scale), server-side decorations.
 
 Not yet: caret blinking (steady bar), inspector inline value
 editing, bookmarks, drag scrolling/selection extension by drag,
-dual-pane comparison view, printing (Windows-only stub, same
-message as the egui build on Linux), theme/font customization.
-Preferences live in `hhd-wayland.json`, separate from the egui
-frontend's `hhd.jsonc`.
+dual-pane comparison view, printing (Windows-only stub, reports
+unsupported on Linux), theme/font customization.
+Preferences live in `hhd-wayland.json`.

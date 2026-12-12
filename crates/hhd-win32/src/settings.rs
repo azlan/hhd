@@ -58,7 +58,7 @@ pub struct Settings {
     pub find_float_text: String,
     pub find_float_kind: FloatKind,
     pub replace_prompt: bool,
-    // Options dialog (HxD tabs; keys mirror hhd-app's hhd.jsonc)
+    // Options dialog (HxD tabs; keys mirror the former egui frontend's where they exist)
     pub open_maximized: bool,
     pub parallel_instances: bool,
     pub config_mode: String, // "preserve" | "preserve_readonly" | "reset"
