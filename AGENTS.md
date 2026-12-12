@@ -261,15 +261,15 @@ text-field click-to-position + Ctrl+C/X/V, file drag-and-drop,
 1. **font_path loading:** the setting is stored but not applied
    (Cairo toy API has no file-font entry point without the freetype
    backend dep); family name (fontconfig) and size do apply.
-2. **Print pagination estimate:** fixed 60 lines/page stand-in for
-   the Windows build's printer-DC probe (CUPS paginates by its own
-   margins; page-range mapping is approximate).
 
-Deliberate divergences (Wayland cannot/should not mirror): window
-position (compositor-owned; only size + maximized restore),
-Explorer shell verbs (stored-only prefs), per-monitor-DPI dialog
-centring (dialogs are embedded in the main window), native control
-chrome (custom toolkit draws its own widgets).
+Deliberate divergences: window position (compositor-owned; only
+size + maximized restore), Explorer shell verbs (stored-only
+prefs), per-monitor-DPI dialog centring (dialogs are embedded in
+the main window), native control chrome (custom toolkit draws its
+own widgets), print pagination fidelity (fixed 60 lines/page
+estimate vs the Windows printer-DC probe; printing deprioritised
+2026-12-12 — the existing CUPS `lp` path stays as-is, do not chase
+parity there).
 
 Verify each item live on KDE Wayland (wdotool + Pillow screenshots,
 assert on saved bytes + wl-paste).
