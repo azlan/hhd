@@ -1865,8 +1865,6 @@ enum Dialog {
 
 const DISK_RAM_TEXT: &str = "Disk and RAM editors are not part of this frontend (out of scope, like the egui frontend). File editing is fully supported.";
 const TILE_TEXT: &str = "Tiling document windows is not supported by this frontend yet (tabs are used instead).";
-const HELP_UPDATES_TEXT: &str = "HHD is a clean-room reimplementation and does not check for updates online.";
-const HELP_DONATE_TEXT: &str = "HHD is a free clean-room clone built for study. No donation endpoint is configured for this frontend.";
 
 #[derive(Clone)]
 enum Action {
@@ -5182,12 +5180,7 @@ impl App {
             },
             MenuDef {
                 label: "Help",
-                items: vec![
-                    MenuItem::action("Find updates...", ""),
-                    MenuItem::action("Donate...", ""),
-                    MenuItem::sep(),
-                    MenuItem::action("About", ""),
-                ],
+                items: vec![MenuItem::action("About", "")],
             },
         ]
     }
@@ -5345,8 +5338,6 @@ impl App {
             ["Tools", "File tools", "Split..."] => Some(Action::SplitOpen),
             ["Tools", "File tools", "Wipe securely (Shredder)..."] => Some(Action::ShredderOpen),
             ["Tools", "Options..."] => Some(Action::Options),
-            ["Help", "Find updates..."] => Some(Action::Info(HELP_UPDATES_TEXT)),
-            ["Help", "Donate..."] => Some(Action::Info(HELP_DONATE_TEXT)),
             ["Help", "About"] => Some(Action::About),
             ["Window", "Tile vertically"] => Some(Action::Info(TILE_TEXT)),
             ["Window", "Tile horizontally"] => Some(Action::Info(TILE_TEXT)),

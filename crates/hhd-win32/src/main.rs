@@ -121,8 +121,6 @@ pub const IDM_OPTIONS: i32 = 20506;
 pub const IDM_STUB_TILEV: i32 = 20600;
 pub const IDM_STUB_TILEH: i32 = 20601;
 pub const IDM_STUB_CASCADE: i32 = 20602;
-pub const IDM_HELP_UPDATES: i32 = 20700;
-pub const IDM_HELP_DONATE: i32 = 20701;
 pub const IDM_ABOUT: i32 = 20702;
 pub const IDM_RECENT0: i32 = 20800; // ..20809
 pub const IDM_DOC0: i32 = 20900; // .. dynamic
@@ -1908,9 +1906,6 @@ fn build_menu() -> HMENU {
         // dynamic document items appended in WM_INITMENUPOPUP
         // Help
         let help = mi_sub(bar, "&Help");
-        mi(help, "Find updates...", IDM_HELP_UPDATES);
-        mi(help, "&Donate...", IDM_HELP_DONATE);
-        mi_sep(help);
         mi(help, "&About", IDM_ABOUT);
         bar
     }
@@ -3113,12 +3108,6 @@ impl App {
             IDM_SPLIT => self.do_split(main),
             IDM_SHREDDER => self.do_shredder(main),
             IDM_OPTIONS => self.open_options(main),
-            IDM_HELP_UPDATES => {
-                dialogs::info_box(main, "HHD Hex Editor", "HHD is a clean-room reimplementation and does not check for updates online.");
-            }
-            IDM_HELP_DONATE => {
-                dialogs::info_box(main, "HHD Hex Editor", "HHD is a free clean-room clone built for study. No donation endpoint is configured for this frontend.");
-            }
             IDM_ABOUT => dialogs::about_dialog(main),
             IDM_RECENT0..=20809 => {
                 let i = (id - IDM_RECENT0) as usize;
