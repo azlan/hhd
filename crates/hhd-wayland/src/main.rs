@@ -1272,9 +1272,6 @@ enum Dialog {
         dont_ask: bool,
     },
     About,
-    Message {
-        text: String,
-    },
     Error {
         text: String,
     },
@@ -6096,14 +6093,8 @@ impl App {
                     close = true;
                 }
             }
-            Dialog::Message { text } | Dialog::Error { text } | Dialog::Warning { text } => {
-                let title = if is_error_dialog {
-                    "HxD"
-                } else if is_warning_dialog {
-                    "Warning"
-                } else {
-                    "HHD"
-                };
+            Dialog::Error { text } | Dialog::Warning { text } => {
+                let title = if is_error_dialog { "HxD" } else { "Warning" };
                 let dh = if is_warning_dialog { 210.0 } else { 140.0 };
                 let (content, x_clicked) = ui.dialog(win, title, 380.0, dh);
                 close = x_clicked;

@@ -27,11 +27,18 @@ crates/hhd-app/    FRONTEND (egui/eframe), binary name `hhd`
   settings.rs      JSONC persistence (see below)
 crates/hhd-cli/    headless CLI over hhd-core (info/checksum/find/stats/dump)
 crates/hhd-wayland/ ALT FRONTEND (Linux-only): raw Wayland protocol + Cairo
-                   SHM painting, no egui/winit; full feature parity via a
+                   SHM painting, no egui/winit; feature parity with the
+                   WINDOWS build (not the egui-on-Linux subset) via a
                    custom widget toolkit (ui.rs: buttons/text fields/
                    combos/menus/tabs/dialogs). Binary `hhd-wayland`.
                    Settings in ~/.config/hhd/hhd-wayland.json (separate
-                   from hhd.jsonc).
+                   from hhd.jsonc). Event loop wakes via prepare_read +
+                   poll timeout (caret blink; wl_surface.frame is NOT
+                   delivered periodically on KWin). Printing via CUPS
+                   `lp` (needs lp on PATH; -d falls back to first queue).
+                   Known gaps: font_path stored but not loaded (no
+                   cairo freetype backend dep), print page estimate is
+                   fixed 60 lines/page (no printer-DC probe).
 ```
 
 Rules: frontend never parses formats or interprets bytes itself — it only
