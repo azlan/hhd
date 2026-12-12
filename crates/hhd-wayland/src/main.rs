@@ -7705,6 +7705,10 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for App {
             xs.ack_configure(serial);
             state.configured = true;
             state.dirty = true;
+            // Keep the compositor's decoration geometry in sync
+            // with the surface size (else SSD titlebars keep the
+            // initial width when maximized/resized — KWin quirk).
+            xs.set_window_geometry(0, 0, state.size.0 as i32, state.size.1 as i32);
             if state.maximize_pending {
                 state.maximize_pending = false;
                 if let Some(tl) = state.toplevel.as_ref() {
