@@ -247,42 +247,33 @@ RUSTFLAGS="-C target-feature=+crt-static" cargo build
 ## Wayland parity backlog (remaining, hhd-wayland vs hhd-win32)
 
 `hhd-win32` is the reference frontend (features land there first and
-are live-verified against HxD). The 2026-12-12 parity batches (A–K)
-closed most of the original backlog: full Settings + 5-tab Options
-dialog, fmt_* paint wiring (colours/bold; italic/underline still
-win32-only), bottom Results pane with toggle semantics, caret blink,
-drag selection, bookmarks, double-click word select, context menus,
-inspector inline editing, dual-pane comparison, CUPS printing,
-size/maximized window restore, scrollbar + horizontal scrolling,
-text-field click-to-position + Ctrl+C/X/V, file drag-and-drop.
-Remaining gaps, roughly in priority order:
+are live-verified against HxD). The 2026-12-12 parity batches (A–K,
+L1–L3) closed the original backlog: full Settings + 5-tab Options
+dialog with canon JSON keys, fmt_* paint wiring (fg/bg/bold/italic/
+underline), bottom Results pane with toggle semantics, caret blink,
+centred Go-to, drag selection, bookmarks, double-click word select,
+context menus, inspector inline editing, dual-pane comparison,
+status-bar segment semantics (mode double-click toggles), CUPS
+printing, size/maximized restore, scrollbar + horizontal scrolling,
+text-field click-to-position + Ctrl+C/X/V, file drag-and-drop,
+`--readonly` tabs, and debug-print cleanup. Remaining gaps:
 
-1. **Persistence details:** `endian`/`hex_basis` reset each launch
-   (win32 persists); inspector width and results-pane height are
-   dragged but not saved; find-dialog state is not persisted;
-   `notify_*`, `warn_disk_write`, `open_disks_readonly` and the
-   `--readonly` launch flag are unported. Settings JSON keys mirror
-   the former egui names — align any stragglers with
-   `hhd-win32/src/settings.rs` so the two files stay interchangeable.
-2. **Go-to centring:** win32 `Tab::move_to_centered` centres the
-   target row; wayland uses minimal `ensure_visible`.
-3. **Format attrs:** per-element italic/underline exist in win32
-   settings; wayland paints bold only (Cairo slant/weight available;
-   underline needs a manual line or a Cairo attribute).
-4. **Status-bar segment semantics:** HxD probed — Ins key toggles
-   overwrite/insert; mode segment single-click = no-op, double-click
-   = toggle; Offset segment click → Go to; Block segment → Select
-   block. Wayland currently toggles mode on single click.
-5. **Cleanup:** `HHD_WL_DEBUG`-gated `eprintln!` diagnostics remain
-   in keymap/loop paths; the no-Wayland-display fallback message
-   still references the removed egui build.
-6. **Not applicable — skip deliberately:** Explorer shell verbs,
-   per-monitor-DPI dialog centering (dialogs are embedded), win32
-   window position (Wayland compositors own placement; size +
-   maximized restore only — implemented).
+1. **font_path loading:** the setting is stored but not applied
+   (Cairo toy API has no file-font entry point without the freetype
+   backend dep); family name (fontconfig) and size do apply.
+2. **Print pagination estimate:** fixed 60 lines/page stand-in for
+   the Windows build's printer-DC probe (CUPS paginates by its own
+   margins; page-range mapping is approximate).
+
+Deliberate divergences (Wayland cannot/should not mirror): window
+position (compositor-owned; only size + maximized restore),
+Explorer shell verbs (stored-only prefs), per-monitor-DPI dialog
+centring (dialogs are embedded in the main window), native control
+chrome (custom toolkit draws its own widgets).
 
 Verify each item live on KDE Wayland (wdotool + Pillow screenshots,
 assert on saved bytes + wl-paste).
+
 Known approximations: adapt-width formula includes text column width
 (HxD appears to overflow text under the inspector at 44 cols);
 double-click word = identifier run in text column only (one HxD probe

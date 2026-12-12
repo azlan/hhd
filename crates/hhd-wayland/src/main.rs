@@ -482,6 +482,11 @@ fn save_settings(s: &WSettings) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    // Canon: a readonly config file must be made writable first.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
+    }
     let v = serde_json::json!({
         "ask_on_size_change": s.ask_on_size_change,
         "offset_base": match s.offset_base {
@@ -574,6 +579,10 @@ fn save_settings(s: &WSettings) {
         "export_src_bytes_per_line": s.export_src_bytes,
     });
     let _ = std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap_or_default());
+    if s.config_mode == "preserve_readonly" {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444));
+    }
 }
 
 /// Apply Data-inspector preferences (hidden/order/renames are
@@ -624,10 +633,22 @@ fn view_opts(s: &WSettings) -> ViewOpts {
             modified: rgba(s.fmt_modified_fg),
             sel_bg: rgba(s.fmt_sel_bg),
             sel_fg: rgba(s.fmt_sel_fg),
+            bg_offset: rgba4(s.fmt_offset_bg),
+            bg_data: rgba4(s.fmt_data_bg),
+            bg_odd: rgba4(s.fmt_data_odd_bg),
+            bg_modified: rgba4(s.fmt_modified_bg),
             offset_bold: s.fmt_offset_bold,
             data_bold: s.fmt_data_bold,
             odd_bold: s.fmt_data_odd_bold,
             modified_bold: s.fmt_modified_bold,
+            offset_italic: s.fmt_offset_italic,
+            data_italic: s.fmt_data_italic,
+            odd_italic: s.fmt_data_odd_italic,
+            modified_italic: s.fmt_modified_italic,
+            offset_underline: s.fmt_offset_underline,
+            data_underline: s.fmt_data_underline,
+            odd_underline: s.fmt_data_odd_underline,
+            modified_underline: s.fmt_modified_underline,
         },
         font_size: if s.font_size > 0.0 { s.font_size as f64 } else { 14.0 },
         font_family: s.font_family.clone(),
@@ -690,10 +711,31 @@ struct FmtColors {
     modified: Rgb,
     sel_bg: Rgb,
     sel_fg: Rgb,
+    bg_offset: (f64, f64, f64, f64),
+    bg_data: (f64, f64, f64, f64),
+    bg_odd: (f64, f64, f64, f64),
+    bg_modified: (f64, f64, f64, f64),
     offset_bold: bool,
     data_bold: bool,
     odd_bold: bool,
     modified_bold: bool,
+    offset_italic: bool,
+    data_italic: bool,
+    odd_italic: bool,
+    modified_italic: bool,
+    offset_underline: bool,
+    data_underline: bool,
+    odd_underline: bool,
+    modified_underline: bool,
+}
+
+fn rgba4(c: [u8; 4]) -> (f64, f64, f64, f64) {
+    (
+        c[0] as f64 / 255.0,
+        c[1] as f64 / 255.0,
+        c[2] as f64 / 255.0,
+        c[3] as f64 / 255.0,
+    )
 }
 
 fn rgba(c: [u8; 4]) -> Rgb {
@@ -727,6 +769,7 @@ struct Editor {
     anchor: Option<u64>,
     scroll_row: u64,
     hscroll_bytes: i64,
+    readonly: bool,
     bookmarks: [Option<u64>; 10],
     metrics: Metrics,
 }
@@ -742,6 +785,7 @@ impl Editor {
             anchor: None,
             scroll_row: 0,
             hscroll_bytes: 0,
+            readonly: false,
             bookmarks: [None; 10],
             metrics: Metrics {
                 cw: 8.5,
@@ -758,22 +802,17 @@ impl Editor {
     }
 
     fn title(&self) -> String {
-        match self.doc.path().and_then(|p| p.file_name()) {
-            Some(n) => {
-                let mut t = n.to_string_lossy().into_owned();
-                if self.doc.is_modified() {
-                    t.push('*');
-                }
-                t
-            }
-            None => {
-                if self.doc.is_modified() {
-                    "Untitled*".to_string()
-                } else {
-                    "Untitled".to_string()
-                }
-            }
+        let mut t = match self.doc.path().and_then(|p| p.file_name()) {
+            Some(n) => n.to_string_lossy().into_owned(),
+            None => "Untitled".to_string(),
+        };
+        if self.readonly {
+            t.push_str(" (read-only)");
         }
+        if self.doc.is_modified() {
+            t.push('*');
+        }
+        t
     }
 
     fn len(&self) -> u64 {
@@ -844,6 +883,20 @@ impl Editor {
         if extend && self.anchor == Some(self.caret_g()) {
             self.anchor = None;
         }
+    }
+
+    /// Move caret to `off` and centre its row in the viewport
+    /// (canon Go-to behaviour), clamped to the scroll range.
+    fn move_to_centered(&mut self, off: u64) {
+        self.caret = off.min(self.len());
+        self.slot = 0;
+        self.anchor = None;
+        let bpr = self.metrics.bpr.max(1);
+        let vis = self.metrics.rows.max(1);
+        let row = self.caret / bpr;
+        let total = if self.len() == 0 { 1 } else { self.len().div_ceil(bpr) };
+        let max_scroll = total.saturating_sub(vis);
+        self.scroll_row = row.saturating_sub(vis / 2).min(max_scroll);
     }
 
     fn ensure_visible(&mut self) {
@@ -1087,7 +1140,13 @@ impl Editor {
         ctx.rectangle(area.x, area.y, area.w, area.h);
         let _ = ctx.fill();
 
-        // header
+        // header (+ per-element offset background, canon)
+        if opts.fmt.bg_offset.3 > 0.0 {
+            let c = opts.fmt.bg_offset;
+            ctx.set_source_rgba(c.0, c.1, c.2, c.3);
+            ctx.rectangle(area.x, area.y, area.w, header_h);
+            let _ = ctx.fill();
+        }
         let hy = area.y + header_h * 0.72;
         let cols: Rgb = opts.fmt.offset;
         let base_letter = match opts.offset_base {
@@ -1095,19 +1154,22 @@ impl Editor {
             OffsetBase::Decimal => "d",
             OffsetBase::Octal => "o",
         };
-        draw_str(ctx, area.x + pad, hy, &format!("Offset({base_letter})"), cols, opts.font_size, family, opts.fmt.offset_bold);
+        draw_str(ctx, area.x + pad, hy, &format!("Offset({base_letter})"), cols, opts.font_size, family, opts.fmt.offset_bold, opts.fmt.offset_italic, opts.fmt.offset_underline);
         if opts.show_hex {
             for i in 0..bpr {
+                if i % opts.byte_group.max(1) as u64 != 0 {
+                    continue;
+                }
                 let lbl = if opts.hex_upper {
                     format!("{i:02X}")
                 } else {
                     format!("{i:02x}")
                 };
-                draw_str(ctx, self.byte_hex_x(i), hy, &lbl, cols, opts.font_size, family, opts.fmt.offset_bold);
+                draw_str(ctx, self.byte_hex_x(i), hy, &lbl, cols, opts.font_size, family, opts.fmt.offset_bold, opts.fmt.offset_italic, opts.fmt.offset_underline);
             }
         }
         if opts.show_text {
-            draw_str(ctx, self.byte_text_x(0), hy, "Decoded text", cols, opts.font_size, family, opts.fmt.offset_bold);
+            draw_str(ctx, self.byte_text_x(0), hy, "Decoded text", cols, opts.font_size, family, opts.fmt.offset_bold, opts.fmt.offset_italic, opts.fmt.offset_underline);
         }
         ctx.set_source_rgb(0.75, 0.75, 0.75);
         ctx.set_line_width(1.0);
@@ -1124,8 +1186,14 @@ impl Editor {
             }
             let y_top = area.y + header_h + r as f64 * row_h;
             let baseline = y_top + row_h * 0.78;
+            if opts.fmt.bg_offset.3 > 0.0 {
+                let c = opts.fmt.bg_offset;
+                ctx.set_source_rgba(c.0, c.1, c.2, c.3);
+                ctx.rectangle(area.x, y_top, self.metrics.hex_x0 - area.x, row_h);
+                let _ = ctx.fill();
+            }
             let off_text = format!("{:0>width$}", fmt_offset_case(row_start, opts.offset_base, opts.hex_upper), width = digits);
-            draw_str(ctx, area.x + pad, baseline, &off_text, cols, opts.font_size, family, opts.fmt.offset_bold);
+            draw_str(ctx, area.x + pad, baseline, &off_text, cols, opts.font_size, family, opts.fmt.offset_bold, opts.fmt.offset_italic, opts.fmt.offset_underline);
             // Orange gutter marker on rows starting at a bookmark.
             if self.bookmarks.iter().any(|b| *b == Some(row_start)) {
                 ctx.set_source_rgb(1.0, 0.55, 0.0);
@@ -1142,16 +1210,34 @@ impl Editor {
                 Vec::new()
             };
             for (i, info) in infos.iter().enumerate() {
-                let byte = row_start + i as u64;
+                let byte = vis_start + i as u64;
                 let g = byte * 2;
                 let selected = sel.is_some_and(|(lo, hi)| g < hi && g + 2 > lo);
                 let bx = self.byte_hex_x(i as u64);
                 let tx = self.byte_text_x(i as u64);
-                // Selection fill: configured colours in the active
-                // column, fixed idle blue in the inactive column
-                // (HxD model). Bold is suppressed for selected
-                // bytes in the active column.
+                // Per-element background (under the selection
+                // colours), then selection fill (HxD model).
                 let idle_sel: Rgb = (190.0 / 255.0, 210.0 / 255.0, 240.0 / 255.0);
+                if !selected {
+                    let cell_bg = if info.modified {
+                        opts.fmt.bg_modified
+                    } else if i % 2 == 1 {
+                        opts.fmt.bg_odd
+                    } else {
+                        opts.fmt.bg_data
+                    };
+                    if cell_bg.3 > 0.0 {
+                        ctx.set_source_rgba(cell_bg.0, cell_bg.1, cell_bg.2, cell_bg.3);
+                        if opts.show_hex {
+                            ctx.rectangle(bx, y_top, 2.0 * cw, row_h);
+                            let _ = ctx.fill();
+                        }
+                        if opts.show_text {
+                            ctx.rectangle(tx, y_top, cw, row_h);
+                            let _ = ctx.fill();
+                        }
+                    }
+                }
                 if selected {
                     if opts.show_hex {
                         let c = if self.text_col { idle_sel } else { opts.fmt.sel_bg };
@@ -1166,39 +1252,66 @@ impl Editor {
                         let _ = ctx.fill();
                     }
                 }
-                let normal_col = |is_hex: bool| -> (Rgb, bool) {
+                let normal_col = |is_hex: bool| -> (Rgb, bool, bool, bool) {
                     if info.modified {
-                        (opts.fmt.modified, opts.fmt.modified_bold)
+                        (
+                            opts.fmt.modified,
+                            opts.fmt.modified_bold,
+                            opts.fmt.modified_italic,
+                            opts.fmt.modified_underline,
+                        )
                     } else if info.undefined {
-                        ((140.0 / 255.0, 140.0 / 255.0, 140.0 / 255.0), opts.fmt.data_bold)
+                        (
+                            (140.0 / 255.0, 140.0 / 255.0, 140.0 / 255.0),
+                            opts.fmt.data_bold,
+                            opts.fmt.data_italic,
+                            opts.fmt.data_underline,
+                        )
                     } else if is_hex && i % 2 == 1 {
-                        (opts.fmt.odd, opts.fmt.odd_bold)
+                        (
+                            opts.fmt.odd,
+                            opts.fmt.odd_bold,
+                            opts.fmt.odd_italic,
+                            opts.fmt.odd_underline,
+                        )
                     } else {
-                        (opts.fmt.data, opts.fmt.data_bold)
+                        (
+                            opts.fmt.data,
+                            opts.fmt.data_bold,
+                            opts.fmt.data_italic,
+                            opts.fmt.data_underline,
+                        )
                     }
                 };
                 if opts.show_hex {
-                    let hx = if opts.hex_upper {
+                    let hx = if info.undefined {
+                        "--".to_string()
+                    } else if opts.hex_upper {
                         format!("{:02X}", info.value)
                     } else {
                         format!("{:02x}", info.value)
                     };
-                    let (col, bold) = if selected && !self.text_col {
-                        (opts.fmt.sel_fg, false)
+                    let (base_col, bold, italic, underline) = normal_col(true);
+                    let col = if selected && !self.text_col {
+                        opts.fmt.sel_fg
                     } else {
-                        normal_col(true)
+                        base_col
                     };
-                    draw_str(ctx, bx, baseline, &hx, col, opts.font_size, family, bold);
+                    draw_str(ctx, bx, baseline, &hx, col, opts.font_size, family, bold, italic, underline);
                 }
                 if opts.show_text {
-                    let ch = decode_char(info.value, opts.charset);
-                    let ch = if ch.is_control() { '.' } else { ch };
-                    let (col, bold) = if selected && self.text_col {
-                        (opts.fmt.sel_fg, false)
+                    let ch = if info.undefined {
+                        '?'
                     } else {
-                        normal_col(false)
+                        display_char(info.value, opts.charset)
                     };
-                    draw_str(ctx, tx, baseline, &ch.to_string(), col, opts.font_size, family, bold);
+                    let (base_col, bold, italic, underline) = normal_col(false);
+                    let col = if selected && self.text_col {
+                        opts.fmt.sel_fg
+                    } else {
+                        base_col
+                    };
+                    draw_str(ctx, tx, baseline, &ch.to_string(), col, opts.font_size, family, bold, italic, underline);
                 }
             }
         }
@@ -1311,16 +1424,32 @@ fn draw_str(
     size: f64,
     family: &str,
     bold: bool,
+    italic: bool,
+    underline: bool,
 ) {
     ctx.set_font_size(size);
-    ctx.select_font_face(family, cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+    ctx.select_font_face(
+        family,
+        if italic {
+            cairo::FontSlant::Italic
+        } else {
+            cairo::FontSlant::Normal
+        },
+        if bold {
+            cairo::FontWeight::Bold
+        } else {
+            cairo::FontWeight::Normal
+        },
+    );
     ctx.set_source_rgb(rgb.0, rgb.1, rgb.2);
+    let width = ctx.text_extents(s).map(|e| e.x_advance()).unwrap_or(0.0);
     ctx.move_to(x, baseline);
     let _ = ctx.show_text(s);
-    if bold {
-        // Simulated bold: double-strike offset by 0.6px (HxD model).
-        ctx.move_to(x + 0.6, baseline);
-        let _ = ctx.show_text(s);
+    if underline && width > 0.0 {
+        ctx.set_line_width(1.0);
+        ctx.move_to(x, baseline + 2.0);
+        ctx.line_to(x + width, baseline + 2.0);
+        let _ = ctx.stroke();
     }
 }
 
@@ -1493,6 +1622,7 @@ enum Dialog {
         font_size_text: String,
         bpr_text: String,
         fmt_texts: [String; 6],
+        fmt_bg_texts: [String; 4],
         renames: Vec<String>,
     },
     Find {
@@ -1620,6 +1750,7 @@ struct CompareState {
     b: usize,
     vertical: bool,
     diffs: Vec<u64>,
+    idx: usize,
 }
 
 struct InspectorState {
@@ -1747,6 +1878,7 @@ struct App {
     search_scroll: f64,
     checksum_scroll: f64,
     last_row_click: Option<(Instant, usize)>,
+    last_mode_click: Option<Instant>,
     checksum_results: Vec<(String, String)>,
     checksum_scope: String,
     checksum_rx: Option<std::sync::mpsc::Receiver<Result<Vec<(String, String)>, String>>>,
@@ -1915,7 +2047,8 @@ impl App {
     }
 
     fn save_active(&mut self) {
-        if self.tabs[self.active].doc.path().is_none() {
+        // Canon: readonly (or untitled) tabs save via Save As.
+        if self.tabs[self.active].doc.path().is_none() || self.tabs[self.active].readonly {
             self.save_active_as();
             return;
         }
@@ -2928,6 +3061,13 @@ impl App {
     fn open_options_dialog(&mut self, page: usize) {
                 let d = &self.settings;
                 let hexcol = |c: [u8; 4]| format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
+                let hexcol_a = |c: [u8; 4]| {
+                    if c[3] == 255 {
+                        format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
+                    } else {
+                        format!("#{:02X}{:02X}{:02X}{:02X}", c[0], c[1], c[2], c[3])
+                    }
+                };
                 // Canonical inspector labels (for the rename fields).
                 let labels: Vec<String> = inspect(
                     &HexDocument::new_empty(),
@@ -2970,6 +3110,12 @@ impl App {
                         hexcol(d.fmt_sel_bg),
                         hexcol(d.fmt_sel_fg),
                     ],
+                    fmt_bg_texts: [
+                        hexcol_a(d.fmt_offset_bg),
+                        hexcol_a(d.fmt_data_bg),
+                        hexcol_a(d.fmt_data_odd_bg),
+                        hexcol_a(d.fmt_modified_bg),
+                    ],
                     renames,
                 });
     }
@@ -3004,13 +3150,14 @@ impl App {
                 let paths: Vec<PathBuf> = self
                     .tabs
                     .iter()
+                    .filter(|t| !t.readonly)
                     .filter_map(|t| t.doc.path().map(|p| p.to_path_buf()))
                     .collect();
                 for p in &paths {
                     self.maybe_backup(p);
                 }
                 for t in self.tabs.iter_mut() {
-                    if t.doc.path().is_some() {
+                    if t.doc.path().is_some() && !t.readonly {
                         let _ = t.doc.save();
                     }
                 }
@@ -3266,11 +3413,13 @@ impl App {
                 });
             }
             Action::Goto => {
-                if std::env::var_os("HHD_WL_DEBUG").is_some() {
-                    eprintln!("action Goto -> dialog");
-                }
+                let init = fmt_offset_case(
+                    self.editor().caret,
+                    self.settings.offset_base,
+                    self.settings.hex_upper,
+                );
                 self.dialog = Some(Dialog::Goto {
-                    input: String::new(),
+                    input: init,
                     base: self.settings.offset_base,
                     relative: GotoRel::Begin,
                     error: String::new(),
@@ -3891,11 +4040,15 @@ impl App {
         let diffs = compute_diffs(&self.tabs[a].doc, &self.tabs[b].doc, scope);
         self.active = a;
         let first = diffs.first().copied();
+        let idx0 = first
+            .and_then(|t| diffs.iter().position(|&d| d == t))
+            .unwrap_or(0);
         self.compare = Some(CompareState {
             a,
             b,
             vertical,
             diffs,
+            idx: idx0,
         });
         match first {
             Some(t) => self.compare_select(t),
@@ -3909,6 +4062,9 @@ impl App {
         let Some(cmp) = self.compare.clone() else {
             return;
         };
+        if let Some(c) = self.compare.as_mut() {
+            c.idx = cmp.diffs.iter().position(|&d| d == target).unwrap_or(c.idx);
+        }
         for tab in [cmp.a, cmp.b] {
             let ed = &mut self.tabs[tab];
             if target < ed.len() {
@@ -4031,43 +4187,29 @@ fn goto_target(
     relative: GotoRel,
     input: &str,
 ) -> Result<u64, String> {
-    let raw = input.trim();
-    let (sign, digits) = if let Some(r) = raw.strip_prefix('-') {
-        (-1i128, r.trim())
-    } else if let Some(r) = raw.strip_prefix('+') {
-        (1i128, r.trim())
-    } else {
-        (1i128, raw)
-    };
-    let mag = parse_base_value(digits, base)?;
-    let t: i128 = match relative {
-        GotoRel::Begin => {
-            if sign < 0 {
-                return Err(format!(
-                    "offset -{} is before the start (absolute {})",
-                    fmt_offset(mag, base),
-                    fmt_offset(mag, base)
-                ));
-            }
-            mag as i128
+    // Canon (hhd-win32 do_goto): Begin parses via core
+    // parse_offset_expr (plain = absolute, +/- = caret-relative);
+    // Current forces a '+' prefix; End is distance back from EOF
+    // (saturating).
+    match relative {
+        GotoRel::Begin => hhd_core::document::parse_offset_expr(input, caret, len, base),
+        GotoRel::Current => {
+            let t = input.trim();
+            let t = if t.starts_with(['+', '-']) {
+                t.to_string()
+            } else {
+                format!("+{t}")
+            };
+            hhd_core::document::parse_offset_expr(&t, caret, len, base)
         }
-        GotoRel::Current => caret as i128 + sign * mag as i128,
-        GotoRel::End => len as i128 - 1 - mag as i128,
-    };
-    if !(0..=len as i128).contains(&t) {
-        return Err(format!(
-            "computed offset {} is outside the data (length {}); relative {}, absolute {}",
-            fmt_offset(t.max(0) as u64, base),
-            fmt_offset(len, base),
-            fmt_offset(mag, base),
-            fmt_offset(t.max(0) as u64, base)
-        ));
+        GotoRel::End => {
+            let t = input.trim().trim_start_matches('-');
+            let mag = hhd_core::document::parse_offset_expr(t, 0, len, base)?;
+            Ok(len.saturating_sub(mag))
+        }
     }
-    Ok(t as u64)
 }
 
-/// Parse an unsigned offset/length in the given base
-/// (hex accepts an optional 0x prefix / h suffix).
 fn parse_base_value(text: &str, base: OffsetBase) -> Result<u64, String> {
     let t = text.trim();
     let (digits, radix) = match base {
@@ -4705,6 +4847,7 @@ impl App {
                     MenuItem::action("Checksums...", "Ctrl+Alt+C"),
                     MenuItem::action("Statistics...", ""),
                     MenuItem::action("Data comparison...", "Ctrl+K"),
+                    MenuItem::action_enabled("End compare", "", self.compare.is_some()),
                 ],
             },
             MenuDef {
@@ -4874,6 +5017,7 @@ impl App {
             ["Analysis", "Checksums..."] => Some(Action::Checksums),
             ["Analysis", "Statistics..."] => Some(Action::Statistics),
             ["Analysis", "Data comparison..."] => Some(Action::CompareOpen),
+            ["Analysis", "End compare"] => Some(Action::EndCompare),
             ["Tools", "File tools", "Concatenate..."] => Some(Action::ConcatOpen),
             ["Tools", "File tools", "Split..."] => Some(Action::SplitOpen),
             ["Tools", "File tools", "Wipe securely (Shredder)..."] => Some(Action::ShredderOpen),
@@ -5177,26 +5321,26 @@ impl App {
             ui.text(sx + 4.0, sy + 5.0, "* Modified *", FontKind::Sans, 13.0, ui.st.palette.text);
             sx += ui.measure("* Modified *", FontKind::Sans, 13.0) + 16.0;
         }
-        if self.compare.is_some() {
-            let ew = ui.measure("End compare", FontKind::Sans, 13.0) + 16.0;
-            if ui.clickable("status_endcompare", Rect::new(sx, sy + 2.0, ew, status_h - 4.0)) {
-                self.actions.push(Action::EndCompare);
-            }
-            ui.text(sx + 4.0, sy + 5.0, "End compare", FontKind::Sans, 13.0, ui.st.palette.text);
-            sx += ew + 6.0;
-        }
-        // Insert/Overwrite toggle (HxD status-bar button)
+        // Insert/Overwrite segment: single click does nothing,
+        // double-click toggles (HxD/canon semantics).
         let mode = if ed.insert_mode { "Insert" } else { "Overwrite" };
         let mw = ui.measure(mode, FontKind::Sans, 13.0) + 16.0;
         if ui.clickable("status_mode", Rect::new(sx, sy + 2.0, mw, status_h - 4.0)) {
-            self.actions.push(Action::ToggleInsertMode);
+            let now = Instant::now();
+            let dbl = self
+                .last_mode_click
+                .is_some_and(|t| now.duration_since(t) < Duration::from_millis(500));
+            self.last_mode_click = if dbl { None } else { Some(now) };
+            if dbl {
+                self.actions.push(Action::ToggleInsertMode);
+            }
         }
         ui.text(sx + 4.0, sy + 5.0, mode, FontKind::Sans, 13.0, ui.st.palette.text);
         sx += mw + 6.0;
         let col = if ed.text_col { "Text" } else { "Hex" };
         let mut st = format!("{col} | {cs}", cs = self.settings.charset.label());
         if let Some(msg) = &self.status_msg {
-            st.push_str(&format!("    {msg}"));
+            st.push_str(&format!(" | {msg}"));
         }
         // First set bookmark slot (HxD status-bar label).
         if let Some((i, v)) = ed
@@ -5206,7 +5350,10 @@ impl App {
             .find_map(|(i, b)| b.map(|v| (i, v)))
         {
             let vs = fmt_offset_case(v, OffsetBase::Hex, self.settings.hex_upper);
-            st.push_str(&format!("    Bookmark {i}: 0x{vs}"));
+            st.push_str(&format!(" | Bookmark {i}: 0x{vs}"));
+        }
+        if let Some(cmp) = &self.compare {
+            st.push_str(&format!(" | Compare {}/{}", cmp.idx + 1, cmp.diffs.len().max(1)));
         }
         ui.text(sx + 4.0, sy + 5.0, &st, FontKind::Sans, 13.0, ui.st.palette.text_dim);
 
@@ -5558,9 +5705,6 @@ impl App {
         }
         // Any action may have opened a dialog / changed state.
         self.dirty = true;
-        if std::env::var_os("HHD_WL_DEBUG").is_some() {
-            eprintln!("deferred done dialog={}", self.dialog.is_some());
-        }
     }
 
     /// Commit one inspector inline edit (lost-focus / Enter).
@@ -6458,6 +6602,7 @@ impl App {
                 font_size_text,
                 bpr_text,
                 fmt_texts,
+                fmt_bg_texts,
                 renames,
             } => {
                 let (content, x_clicked) = ui.dialog(win, "Options", 700.0, 540.0);
@@ -6503,15 +6648,32 @@ impl App {
                         y += 26.0;
                         if ui.checkbox("opt_bak", Rect::new(content.x, y, 460.0, 22.0), "Create backup (.bak) before overwriting a file", &mut draft.create_backup) { self.dirty = true; }
                         y += 26.0;
-                        if ui.checkbox("opt_ask", Rect::new(content.x, y, 420.0, 22.0), "Ask before operations that change the file size", &mut draft.ask_on_size_change) { self.dirty = true; }
+                        if ui.checkbox("opt_ask", Rect::new(content.x, y, 420.0, 22.0), "Confirm file size changes", &mut draft.ask_on_size_change) { self.dirty = true; }
+                        y += 26.0;
+                        // Explorer/disk/notify prefs (canon General page;
+                        // explorer verbs are stored-only on Wayland).
+                        ui.checkbox("opt_expl_open", Rect::new(content.x, y, 220.0, 22.0), "Open with HHD", &mut draft.explorer_open);
+                        ui.checkbox("opt_expl_ro", Rect::new(content.x + 226.0, y, 230.0, 22.0), "Open with HHD (readonly)", &mut draft.explorer_readonly);
+                        y += 26.0;
+                        if ui.checkbox("opt_diskro", Rect::new(content.x, y, 360.0, 22.0), "Open disks as readonly by default", &mut draft.open_disks_readonly) { self.dirty = true; }
+                        y += 26.0;
+                        if ui.checkbox("opt_warndisk", Rect::new(content.x, y, 460.0, 22.0), "Warning when opening a disk with write access", &mut draft.warn_disk_write) { self.dirty = true; }
+                        y += 26.0;
+                        if ui.checkbox("opt_notclip", Rect::new(content.x, y, 480.0, 22.0), "Notify when text copied to clipboard was filtered", &mut draft.notify_clipboard_filtered) { self.dirty = true; }
+                        y += 26.0;
+                        if ui.checkbox("opt_nottext", Rect::new(content.x, y, 500.0, 22.0), "Notify when characters of a text selection were filtered", &mut draft.notify_text_filtered) { self.dirty = true; }
                         y += 32.0;
                         ui.text(content.x, y, "Configuration file:", FontKind::Sans, 13.0, pal_text);
                         y += 22.0;
-                        if ui.radio("opt_cfg_keep", Rect::new(content.x, y, 240.0, 22.0), "Preserve configuration", draft.config_mode != "reset") {
+                        if ui.radio("opt_cfg_keep", Rect::new(content.x, y, 200.0, 22.0), "Preserve", draft.config_mode == "preserve") {
                             draft.config_mode = "preserve".to_string();
                         }
                         y += 24.0;
-                        if ui.radio("opt_cfg_reset", Rect::new(content.x, y, 260.0, 22.0), "Reset configuration on exit", draft.config_mode == "reset") {
+                        if ui.radio("opt_cfg_ro", Rect::new(content.x, y, 420.0, 22.0), "Preserve, then make configuration readonly", draft.config_mode == "preserve_readonly") {
+                            draft.config_mode = "preserve_readonly".to_string();
+                        }
+                        y += 24.0;
+                        if ui.radio("opt_cfg_reset", Rect::new(content.x, y, 260.0, 22.0), "Discard (= configuration is readonly)", draft.config_mode == "reset") {
                             draft.config_mode = "reset".to_string();
                         }
                     }
@@ -6550,20 +6712,30 @@ impl App {
                         ui.combo("opt_vis", Rect::new(content.x, y, 190.0, 24.0), vc_cur, &vc.iter().map(|s| s.to_string()).collect::<Vec<_>>());
                     }
                     2 => {
-                        // Format: colours + fonts.
-                        let rows: [(&str, Option<&mut bool>); 6] = [
-                            ("Offsets and header:", Some(&mut draft.fmt_offset_bold)),
-                            ("Hex & text:", Some(&mut draft.fmt_data_bold)),
-                            ("Hex (odd columns):", Some(&mut draft.fmt_data_odd_bold)),
-                            ("Modified data:", Some(&mut draft.fmt_modified_bold)),
-                            ("Selection background:", None),
-                            ("Selection foreground:", None),
+                        // Format: colours + fonts (canon element list
+                        // with fg/bg fields and Bold/Italic/Underline).
+                        let mut rows: [(&str, Option<&mut bool>, Option<&mut bool>, Option<&mut bool>); 6] = [
+                            ("Offsets and header:", Some(&mut draft.fmt_offset_bold), Some(&mut draft.fmt_offset_italic), Some(&mut draft.fmt_offset_underline)),
+                            ("Hex & text:", Some(&mut draft.fmt_data_bold), Some(&mut draft.fmt_data_italic), Some(&mut draft.fmt_data_underline)),
+                            ("Hex (odd columns):", Some(&mut draft.fmt_data_odd_bold), Some(&mut draft.fmt_data_odd_italic), Some(&mut draft.fmt_data_odd_underline)),
+                            ("Modified data:", Some(&mut draft.fmt_modified_bold), Some(&mut draft.fmt_modified_italic), Some(&mut draft.fmt_modified_underline)),
+                            ("Selection background:", None, None, None),
+                            ("Selection foreground:", None, None, None),
                         ];
-                        for (i, (label, bold)) in rows.into_iter().enumerate() {
+                        for (i, (label, bold, italic, underline)) in rows.iter_mut().enumerate() {
                             ui.text(content.x, y + 3.0, label, FontKind::Sans, 13.0, pal_text);
-                            ui.text_field(&format!("opt_fmt_{i}"), Rect::new(content.x + 190.0, y, 110.0, 24.0), &mut fmt_texts[i], true);
+                            ui.text_field(&format!("opt_fmt_{i}"), Rect::new(content.x + 190.0, y, 100.0, 24.0), &mut fmt_texts[i], true);
+                            if i < 4 {
+                                ui.text_field(&format!("opt_fmtbg_{i}"), Rect::new(content.x + 296.0, y, 100.0, 24.0), &mut fmt_bg_texts[i], true);
+                            }
                             if let Some(b) = bold {
-                                ui.checkbox(&format!("opt_fmtb_{i}"), Rect::new(content.x + 310.0, y, 80.0, 22.0), "Bold", b);
+                                ui.checkbox(&format!("opt_fmtb_{i}"), Rect::new(content.x + 404.0, y, 62.0, 22.0), "Bold", b);
+                            }
+                            if let Some(it) = italic {
+                                ui.checkbox(&format!("opt_fmti_{i}"), Rect::new(content.x + 470.0, y, 72.0, 22.0), "Italic", it);
+                            }
+                            if let Some(u) = underline {
+                                ui.checkbox(&format!("opt_fmtu_{i}"), Rect::new(content.x + 546.0, y, 96.0, 22.0), "Underline", u);
                             }
                             y += 30.0;
                         }
@@ -6704,6 +6876,27 @@ impl App {
                     if let Some(c) = parse_col(&fmt_texts[3]) { draft.fmt_modified_fg = c; }
                     if let Some(c) = parse_col(&fmt_texts[4]) { draft.fmt_sel_bg = c; }
                     if let Some(c) = parse_col(&fmt_texts[5]) { draft.fmt_sel_fg = c; }
+                    let parse_col_a = |t: &str| -> Option<[u8; 4]> {
+                        let h = t.trim().strip_prefix('#').unwrap_or(t.trim());
+                        if h.len() == 6 {
+                            let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+                            let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+                            let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+                            return Some([r, g, b, 255]);
+                        }
+                        if h.len() == 8 {
+                            let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+                            let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+                            let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+                            let a = u8::from_str_radix(&h[6..8], 16).ok()?;
+                            return Some([r, g, b, a]);
+                        }
+                        None
+                    };
+                    if let Some(c) = parse_col_a(&fmt_bg_texts[0]) { draft.fmt_offset_bg = c; }
+                    if let Some(c) = parse_col_a(&fmt_bg_texts[1]) { draft.fmt_data_bg = c; }
+                    if let Some(c) = parse_col_a(&fmt_bg_texts[2]) { draft.fmt_data_odd_bg = c; }
+                    if let Some(c) = parse_col_a(&fmt_bg_texts[3]) { draft.fmt_modified_bg = c; }
                     let labels: Vec<String> = inspect(&HexDocument::new_empty(), 0, Endian::Little, false)
                         .iter()
                         .map(|r| r.label.clone())
@@ -7571,10 +7764,7 @@ impl App {
         };
         let off = goto_target(caret, len, base, relative, input)?;
         let ed = &mut self.tabs[self.active];
-        ed.caret = off;
-        ed.slot = 0;
-        ed.anchor = None;
-        ed.ensure_visible();
+        ed.move_to_centered(off);
         self.dirty = true;
         Ok(())
     }
@@ -7747,9 +7937,6 @@ impl App {
         surface.attach(Some(&buffer), 0, 0);
         surface.damage_buffer(0, 0, bw as i32, bh as i32);
         surface.commit();
-        if std::env::var_os("HHD_WL_DEBUG").is_some() {
-            eprintln!("redraw idx={idx} caret={} slot={}", self.editor().caret, self.editor().slot);
-        }
         self.pending_redraw = false;
         true
     }
@@ -7986,24 +8173,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                     // The keymap fd's offset is unspecified (and shared
                     // across dup'd keyboard objects): always rewind.
                     let _ = file.seek(std::io::SeekFrom::Start(0));
-                    let rd = file.read_exact(&mut bytes);
-                    if std::env::var_os("HHD_WL_DEBUG").is_some() {
-                        eprintln!("keymap read size={size} result={rd:?} first16={:02x?}", &bytes[..16.min(bytes.len())]);
-                    }
+                    let _ = file.read_exact(&mut bytes);
                     let text = String::from_utf8_lossy(&bytes).trim_end_matches('\0').to_string();
-                    if std::env::var_os("HHD_WL_DEBUG").is_some() {
-                        eprintln!("keymap text len={} head={:?} tail={:?}", text.len(), &text[..text.len().min(60)], &text[text.len().saturating_sub(40)..]);
-                    }
                     let ctx = Context::new(xkb::CONTEXT_NO_FLAGS);
-                    let text_len = text.len();
                     if let Some(keymap) = Keymap::new_from_string(&ctx, text, xkb::KEYMAP_FORMAT_TEXT_V1, xkb::KEYMAP_COMPILE_NO_FLAGS) {
                         let mask = |name: &str| {
                             let i = keymap.mod_get_index(name);
                             if i == xkb::MOD_INVALID { 0 } else { 1u32 << i }
                         };
-                        if std::env::var_os("HHD_WL_DEBUG").is_some() {
-                            eprintln!("keymap ok len={text_len}");
-                        }
                         state.keyboard = Some(Kbd {
                             state: State::new(&keymap),
                             ctrl_mask: mask("Control"),
@@ -8037,9 +8214,6 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                     let shift = kbd.shift_mask != 0 && mods & kbd.shift_mask != 0;
                     let alt = kbd.alt_mask != 0 && mods & kbd.alt_mask != 0;
                     let utf8 = xkb::keysym_to_utf8(sym);
-                    if std::env::var_os("HHD_WL_DEBUG").is_some() {
-                        eprintln!("key {key} sym {:#x} ctrl={ctrl} shift={shift} alt={alt} utf8={utf8:?}", sym.raw());
-                    }
                     if state.ui.focus.is_some() || state.dialog.is_some() {
                         state.ui.push_key(ui::KeyEv { sym: sym.raw(), ctrl, shift, utf8 });
                     } else {
@@ -8291,6 +8465,11 @@ fn main() {
             Err(e) => eprintln!("hhd: cannot open {}: {e}", p.display()),
         }
     }
+    if std::env::args().any(|a| a == "--readonly") {
+        for t in &mut tabs {
+            t.readonly = true;
+        }
+    }
     if tabs.is_empty() {
         tabs.push(Editor::new(HexDocument::new_empty()));
     }
@@ -8299,7 +8478,7 @@ fn main() {
     let conn = match Connection::connect_to_env() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("hhd: no Wayland display ({e}); run under Wayland or use the X11 (egui) build");
+            eprintln!("hhd: no Wayland display ({e}); hhd-wayland requires a Wayland compositor (WAYLAND_DISPLAY)");
             std::process::exit(1);
         }
     };
@@ -8403,6 +8582,7 @@ fn main() {
         search_scroll: 0.0,
         checksum_scroll: 0.0,
         last_row_click: None,
+        last_mode_click: None,
         checksum_results: Vec::new(),
         checksum_scope: String::new(),
         checksum_rx: None,
@@ -8437,9 +8617,6 @@ fn main() {
     state.conn_stored = Some(conn.clone());
 
     while state.running {
-        if std::env::var_os("HHD_WL_DEBUG").is_some() {
-            eprintln!("loop top dirty={} configured={} dialog={}", state.dirty, state.configured, state.dialog.is_some());
-        }
         // clipboard actions deferred from draw-time buttons
         if let Some(a) = state.pending_clipboard.take() {
             state.apply_action(a, &qh, &conn);
@@ -8515,7 +8692,12 @@ mod tests {
             goto_target(0x50, 0x100, OffsetBase::Hex, GotoRel::Begin, "0x2A"),
             Ok(0x2A)
         );
-        assert!(goto_target(0x50, 0x100, OffsetBase::Hex, GotoRel::Begin, "-5").is_err());
+        // Canon: Begin parses via core parse_offset_expr, where a
+        // leading '-' is caret-relative (not an error).
+        assert_eq!(
+            goto_target(0x50, 0x100, OffsetBase::Hex, GotoRel::Begin, "-5"),
+            Ok(0x4B)
+        );
         assert!(goto_target(0x50, 0x100, OffsetBase::Hex, GotoRel::Begin, "200").is_err());
     }
 
@@ -8537,16 +8719,20 @@ mod tests {
     }
 
     #[test]
-    fn goto_end_backwards_from_last_byte() {
-        // HxD probed semantics: End+0 -> len-1, End+0x10 -> len-1-0x10.
+    fn goto_end_backwards_from_eof() {
+        // Canon (hhd-win32): End is distance back from EOF:
+        // End+0 -> len, End+0x10 -> len-0x10 (saturating).
         assert_eq!(
             goto_target(0, 0x100, OffsetBase::Hex, GotoRel::End, "0"),
-            Ok(0xFF)
+            Ok(0x100)
         );
         assert_eq!(
             goto_target(0, 0x100, OffsetBase::Hex, GotoRel::End, "10"),
-            Ok(0xEF)
+            Ok(0xF0)
         );
+        // Distance past the start is a parse error (canon:
+        // parse_offset_expr bounds the magnitude to len first).
+        assert!(goto_target(0, 0x100, OffsetBase::Hex, GotoRel::End, "999").is_err());
     }
 
     #[test]

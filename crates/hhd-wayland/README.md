@@ -82,7 +82,7 @@ bar with submenus, tabs, modal dialogs, splitters, scroll regions):
   columns, byte group, hex case, backups (.bak on save),
   open-maximized, parallel-instances (stored), config reset
   mode, theme (light/dark), editor font family/size, format
-  colours + bold flags, inspector hidden/order/renames, export
+  colours/backgrounds + bold/italic/underline flags, inspector hidden/order/renames, export
   record lengths and C-export char/byte mode. Note: the
   font-*file* setting is stored but not loaded (Cairo toy API
   has no file-font entry point without the freetype backend);
