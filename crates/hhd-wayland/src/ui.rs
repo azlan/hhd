@@ -109,6 +109,7 @@ pub enum FontKind {
     Sans,
     SansBold,
     Mono,
+    MonoBold,
 }
 
 #[derive(Clone)]
@@ -321,6 +322,20 @@ impl<'a> Ui<'a> {
                     &self.st.font_family
                 };
                 self.ctx.select_font_face(fam, cairo::FontSlant::Normal, cairo::FontWeight::Normal)
+            }
+            FontKind::MonoBold => {
+                let sz = if self.st.font_size > 0.0 {
+                    self.st.font_size
+                } else {
+                    size
+                };
+                self.ctx.set_font_size(sz);
+                let fam: &str = if self.st.font_family.is_empty() {
+                    "Monospace"
+                } else {
+                    &self.st.font_family
+                };
+                self.ctx.select_font_face(fam, cairo::FontSlant::Normal, cairo::FontWeight::Bold)
             }
         }
     }
@@ -941,6 +956,19 @@ impl<'a> Ui<'a> {
 
     pub fn close_combo(&mut self) {
         self.st.open_combo = None;
+    }
+
+    /// Horizontal splitter: while dragged, returns Some(pointer_y).
+    pub fn h_splitter(&mut self, id: &str, r: Rect) -> Option<f64> {
+        self.claim_press(id, r);
+        if self.st.active.as_deref() == Some(id) {
+            if self.st.release.is_some() {
+                self.st.active = None;
+                return None;
+            }
+            return Some(self.st.pointer.1);
+        }
+        None
     }
 
     /// Vertical splitter: while dragged, returns Some(pointer_x).

@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use hhd_core::document::{HexDocument, Offset, OffsetBase};
-use hhd_core::encoding::{decode_char, encode_char, TextCharset};
+use hhd_core::encoding::{decode_char, display_char, encode_char, TextCharset};
 use hhd_core::filetools::WipePass;
 use hhd_core::inspector::{encode_value, inspect, Endian};
 use hhd_core::search::{find_all_from, parse_hex_dump, parse_hex_pattern};
@@ -1223,11 +1223,9 @@ enum Dialog {
         text: String,
     },
     Checksums {
-        lines: Vec<String>,
         scroll: f64,
     },
     Statistics {
-        lines: Vec<String>,
         scroll: f64,
     },
     Options {
@@ -1253,10 +1251,7 @@ enum Dialog {
         error: bool,
         status: String,
     },
-    SearchResults {
-        lines: Vec<(u64, usize, String)>,
-        scroll: f64,
-    },
+
     Compare {
         src1: String,
         src2: String,
@@ -1350,6 +1345,7 @@ enum Action {
     Refresh,
     ToggleInsertMode,
     EndCompare,
+    SearchHitJump(u64, usize),
     ConfirmChoice(usize),
 }
 
@@ -1378,6 +1374,7 @@ struct PoolData {
     busy: [bool; 2],
     w: u32,
     h: u32,
+    gen: usize,
 }
 
 struct Kbd {
@@ -1452,6 +1449,7 @@ struct App {
     size: (u32, u32),
     configured: bool,
     pool: Option<PoolData>,
+    next_pool_gen: usize,
     pending_redraw: bool,
     dirty: bool,
     title_dirty: bool,
@@ -1475,8 +1473,21 @@ struct App {
     confirm_kind: Option<ConfirmKind>,
     inspector: InspectorState,
     find: FindState,
-    search_results: Vec<(u64, usize, String)>,
-    search_results_open: bool,
+    search_results: Vec<(u64, usize)>,
+    search_dock_open: bool,
+    search_dock_tab: usize,
+    search_dock_h: f64,
+    search_selected_row: Option<usize>,
+    search_scroll: f64,
+    checksum_scroll: f64,
+    last_row_click: Option<(Instant, usize)>,
+    checksum_results: Vec<(String, String)>,
+    checksum_scope: String,
+    checksum_rx: Option<std::sync::mpsc::Receiver<Result<Vec<(String, String)>, String>>>,
+    checksum_expected: String,
+    stats_freq: Option<[u64; 256]>,
+    stats_scope: String,
+    stats_rx: Option<std::sync::mpsc::Receiver<[u64; 256]>>,
     compare: Option<CompareState>,
     compare_panes: Option<(Rect, Rect)>,
     status_msg: Option<String>,
@@ -2328,45 +2339,123 @@ impl App {
     }
 
     fn do_find_all(&mut self) {
-        let Ok(pats) = self.build_find_patterns(&self.find.clone()) else {
-            return;
+        let pats = match self.build_find_patterns(&self.find.clone()) {
+            Ok(p) => p,
+            Err(e) => {
+                self.set_find_status(e);
+                return;
+            }
         };
-        let ed = self.editor();
+        let ci = self.find_ci();
         let mut hits: Vec<(u64, usize)> = Vec::new();
-        for pat in &pats {
-            if let Ok(found) = find_all_from(&ed.doc, pat, 0, self.find_ci(), None) {
-                for h in found {
-                    hits.push((h, pat.len()));
+        {
+            let ed = self.editor();
+            for pat in &pats {
+                if let Ok(found) = find_all_from(&ed.doc, pat, 0, ci, None) {
+                    hits.extend(found.into_iter().map(|h| (h, pat.len())));
                 }
             }
         }
         hits.sort();
         hits.dedup();
-        let charset = self.settings.charset;
-        let bpr = self.settings.bytes_per_row as u64;
-        self.search_results = hits
-            .iter()
-            .map(|&(off, len)| {
-                let start = off.saturating_sub(16);
-                let bytes = ed.doc.read_range(start, (len as u64 + 32).min(ed.len() - start)).unwrap_or_default();
-                let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02X}")).collect();
-                let txt: String = bytes
-                    .iter()
-                    .map(|b| {
-                        let c = decode_char(*b, charset);
-                        if c.is_control() { '.' } else { c }
-                    })
-                    .collect();
-                let _ = bpr;
-                (off, len, format!("{} |{}", hex.join(" "), txt))
-            })
-            .collect();
-        self.search_results_open = true;
-        self.dialog = Some(Dialog::SearchResults {
-            lines: self.search_results.clone(),
-            scroll: 0.0,
+        self.search_results = hits.clone();
+        self.search_selected_row = None;
+        self.search_scroll = 0.0;
+        self.search_dock_open = true;
+        self.search_dock_tab = 1;
+        if let Some(&(h, l)) = hits.last() {
+            self.select_range(h, l as u64);
+        }
+        self.status_msg = Some(if hits.is_empty() {
+            format!("Can't find \"{}\"", Self::find_display_text(&self.find))
+        } else {
+            format!("{} hit(s)", hits.len())
         });
         self.dirty = true;
+    }
+
+    fn ops_range(&self) -> (u64, u64, String) {
+        let ed = self.editor();
+        match ed.selection_bytes() {
+            Some((s, e)) => (
+                s,
+                e - s,
+                format!("Selection 0x{s:X}..0x{e:X} ({} bytes)", e - s),
+            ),
+            None => (0, ed.len(), format!("Whole file ({} bytes)", ed.len())),
+        }
+    }
+
+    fn spawn_checksums(&mut self) {
+        let (s, l, scope) = self.ops_range();
+        let snapshot = self.editor().doc.clone();
+        self.checksum_scope = scope;
+        self.checksum_results.clear();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.checksum_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(
+                hhd_core::checksum::compute_all(&snapshot, s, l)
+                    .map_err(|e| e.to_string()),
+            );
+        });
+    }
+
+    fn spawn_stats(&mut self) {
+        let (s, l, scope) = self.ops_range();
+        let snapshot = self.editor().doc.clone();
+        self.stats_scope = scope;
+        self.stats_freq = None;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.stats_rx = Some(rx);
+        std::thread::spawn(move || {
+            if let Ok(f) = hhd_core::checksum::byte_frequencies(&snapshot, s, l) {
+                let _ = tx.send(f);
+            }
+        });
+    }
+
+    /// Drain finished background checksum/statistics results.
+    fn poll_background(&mut self) {
+        let mut ready = false;
+        if let Some(rx) = &self.checksum_rx {
+            match rx.try_recv() {
+                Ok(Ok(res)) => {
+                    self.checksum_results = res;
+                    self.checksum_rx = None;
+                    ready = true;
+                }
+                Ok(Err(e)) => {
+                    self.checksum_rx = None;
+                    self.dialog = Some(Dialog::Error {
+                        text: format!("Checksum failed:\n{e}"),
+                    });
+                    ready = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.checksum_rx = None;
+                    ready = true;
+                }
+            }
+        }
+        if let Some(rx) = &self.stats_rx {
+            match rx.try_recv() {
+                Ok(f) => {
+                    self.stats_freq = Some(f);
+                    self.stats_rx = None;
+                    ready = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.stats_rx = None;
+                    ready = true;
+                }
+            }
+        }
+        if ready {
+            self.dirty = true;
+        }
     }
 
     fn do_replace_next(&mut self, prompt: bool) {
@@ -2846,32 +2935,19 @@ impl App {
             Action::FindNext => self.do_find_next(true),
             Action::FindPrev => self.do_find_next(false),
             Action::Checksums => {
-                let ed = self.editor();
-                let (s, e) = ed.selection_bytes().unwrap_or((0, ed.len()));
-                let lines: Vec<String> = hhd_core::checksum::compute_all(&ed.doc, s, e - s)
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|(l, v)| format!("{l:<20} {v}"))
-                    .collect();
-                self.dialog = Some(Dialog::Checksums { lines, scroll: 0.0 });
+                if self.checksum_results.is_empty() && self.checksum_rx.is_none() {
+                    self.spawn_checksums();
+                }
+                self.dialog = Some(Dialog::Checksums { scroll: 0.0 });
             }
             Action::Statistics => {
-                let ed = self.editor();
-                let (s, e) = ed.selection_bytes().unwrap_or((0, ed.len()));
-                let mut lines = Vec::new();
-                if let Ok(freq) = hhd_core::checksum::byte_frequencies(&ed.doc, s, e - s) {
-                    lines.push(format!("Entropy: {:.4}", hhd_core::checksum::entropy(&freq)));
-                    lines.push(format!("Total bytes: {}", e - s));
-                    lines.push(String::new());
-                    let mut idx: Vec<usize> = (0..256).filter(|&i| freq[i] > 0).collect();
-                    idx.sort_by_key(|&i| std::cmp::Reverse(freq[i]));
-                    for i in idx.iter().take(32) {
-                        let ch = decode_char(*i as u8, self.settings.charset);
-                        let ch = if ch.is_control() { '.' } else { ch };
-                        lines.push(format!("{:02X} '{ch}'  {}", i, freq[*i]));
-                    }
+                if self.stats_freq.is_none() && self.stats_rx.is_none() {
+                    self.spawn_stats();
                 }
-                self.dialog = Some(Dialog::Statistics { lines, scroll: 0.0 });
+                self.dialog = Some(Dialog::Statistics { scroll: 0.0 });
+            }
+            Action::SearchHitJump(off, len) => {
+                self.select_range(off, len as u64);
             }
             Action::CompareOpen => {
                 let src1 = self
@@ -3123,13 +3199,7 @@ impl App {
                 s if s == KEY_c => self.actions.push(Action::Checksums),
                 s if s == KEY_o => self.actions.push(Action::Options),
                 s if s == KEY_s => {
-                    self.search_results_open = !self.search_results_open;
-                    if self.search_results_open && !self.search_results.is_empty() {
-                        self.dialog = Some(Dialog::SearchResults {
-                            lines: self.search_results.clone(),
-                            scroll: 0.0,
-                        });
-                    }
+                    self.search_dock_open = !self.search_dock_open;
                     self.dirty = true;
                 }
                 _ => {}
@@ -3703,6 +3773,51 @@ impl FillRng {
     }
 }
 
+/// Excerpt segments (hex before/hit/after, text before/hit/after)
+/// for a search hit, hit centred in a 32-byte window (HxD model).
+fn search_excerpt(
+    doc: &HexDocument,
+    hit: u64,
+    plen: usize,
+    charset: TextCharset,
+) -> (String, String, String, String, String, String) {
+    let len = doc.len();
+    let mut start = hit.saturating_sub(16);
+    if len >= 32 {
+        start = start.min(len - 32);
+    }
+    let end = (start + 32).min(len);
+    let data = doc.read_range(start, end - start).unwrap_or_default();
+    let m0 = hit.saturating_sub(start) as usize;
+    let m1 = (m0 + plen).min(data.len());
+    let hex_part = |b: &[u8]| {
+        b.iter()
+            .map(|x| format!("{x:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let txt_part = |b: &[u8]| b.iter().map(|x| display_char(*x, charset)).collect::<String>();
+    if m0 <= data.len() && m1 >= m0 {
+        (
+            hex_part(&data[..m0]),
+            hex_part(&data[m0..m1]),
+            hex_part(&data[m1..]),
+            txt_part(&data[..m0]),
+            txt_part(&data[m0..m1]),
+            txt_part(&data[m1..]),
+        )
+    } else {
+        (
+            hex_part(&data),
+            String::new(),
+            String::new(),
+            txt_part(&data),
+            String::new(),
+            String::new(),
+        )
+    }
+}
+
 /// Byte offsets where two documents differ (undefined/past-end
 /// bytes compare as None), over `scope` or both whole documents.
 fn compute_diffs(
@@ -4140,7 +4255,7 @@ impl App {
                     }),
                     MenuItem::sep(),
                     MenuItem::action("Refresh", "F5"),
-                    MenuItem::check("Search results", self.search_results_open),
+                    MenuItem::check("Search results", self.search_dock_open),
                 ],
             },
             MenuDef {
@@ -4193,13 +4308,7 @@ impl App {
                 return;
             }
             ["View", "Search results"] => {
-                self.search_results_open = !self.search_results_open;
-                if self.search_results_open && !self.search_results.is_empty() {
-                    self.dialog = Some(Dialog::SearchResults {
-                        lines: self.search_results.clone(),
-                        scroll: 0.0,
-                    });
-                }
+                self.search_dock_open = !self.search_dock_open;
                 self.dirty = true;
                 return;
             }
@@ -4476,10 +4585,11 @@ impl App {
         y += tab_h;
         ui.hline(0.0, w, y - 0.5, ui.st.palette.border);
 
-        // main split: editor | inspector
+        // main split: editor | inspector (+ optional bottom dock)
         let status_h = 26.0;
         let main_y = y;
-        let main_h = (h - y - status_h).max(60.0);
+        let dock_h = if self.search_dock_open { self.search_dock_h } else { 0.0 };
+        let main_h = (h - y - status_h - dock_h).max(60.0);
         let insp_w = if self.settings.show_inspector {
             self.inspector.width.clamp(180.0, (w - 300.0).max(180.0))
         } else {
@@ -4562,6 +4672,19 @@ impl App {
             self.draw_inspector(&mut ui, ir);
         } else {
             self.inspector_rect = Rect::new(w, main_y, 0.0, 0.0);
+        }
+
+        // Search-results / checksum dock (HxD bottom panel).
+        if self.search_dock_open {
+            let dy = main_y + main_h;
+            let sr = Rect::new(0.0, dy - 3.0, w, 6.0);
+            ui.fill(sr, ui.st.palette.border);
+            if let Some(ny) = ui.h_splitter("search_splitter", sr) {
+                self.search_dock_h = (h - status_h - ny).clamp(90.0, (h * 0.6).max(120.0));
+                self.dirty = true;
+            }
+            let dock = Rect::new(0.0, dy, w, dock_h);
+            self.draw_search_dock(&mut ui, dock);
         }
 
         // status bar
@@ -4789,6 +4912,13 @@ impl App {
                 if id == "inspector" {
                     self.inspector.scroll = (self.inspector.scroll - steps as f64 * 30.0).max(0.0);
                     self.dirty = true;
+                } else if id == "search_dock" {
+                    if self.search_dock_tab == 0 {
+                        self.checksum_scroll = (self.checksum_scroll - steps as f64 * 30.0).max(0.0);
+                    } else {
+                        self.search_scroll = (self.search_scroll - steps as f64 * 30.0).max(0.0);
+                    }
+                    self.dirty = true;
                 }
             } else if editor_rect.contains(ui.st.pointer.0, ui.st.pointer.1) {
                 let ed = &mut self.tabs[self.active];
@@ -4916,8 +5046,7 @@ impl App {
             Some(Dialog::Checksums { scroll, .. })
             | Some(Dialog::Statistics { scroll, .. })
             | Some(Dialog::Concat { scroll, .. })
-            | Some(Dialog::Options { scroll, .. })
-            | Some(Dialog::SearchResults { scroll, .. }) => {
+            | Some(Dialog::Options { scroll, .. }) => {
                 *scroll = (*scroll - steps as f64 * 36.0).max(0.0);
                 self.dirty = true;
             }
@@ -4996,6 +5125,150 @@ impl App {
         }
         self.inspector_texts.clear();
         self.dirty = true;
+    }
+
+    fn draw_search_dock(&mut self, ui: &mut Ui, rect: Rect) {
+        ui.fill(rect, ui.st.palette.panel);
+        ui.register_scroll("search_dock", rect);
+        ui.hline(rect.x, rect.right(), rect.y + 0.5, ui.st.palette.border);
+        let hy = rect.y + 4.0;
+        let mut tx = rect.x + 6.0;
+        let tab_labels = [
+            "Checksum".to_string(),
+            format!("Search ({} hits)", self.search_results.len()),
+        ];
+        for (i, label) in tab_labels.iter().enumerate() {
+            let tw = ui.measure(label, FontKind::Sans, 13.0) + 16.0;
+            let r = Rect::new(tx, hy, tw, 22.0);
+            if self.search_dock_tab == i {
+                ui.fill(r, ui.st.palette.button_hover);
+            }
+            ui.text(r.x + 8.0, hy + 3.0, label, FontKind::Sans, 13.0, ui.st.palette.text);
+            if ui.clickable(&format!("dock_tab_{i}"), r) {
+                self.search_dock_tab = i;
+                if i == 0 && self.checksum_results.is_empty() && self.checksum_rx.is_none() {
+                    self.spawn_checksums();
+                }
+            }
+            tx += tw + 2.0;
+        }
+        if ui.button("dock_close_x", Rect::new(rect.right() - 30.0, hy, 24.0, 22.0), "x", true) {
+            self.search_dock_open = false;
+            self.dirty = true;
+        }
+        let by = hy + 28.0;
+        if self.search_dock_tab == 0 {
+            // Checksum tab.
+            let scope_label = if self.checksum_scope.is_empty() {
+                "Selection, or whole file if nothing is selected".to_string()
+            } else {
+                self.checksum_scope.clone()
+            };
+            ui.text(rect.x + 8.0, by, &scope_label, FontKind::Sans, 12.0, ui.st.palette.text);
+            if ui.button("dock_refresh", Rect::new(rect.right() - 90.0, by - 3.0, 80.0, 22.0), "Refresh", true) {
+                self.spawn_checksums();
+            }
+            let mut y = by + 24.0;
+            if self.checksum_rx.is_some() {
+                ui.text(rect.x + 8.0, y, "Calculating...", FontKind::Sans, 13.0, ui.st.palette.text);
+            } else {
+                let row_h = 20.0;
+                ui.text(rect.x + 8.0, y, "Algorithm", FontKind::Sans, 12.0, ui.st.palette.text_dim);
+                ui.text(rect.x + 190.0, y, "Checksum", FontKind::Sans, 12.0, ui.st.palette.text_dim);
+                y += row_h;
+                let skip = (self.checksum_scroll / row_h) as usize;
+                let vis = ((rect.bottom() - y) / row_h).floor().max(1.0) as usize;
+                for (algo, val) in self.checksum_results.iter().skip(skip).take(vis) {
+                    ui.text(rect.x + 8.0, y, algo, FontKind::Sans, 12.0, ui.st.palette.text);
+                    ui.text(rect.x + 190.0, y, val, FontKind::Mono, 12.0, ui.st.palette.text);
+                    y += row_h;
+                }
+            }
+            // Expected-result check row at the dock bottom.
+            let ey = rect.bottom() - 26.0;
+            ui.text(rect.x + 8.0, ey + 2.0, "Expected result:", FontKind::Sans, 13.0, ui.st.palette.text);
+            let ew = ui.measure("Expected result:", FontKind::Sans, 13.0) + 16.0;
+            let _ = ui.text_field("dock_expected", Rect::new(rect.x + ew, ey - 2.0, 300.0, 22.0), &mut self.checksum_expected, true);
+            let exp = self.checksum_expected.trim().to_string();
+            if !exp.is_empty() {
+                let verdict = match self
+                    .checksum_results
+                    .iter()
+                    .find(|(_, v)| v.eq_ignore_ascii_case(&exp))
+                {
+                    Some((algo, _)) => Some(format!("Matches {algo}")),
+                    None if self.checksum_rx.is_none() && !self.checksum_results.is_empty() => {
+                        Some("No match".to_string())
+                    }
+                    None => None,
+                };
+                if let Some(v) = verdict {
+                    ui.text(rect.x + ew + 308.0, ey + 2.0, &v, FontKind::Sans, 13.0, ui.st.palette.text);
+                }
+            }
+        } else {
+            // Search tab.
+            let charset = self.settings.charset;
+            let results = self.search_results.clone();
+            let excerpts: Vec<(String, String, String, String, String, String)> = {
+                let ed = self.editor();
+                results
+                    .iter()
+                    .map(|&(hit, plen)| search_excerpt(&ed.doc, hit, plen, charset))
+                    .collect()
+            };
+            let row_h = 20.0;
+            let mut y = by + 2.0;
+            ui.text(rect.x + 8.0, y, "Offset", FontKind::Sans, 12.0, ui.st.palette.text_dim);
+            ui.text(rect.x + 130.0, y, "Excerpt (hex)", FontKind::Sans, 12.0, ui.st.palette.text_dim);
+            ui.text(rect.x + 480.0, y, "Excerpt (text)", FontKind::Sans, 12.0, ui.st.palette.text_dim);
+            y += row_h;
+            let skip = (self.search_scroll / row_h) as usize;
+            let vis = ((rect.bottom() - y) / row_h).floor().max(1.0) as usize;
+            let seg = |ui: &mut Ui, mut x: f64, y: f64, parts: [&str; 3], hex: bool| {
+                for (j, p) in parts.iter().enumerate() {
+                    if p.is_empty() {
+                        continue;
+                    }
+                    if hex && j > 0 && (!parts[0].is_empty() || j == 2) {
+                        // single space between hex segments (HxD layout)
+                        let main_nonempty = !parts[1].is_empty();
+                        if (j == 1 && !parts[0].is_empty()) || (j == 2 && main_nonempty) {
+                            ui.text(x, y, " ", FontKind::Mono, 12.0, ui.st.palette.text);
+                            x += ui.measure(" ", FontKind::Mono, 12.0);
+                        }
+                    }
+                    let kind = if j == 1 { FontKind::MonoBold } else { FontKind::Mono };
+                    ui.text(x, y, p, kind, 12.0, ui.st.palette.text);
+                    x += ui.measure(p, kind, 12.0);
+                }
+            };
+            for (vi, idx) in (skip..results.len()).take(vis).enumerate() {
+                let ry = y + vi as f64 * row_h;
+                let r = Rect::new(rect.x + 2.0, ry - 2.0, rect.w - 4.0, row_h);
+                if self.search_selected_row == Some(idx) {
+                    ui.fill(r, ui.st.palette.button_hover);
+                }
+                let (hit, plen) = results[idx];
+                let off = fmt_offset_case(hit, self.settings.offset_base, self.settings.hex_upper);
+                ui.text(rect.x + 8.0, ry, &off, FontKind::Mono, 12.0, ui.st.palette.text);
+                let (pre_h, main_h, post_h, pre_t, main_t, post_t) = &excerpts[idx];
+                seg(ui, rect.x + 130.0, ry, [pre_h.as_str(), main_h.as_str(), post_h.as_str()], true);
+                seg(ui, rect.x + 480.0, ry, [pre_t.as_str(), main_t.as_str(), post_t.as_str()], false);
+                if ui.clickable(&format!("dock_row_{idx}"), r) {
+                    let now = Instant::now();
+                    let dbl = self
+                        .last_row_click
+                        .is_some_and(|(t, i)| i == idx && t.elapsed() < Duration::from_millis(400));
+                    self.last_row_click = Some((now, idx));
+                    self.search_selected_row = Some(idx);
+                    if dbl {
+                        self.actions.push(Action::SearchHitJump(hit, plen));
+                    }
+                    self.dirty = true;
+                }
+            }
+        }
     }
 
     fn draw_inspector(&mut self, ui: &mut Ui, rect: Rect) {
@@ -5591,59 +5864,99 @@ impl App {
                     close = true;
                 }
             }
-            Dialog::Checksums { lines, scroll } => {
+            Dialog::Checksums { scroll } => {
                 let (content, x_clicked) = ui.dialog(win, "Checksums", 520.0, 420.0);
                 close = x_clicked;
-                self.draw_lines_dialog(ui, content, lines, scroll, "checksums");
-                if ui.button("dlg_ok", Rect::new(content.right() - 78.0, content.bottom() - 30.0, 70.0, 26.0), "OK", true) {
+                let mut y = content.y;
+                let scope_label = if self.checksum_scope.is_empty() {
+                    "Selection, or whole file if nothing is selected".to_string()
+                } else {
+                    self.checksum_scope.clone()
+                };
+                ui.text(content.x, y, &scope_label, FontKind::Sans, 12.0, ui.st.palette.text_dim);
+                y += 22.0;
+                if self.checksum_rx.is_some() {
+                    ui.text(content.x, y, "Calculating...", FontKind::Sans, 13.0, ui.st.palette.text);
+                } else if self.checksum_results.is_empty() {
+                    if ui.button("dlg_calc", Rect::new(content.x, y, 110.0, 26.0), "Calculate", true) {
+                        self.spawn_checksums();
+                    }
+                } else {
+                    let lines: Vec<String> = self
+                        .checksum_results
+                        .iter()
+                        .map(|(l, v)| format!("{l:<20} {v}"))
+                        .collect();
+                    let sub = Rect::new(content.x, y, content.w, content.bottom() - 40.0 - y);
+                    self.draw_lines_dialog(ui, sub, &lines, scroll, "checksums");
+                }
+                if ui.button("dlg_ok", Rect::new(content.right() - 78.0, content.bottom() - 34.0, 70.0, 26.0), "OK", true) {
                     close = true;
                 }
                 if ui.take_key(ui::keys::ESCAPE) {
                     close = true;
                 }
             }
-            Dialog::Statistics { lines, scroll } => {
-                let (content, x_clicked) = ui.dialog(win, "Statistics", 420.0, 480.0);
+            Dialog::Statistics { scroll } => {
+                let _ = scroll;
+                let (content, x_clicked) = ui.dialog(win, "Statistics", 560.0, 480.0);
                 close = x_clicked;
-                self.draw_lines_dialog(ui, content, lines, scroll, "statistics");
-                if ui.button("dlg_ok", Rect::new(content.right() - 78.0, content.bottom() - 30.0, 70.0, 26.0), "OK", true) {
+                let mut y = content.y;
+                let scope_label = if self.stats_scope.is_empty() {
+                    "Selection, or whole file if nothing is selected".to_string()
+                } else {
+                    self.stats_scope.clone()
+                };
+                ui.text(content.x, y, &scope_label, FontKind::Sans, 12.0, ui.st.palette.text_dim);
+                y += 22.0;
+                if self.stats_rx.is_some() {
+                    ui.text(content.x, y, "Calculating...", FontKind::Sans, 13.0, ui.st.palette.text);
+                } else if let Some(freq) = self.stats_freq {
+                    let ent = hhd_core::checksum::entropy(&freq);
+                    ui.text(content.x, y, &format!("Shannon entropy: {ent:.4} bits/byte"), FontKind::Sans, 13.0, ui.st.palette.text);
+                    y += 24.0;
+                    // Histogram: one bar per byte value (HxD layout).
+                    let hist = Rect::new(content.x, y, content.w, 150.0);
+                    ui.fill(hist, ui.st.palette.surface);
+                    ui.stroke(hist, ui.st.palette.border, 1.0);
+                    let maxf = freq.iter().copied().max().unwrap_or(0).max(1) as f64;
+                    let bw = hist.w / 256.0;
+                    for i in 0..256 {
+                        if freq[i] == 0 {
+                            continue;
+                        }
+                        let bh = (freq[i] as f64 / maxf) * (hist.h - 4.0);
+                        ui.fill(
+                            Rect::new(hist.x + i as f64 * bw, hist.bottom() - 2.0 - bh, bw.max(1.0), bh),
+                            (40.0 / 255.0, 90.0 / 255.0, 200.0 / 255.0),
+                        );
+                    }
+                    y += 162.0;
+                    let mut idx: Vec<usize> = (0..256).filter(|&i| freq[i] > 0).collect();
+                    idx.sort_by_key(|&i| std::cmp::Reverse(freq[i]));
+                    for i in idx.iter().take(10) {
+                        let ch = display_char(*i as u8, self.settings.charset);
+                        ui.text(
+                            content.x,
+                            y,
+                            &format!("0x{i:02X} '{ch}'  {}", freq[*i]),
+                            FontKind::Mono,
+                            12.0,
+                            ui.st.palette.text,
+                        );
+                        y += 18.0;
+                    }
+                } else {
+                    ui.text(content.x, y, "No data yet", FontKind::Sans, 13.0, ui.st.palette.text);
+                }
+                if ui.button("dlg_recalc", Rect::new(content.x, content.bottom() - 34.0, 110.0, 26.0), "Recalculate", true) {
+                    self.spawn_stats();
+                }
+                if ui.button("dlg_ok", Rect::new(content.right() - 78.0, content.bottom() - 34.0, 70.0, 26.0), "OK", true) {
                     close = true;
                 }
                 if ui.take_key(ui::keys::ESCAPE) {
                     close = true;
-                }
-            }
-            Dialog::SearchResults { lines, scroll } => {
-                let (content, x_clicked) = ui.dialog(win, "Search results", 640.0, 460.0);
-                close = x_clicked;
-                ui.register_scroll("dialog_scroll", content);
-                let row_h = 20.0;
-                let skip = (*scroll / row_h) as usize;
-                let vis = ((content.h - 36.0) / row_h).floor() as usize;
-                let mut y = content.y + 2.0;
-                for (i, (off, len, excerpt)) in lines.iter().enumerate().skip(skip).take(vis.max(1)) {
-                    let r = Rect::new(content.x, y, content.w, row_h - 2.0);
-                    let label = format!("{}: {}", fmt_offset_case(*off, self.settings.offset_base, self.settings.hex_upper), excerpt);
-                    let mut shown = label.clone();
-                    while ui.measure(&shown, FontKind::Mono, 12.0) > content.w - 16.0 && shown.len() > 4 {
-                        shown.pop();
-                    }
-                    ui.text(r.x + 4.0, y + 2.0, &shown, FontKind::Mono, 12.0, ui.st.palette.text);
-                    if ui.clickable(&format!("sr_{i}"), r) {
-                        let (o, l) = (*off, *len);
-                        self.actions.push(Action::GotoOffset(o));
-                        // select the hit too
-                        self.select_range(o, l as u64);
-                        close = true;
-                    }
-                    y += row_h;
-                }
-                if ui.button("dlg_ok", Rect::new(content.right() - 78.0, content.bottom() - 30.0, 70.0, 26.0), "Close", true) {
-                    close = true;
-                }
-                if ui.take_key(ui::keys::ESCAPE) {
-                    close = true;
-                    self.search_results_open = false;
                 }
             }
             Dialog::Options {
@@ -6599,8 +6912,8 @@ impl App {
                         Ok(_) => {
                             self.find = state.clone();
                             self.do_find_all();
-                            // do_find_all opened SearchResults (installed
-                            // in self.dialog); signal replacement.
+                            // Search-all opens the results dock; the
+                            // Find dialog stays open above it.
                             return false;
                         }
                         Err(_) => *error = true,
@@ -6799,14 +7112,10 @@ impl App {
         let bh = self.size.1.max(1) * scale;
         let need_new = match &self.pool {
             Some(p) if p.w == bw && p.h == bh => false,
-            Some(p) => {
-                if p.busy[0] || p.busy[1] {
-                    self.pending_redraw = true;
-                    return false;
-                }
-                true
-            }
-            None => true,
+            // Resize: recreate the pool immediately even if buffers
+            // are busy. Waiting for releases here deadlocks (the
+            // compositor holds the old buffers until a new attach).
+            _ => true,
         };
         if need_new {
             self.make_pool(qh, bw, bh);
@@ -6883,10 +7192,12 @@ impl App {
             return;
         }
         let pool = shm.create_pool(file.as_fd(), (one * 2) as i32, qh, ());
+        let gen = self.next_pool_gen;
+        self.next_pool_gen = (self.next_pool_gen + 1) % 1024;
         let mk = |qh: &QueueHandle<Self>, off: i32, ud: usize| {
             pool.create_buffer(off, bw as i32, bh as i32, (bw * 4) as i32, wl_shm::Format::Argb8888, qh, ud)
         };
-        let buffers = [mk(qh, 0, 0), mk(qh, one as i32, 1)];
+        let buffers = [mk(qh, 0, gen * 2), mk(qh, one as i32, gen * 2 + 1)];
         self.pool = Some(PoolData {
             file,
             pool,
@@ -6894,6 +7205,7 @@ impl App {
             busy: [false, false],
             w: bw,
             h: bh,
+            gen,
         });
     }
 }
@@ -7015,8 +7327,9 @@ impl Dispatch<wl_buffer::WlBuffer, usize> for App {
     fn event(state: &mut Self, _: &wl_buffer::WlBuffer, event: wl_buffer::Event, idx: &usize, _: &Connection, qh: &QueueHandle<Self>) {
         if let wl_buffer::Event::Release = event {
             if let Some(p) = state.pool.as_mut() {
-                if *idx < 2 {
-                    p.busy[*idx] = false;
+                // Ignore stale releases from destroyed pools.
+                if *idx / 2 == p.gen {
+                    p.busy[*idx % 2] = false;
                 }
             }
             if state.pending_redraw || state.dirty {
@@ -7349,6 +7662,7 @@ fn main() {
         size: (1100, 650),
         configured: false,
         pool: None,
+        next_pool_gen: 0,
         pending_redraw: false,
         dirty: true,
         title_dirty: true,
@@ -7378,7 +7692,20 @@ fn main() {
         },
         find: FindState::default(),
         search_results: Vec::new(),
-        search_results_open: false,
+        search_dock_open: false,
+        search_dock_tab: 1,
+        search_dock_h: 190.0,
+        search_selected_row: None,
+        search_scroll: 0.0,
+        checksum_scroll: 0.0,
+        last_row_click: None,
+        checksum_results: Vec::new(),
+        checksum_scope: String::new(),
+        checksum_rx: None,
+        checksum_expected: String::new(),
+        stats_freq: None,
+        stats_scope: String::new(),
+        stats_rx: None,
         compare: None,
         compare_panes: None,
         status_msg: None,
@@ -7413,6 +7740,8 @@ fn main() {
         if let Some(a) = state.pending_clipboard.take() {
             state.apply_action(a, &qh, &conn);
         }
+        // background checksum/statistics results
+        state.poll_background();
         // Redraw before blocking: actions executed during the last
         // draw (e.g. opening a dialog) set dirty again. If both
         // buffers are busy, redraw returns false and we dispatch
