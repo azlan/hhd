@@ -1524,6 +1524,8 @@ struct App {
     own_clipboard: bool,
     data_offer: Option<(wl_data_offer::WlDataOffer, Vec<String>, bool)>,
     pending_offer: Option<(wl_data_offer::WlDataOffer, Vec<String>)>,
+    drop_offer: Option<wl_data_offer::WlDataOffer>,
+    drop_mimes: Vec<String>,
     expect_own_offer: bool,
     // frontend state
     actions: Vec<Action>,
@@ -1994,6 +1996,50 @@ impl App {
         self.set_clipboard(qh, text);
         self.status_msg = Some(format!("Copied {} byte(s)", end - start));
         self.dirty = true;
+    }
+
+    /// Receive a drag-and-drop offer's text via a pipe (bounded poll,
+    /// same pattern as clipboard receive).
+    fn receive_offer_text(
+        &self,
+        conn: &Connection,
+        offer: &wl_data_offer::WlDataOffer,
+        mime: &str,
+    ) -> Option<String> {
+        let mut fds = [0i32; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        unsafe {
+            let flags = libc::fcntl(fds[0], libc::F_GETFL);
+            libc::fcntl(fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+        offer.receive(mime.to_string(), unsafe { std::os::fd::BorrowedFd::borrow_raw(fds[1]) });
+        unsafe { libc::close(fds[1]) };
+        let _ = conn.flush();
+        let mut rd = unsafe { File::from_raw_fd(fds[0]) };
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        for _ in 0..200 {
+            let mut pfd = libc::pollfd {
+                fd: rd.as_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let r = unsafe { libc::poll(&mut pfd, 1, 10) };
+            if r > 0 {
+                match rd.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => out.extend_from_slice(&buf[..n]),
+                    Err(_) => break,
+                }
+            }
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some(String::from_utf8_lossy(&out).into_owned())
+        }
     }
 
     fn receive_clipboard_text(&mut self, conn: &Connection) -> Option<String> {
@@ -3648,6 +3694,46 @@ impl App {
         };
         self.compare_select(target);
     }
+}
+
+/// Parse a text/uri-list payload into local file paths.
+fn parse_uri_list(text: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim().trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("file://") else {
+            continue;
+        };
+        // file://host/path — keep the path part for local hosts.
+        let path_part = if let Some(idx) = rest.find('/') {
+            &rest[idx..]
+        } else {
+            continue;
+        };
+        // Percent-decode.
+        let bytes = path_part.as_bytes();
+        let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16) {
+                    decoded.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+        let p = PathBuf::from(String::from_utf8_lossy(&decoded).into_owned());
+        if p.is_file() {
+            out.push(p);
+        }
+    }
+    out
 }
 
 fn prompt_continue(st: &FindState) -> bool {
@@ -7645,8 +7731,54 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
         wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ())
     ]);
 
-    fn event(state: &mut Self, _: &wl_data_device::WlDataDevice, event: wl_data_device::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(state: &mut Self, _: &wl_data_device::WlDataDevice, event: wl_data_device::Event, _: &(), conn: &Connection, _: &QueueHandle<Self>) {
         match event {
+            wl_data_device::Event::Enter { serial, surface, id, .. } => {
+                // Drag-and-drop: accept text/uri-list over our surface.
+                if let Some(id) = id {
+                    let ours = state.surface.as_ref() == Some(&surface);
+                    let mimes = match state.pending_offer.take() {
+                        Some((pending, mimes)) if pending == id => mimes,
+                        Some((stale, _)) => {
+                            stale.destroy();
+                            Vec::new()
+                        }
+                        None => Vec::new(),
+                    };
+                    if ours && mimes.iter().any(|m| m == "text/uri-list") {
+                        use wayland_client::protocol::wl_data_device_manager::DndAction;
+                        id.set_actions(
+                            DndAction::Copy | DndAction::Move,
+                            DndAction::Copy,
+                        );
+                        id.accept(serial, Some("text/uri-list".to_string()));
+                        state.drop_offer = Some(id);
+                        state.drop_mimes = mimes;
+                    } else {
+                        state.drop_offer = None;
+                        state.drop_mimes = Vec::new();
+                    }
+                }
+            }
+            wl_data_device::Event::Motion { .. } => {}
+            wl_data_device::Event::Leave => {
+                state.drop_offer = None;
+                state.drop_mimes = Vec::new();
+            }
+            wl_data_device::Event::Drop => {
+                if let Some(offer) = state.drop_offer.take() {
+                    let has_uri = state.drop_mimes.iter().any(|m| m == "text/uri-list");
+                    state.drop_mimes = Vec::new();
+                    if has_uri {
+                        if let Some(text) = state.receive_offer_text(conn, &offer, "text/uri-list") {
+                            for path in parse_uri_list(&text) {
+                                state.open_path_tab(&path);
+                            }
+                        }
+                    }
+                    offer.destroy();
+                }
+            }
             wl_data_device::Event::DataOffer { id } => {
                 if let Some((old, _)) = state.pending_offer.take() {
                     old.destroy();
@@ -7820,6 +7952,8 @@ fn main() {
         own_clipboard: false,
         data_offer: None,
         pending_offer: None,
+        drop_offer: None,
+        drop_mimes: Vec::new(),
         expect_own_offer: false,
         actions: Vec::new(),
         menu_hits: Vec::new(),
@@ -7984,6 +8118,17 @@ mod tests {
             goto_target(0, 0x100, OffsetBase::Hex, GotoRel::End, "10"),
             Ok(0xEF)
         );
+    }
+
+    #[test]
+    fn uri_list_parsing() {
+        let got = parse_uri_list(
+            "file:///tmp/opencode/big.bin\r\n# comment\r\nfile:///tmp/nope/missing.bin\nfile:///tmp/with%20space.bin\n",
+        );
+        // Only existing files are kept (big.bin created by tests? use /etc/hosts as stable existing file instead)
+        let got2 = parse_uri_list("file:///etc/hosts\r\nfile:///nonexistent/x.bin\n");
+        assert_eq!(got2, vec![PathBuf::from("/etc/hosts")]);
+        let _ = got;
     }
 
     #[test]
