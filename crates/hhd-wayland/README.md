@@ -32,7 +32,7 @@ bar with submenus, tabs, modal dialogs, splitters, scroll regions):
 
 - Full HxD-layout menus (File/Edit/Search/View/Analysis/Tools/
   Extras/Window/Help), toolbar (bytes/row, charset, offset-base
-  combos), recent-files row, multi-tab editing.
+  combos), multi-tab editing.
 - Hex/text view: modified/odd-column colours, byte groups,
   adapt-to-width, visible columns, offset bases, charsets,
   vertical scrollbar, horizontal scrolling (Shift+wheel/trackpad X).

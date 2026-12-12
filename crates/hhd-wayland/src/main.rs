@@ -5440,29 +5440,8 @@ impl App {
         y += tb_h;
         ui.hline(0.0, w, y - 0.5, ui.st.palette.border);
 
-        // recent files quick row
-        if !self.settings.recent_files.is_empty() {
-            let rh = 22.0;
-            let mut rx = 6.0;
-            ui.text(rx, y + 3.0, "Recent:", FontKind::Sans, 13.0, ui.st.palette.text_dim);
-            rx += ui.measure("Recent:", FontKind::Sans, 13.0) + 8.0;
-            for (i, p) in self.settings.recent_files.clone().iter().enumerate() {
-                let name = p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let tw = ui.measure(&name, FontKind::Sans, 13.0) + 16.0;
-                if rx + tw > w {
-                    break;
-                }
-                if ui.button(&format!("recent_{i}"), Rect::new(rx, y + 1.0, tw, 20.0), &name, true) {
-                    self.actions.push(Action::OpenRecent(i));
-                }
-                rx += tw + 4.0;
-            }
-            y += rh;
-            ui.hline(0.0, w, y - 0.5, ui.st.palette.border);
-        }
+        // No recent-files quick row (Win32 canon: recents live
+        // only in File > Recent files).
 
         // tabs
         let tab_h = 28.0;
