@@ -39,6 +39,12 @@ pub struct Settings {
     pub hex_basis: bool,
     pub inspector_w: i32,
     pub results_h: i32,
+    // main window placement, physical px (w/h 0 = not set yet)
+    pub window_x: i32,
+    pub window_y: i32,
+    pub window_w: i32,
+    pub window_h: i32,
+    pub window_maximized: bool,
     // last find/replace dialog state (HxD keeps these)
     pub find_text: String,
     pub replace_text: String,
@@ -117,6 +123,11 @@ impl Default for Settings {
             hex_basis: false,
             inspector_w: 280,
             results_h: 150,
+            window_x: 0,
+            window_y: 0,
+            window_w: 0,
+            window_h: 0,
+            window_maximized: false,
             find_text: String::new(),
             replace_text: String::new(),
             find_tab: 0,
@@ -241,6 +252,11 @@ pub fn save_settings_to(path: &Path, s: &Settings) -> std::io::Result<()> {
         "hex_basis": s.hex_basis,
         "inspector_w": s.inspector_w,
         "results_h": s.results_h,
+        "window_x": s.window_x,
+        "window_y": s.window_y,
+        "window_w": s.window_w,
+        "window_h": s.window_h,
+        "window_maximized": s.window_maximized,
         "find_text": s.find_text,
         "replace_text": s.replace_text,
         "find_tab": s.find_tab,
@@ -362,6 +378,11 @@ fn settings_from_json(v: &serde_json::Value) -> Settings {
     }
     if let Some(n) = get("inspector_w").and_then(|x| x.as_i64()) { s.inspector_w = n.clamp(120, 2000) as i32; }
     if let Some(n) = get("results_h").and_then(|x| x.as_i64()) { s.results_h = n.clamp(60, 1200) as i32; }
+    if let Some(n) = get("window_x").and_then(|x| x.as_i64()) { s.window_x = n.clamp(-20000, 20000) as i32; }
+    if let Some(n) = get("window_y").and_then(|x| x.as_i64()) { s.window_y = n.clamp(-20000, 20000) as i32; }
+    if let Some(n) = get("window_w").and_then(|x| x.as_i64()) { s.window_w = n.clamp(0, 20000) as i32; }
+    if let Some(n) = get("window_h").and_then(|x| x.as_i64()) { s.window_h = n.clamp(0, 20000) as i32; }
+    bool_key("window_maximized", &mut s.window_maximized);
     let str_key = |k: &str, dst: &mut String| {
         if let Some(t) = get(k).and_then(|x| x.as_str()) { *dst = t.to_string(); }
     };
@@ -453,6 +474,11 @@ mod tests {
         s.export_intel_bpl = 16;
         s.font_family = "Consolas".into();
         s.font_size = 11.0;
+        s.window_x = -120;
+        s.window_y = 240;
+        s.window_w = 1800;
+        s.window_h = 1000;
+        s.window_maximized = true;
         save_settings_to(&path, &s).unwrap();
         assert_eq!(load_settings(&path), s);
         let _ = std::fs::remove_file(&path);

@@ -257,6 +257,12 @@ pub struct App {
     // layout (logical units)
     pub inspector_w: i32,
     pub results_h: i32,
+    // main window placement, physical px (w/h 0 = not set yet)
+    pub window_x: i32,
+    pub window_y: i32,
+    pub window_w: i32,
+    pub window_h: i32,
+    pub window_maximized: bool,
 
     pub drag_anchor: Option<u64>,
     pub mouse_dragging: bool,
@@ -409,6 +415,11 @@ impl App {
             hex_client_h: 0,
             inspector_w: saved.inspector_w,
             results_h: saved.results_h,
+            window_x: saved.window_x,
+            window_y: saved.window_y,
+            window_w: saved.window_w,
+            window_h: saved.window_h,
+            window_maximized: saved.window_maximized,
             drag_anchor: None,
             mouse_dragging: false,
             hover_btn: 0,
@@ -503,6 +514,11 @@ impl App {
             hex_basis: self.hex_basis,
             inspector_w: self.inspector_w,
             results_h: self.results_h,
+            window_x: self.window_x,
+            window_y: self.window_y,
+            window_w: self.window_w,
+            window_h: self.window_h,
+            window_maximized: self.window_maximized,
             find_text: fp.text.clone(),
             replace_text: fp.replace_text.clone(),
             find_tab: fp.tab,
@@ -566,6 +582,29 @@ impl App {
         }
     }
 
+    /// Remember the main window's normal rect + maximized state
+    /// (physical px) in the in-memory settings copy. Skipped while
+    /// minimized so the last normal placement survives.
+    pub fn capture_window_rect(&mut self, hwnd: HWND) {
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                return;
+            }
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..std::mem::zeroed()
+            };
+            if GetWindowPlacement(hwnd, &mut wp) != 0 {
+                self.window_maximized = wp.showCmd == SW_SHOWMAXIMIZED as u32;
+                let r = wp.rcNormalPosition;
+                self.window_x = r.left;
+                self.window_y = r.top;
+                self.window_w = r.right - r.left;
+                self.window_h = r.bottom - r.top;
+            }
+        }
+    }
+
     pub fn save_settings_now(&self) {
         let path = settings::settings_path();
         let _ = settings::save_settings_to(&path, &self.current_settings());
@@ -607,6 +646,11 @@ impl App {
         self.hex_basis = s.hex_basis;
         self.inspector_w = s.inspector_w;
         self.results_h = s.results_h;
+        self.window_x = s.window_x;
+        self.window_y = s.window_y;
+        self.window_w = s.window_w;
+        self.window_h = s.window_h;
+        self.window_maximized = s.window_maximized;
         self.open_maximized = s.open_maximized;
         self.parallel_instances = s.parallel_instances;
         self.config_mode = s.config_mode.clone();
@@ -2246,6 +2290,10 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: isiz
                 0
             }
             WM_SIZE => {
+                if (wp as u32 & 0xFFFF) != 2 {
+                    // SIZE_MINIMIZED: keep last normal placement
+                    app.capture_window_rect(hwnd);
+                }
                 app.layout_all(hwnd);
                 if app.adapt_width && !app.bpr_combo.is_null() {
                     let txt = app.effective_bpr_pub().to_string();
@@ -2263,6 +2311,25 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: isiz
                 app.layout_all(hwnd);
                 app.invalidate_all();
                 0
+            }
+            WM_MOVE => {
+                app.capture_window_rect(hwnd);
+                0
+            }
+            WM_EXITSIZEMOVE => {
+                // interactive move/resize finished: persist placement now
+                app.capture_window_rect(hwnd);
+                app.save_settings_now();
+                0
+            }
+            WM_SYSCOMMAND => {
+                let r = DefWindowProcW(hwnd, msg, wp, lp);
+                let cmd = wp & 0xFFF0;
+                if cmd == SC_MAXIMIZE as usize || cmd == SC_RESTORE as usize {
+                    app.capture_window_rect(hwnd);
+                    app.save_settings_now();
+                }
+                r
             }
             WM_TIMER => {
                 if wp == 1 && app.blink_last.elapsed() >= std::time::Duration::from_millis(530) {
@@ -2304,6 +2371,7 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: isiz
                 0
             }
             WM_DESTROY => {
+                app.capture_window_rect(hwnd);
                 app.on_close_save();
                 KillTimer(hwnd, 1);
                 PostQuitMessage(0);
@@ -3511,12 +3579,46 @@ fn main() {
         let app_ptr = Box::into_raw(app);
         let dpi = GetDpiForSystem().max(96) as i32;
         let s = |v: i32| (v * dpi + 48) / 96;
-        let (w, h) = (s(1100), s(650));
+        let (mut w, mut h) = (s(1100), s(650));
         let scr_w = GetSystemMetrics(SM_CXSCREEN);
         let scr_h = GetSystemMetrics(SM_CYSCREEN);
-        let x = ((scr_w - w) / 2).max(0);
-        let y = ((scr_h - h) / 2).max(0);
+        let (mut x, mut y) = (((scr_w - w) / 2).max(0), ((scr_h - h) / 2).max(0));
+        // Restore the previous placement (physical px), clamped to
+        // the virtual screen so a disconnected monitor or changed
+        // DPI cannot strand the window off-screen.
+        {
+            let a = &*app_ptr;
+            if a.window_w >= s(320) && a.window_h >= s(200) {
+                let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+                let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+                let (mut rx, mut ry) = (a.window_x, a.window_y);
+                let rw = a.window_w.min(vw);
+                let rh = a.window_h.min(vh);
+                // title bar (left edge) must land on a connected screen
+                if rx + 160 >= vx && rx < vx + vw && ry >= vy - 8 && ry < vy + vh {
+                    let lo_x = vx - rw + 160;
+                    let hi_x = vx + vw - 160;
+                    if lo_x <= hi_x {
+                        rx = rx.clamp(lo_x, hi_x);
+                    }
+                    let lo_y = vy;
+                    let hi_y = vy + vh - 48;
+                    if lo_y <= hi_y {
+                        ry = ry.clamp(lo_y, hi_y);
+                    }
+                    x = rx;
+                    y = ry;
+                    w = rw;
+                    h = rh;
+                }
+            }
+        }
         let title = wide("HHD Hex Editor");
+        // Snapshot before creation: the creation-time WM_SIZE capture
+        // would otherwise clobber the loaded maximized flag.
+        let start_maximized = (*app_ptr).open_maximized || (*app_ptr).window_maximized;
         let hwnd = CreateWindowExW(
             0,
             dialogs::pcw("HHDMain"),
@@ -3535,7 +3637,7 @@ fn main() {
             drop(Box::from_raw(app_ptr));
             return;
         }
-        let show_cmd = if (*app_ptr).open_maximized { SW_SHOWMAXIMIZED } else { SW_SHOW };
+        let show_cmd = if start_maximized { SW_SHOWMAXIMIZED } else { SW_SHOW };
         let showing = ShowWindow(hwnd, show_cmd);
         let _ = showing;
         UpdateWindow(hwnd);
