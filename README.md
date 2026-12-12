@@ -63,7 +63,7 @@ serves as proof the backend needs no GUI.
 ## Screenshots
 
 Editor with data inspector — offset column, alternating odd hex columns,
-decoded text, status bar with Block/Length panels:
+decoded text and status bar:
 
 ![HHD editor](docs/screenshots/hhd-editor.png)
 
