@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use hhd_core::document::{HexDocument, Offset, OffsetBase};
 use hhd_core::encoding::{decode_char, encode_char, TextCharset};
 use hhd_core::inspector::{inspect, Endian};
-use hhd_core::search::{find_all_from, find_next, parse_hex_dump, parse_hex_pattern};
+use hhd_core::search::{find_all_from, parse_hex_dump, parse_hex_pattern};
 use ui::{FieldOutcome, FontKind, MenuDef, MenuItem, Rect, Rgb, Ui, UiState, C_WHITE};
 use wayland_client::{
     delegate_noop,
@@ -425,6 +425,7 @@ impl Editor {
         self.anchor = None;
         if self.caret >= self.len() {
             if self.slot == 0 {
+                self.doc.set_edit_hint(self.caret, 1);
                 let _ = self.doc.insert(self.caret, &[d << 4]);
                 self.slot = 1;
             }
@@ -434,10 +435,13 @@ impl Editor {
             return;
         };
         if self.insert_mode && self.slot == 0 {
+            self.doc.set_edit_hint(self.caret, 1);
             let _ = self.doc.insert(self.caret, &[d << 4]);
             self.slot = 1;
             return;
         }
+        // Undo of a nibble write restores the caret between nibbles.
+        self.doc.set_edit_hint(self.caret, 1);
         if self.slot == 0 {
             let _ = self.doc.overwrite(self.caret, &[(d << 4) | (b & 0x0F)]);
             self.slot = 1;
@@ -589,10 +593,20 @@ impl Editor {
         // header
         let hy = area.y + header_h * 0.72;
         let cols: Rgb = (0.0, 0.0, 0.72);
-        draw_str(ctx, area.x + pad, hy, "Offset(h)", cols);
+        let base_letter = match opts.offset_base {
+            OffsetBase::Hex => "h",
+            OffsetBase::Decimal => "d",
+            OffsetBase::Octal => "o",
+        };
+        draw_str(ctx, area.x + pad, hy, &format!("Offset({base_letter})"), cols);
         if opts.show_hex {
             for i in 0..bpr {
-                draw_str(ctx, self.byte_hex_x(i), hy, &format!("{:02X}", i), cols);
+                let lbl = if opts.hex_upper {
+                    format!("{i:02X}")
+                } else {
+                    format!("{i:02x}")
+                };
+                draw_str(ctx, self.byte_hex_x(i), hy, &lbl, cols);
             }
         }
         if opts.show_text {
@@ -717,6 +731,14 @@ enum PendingOp {
         old_len: u64,
         replacement: Vec<u8>,
     },
+    // Typing over a selection: delete it and type one char/digit,
+    // one undo group (HxD behaviour).
+    TypeOverSelection {
+        start: u64,
+        end: u64,
+        hex_digit: Option<u8>,
+        text_byte: Option<u8>,
+    },
 }
 
 #[derive(Clone)]
@@ -800,7 +822,7 @@ enum Dialog {
     },
     Fill {
         pattern: String,
-        error: bool,
+        error: String,
     },
     InsertBytes {
         offset: String,
@@ -817,6 +839,9 @@ enum Dialog {
         text: String,
     },
     Error {
+        text: String,
+    },
+    Warning {
         text: String,
     },
     Checksums {
@@ -916,6 +941,7 @@ enum Action {
     About,
     SwitchTab(usize),
     Refresh,
+    ToggleInsertMode,
     ConfirmChoice(usize),
 }
 
@@ -1151,6 +1177,7 @@ impl App {
                 ed.anchor = None;
             }
             PendingOp::InsertTyped { pos, byte } => {
+                ed.doc.set_edit_hint(pos, 1);
                 let _ = ed.doc.insert(pos, &[byte]);
                 ed.caret = pos;
                 ed.slot = 1;
@@ -1163,14 +1190,27 @@ impl App {
                 ed.anchor = None;
             }
             PendingOp::PasteInsert(bytes) => {
+                let start = ed
+                    .selection_bytes()
+                    .map(|(s, _)| s)
+                    .unwrap_or_else(|| ed.caret.min(ed.len()));
+                ed.doc.set_edit_hint(start, 0);
+                ed.doc.begin_group();
                 ed.delete_selection();
                 let at = ed.caret.min(ed.len());
                 if ed.doc.insert(at, &bytes).is_ok() {
                     ed.caret = at + bytes.len() as u64;
                 }
                 ed.slot = 0;
+                ed.doc.end_group();
             }
             PendingOp::PasteOverwrite(bytes) => {
+                let start = ed
+                    .selection_bytes()
+                    .map(|(s, _)| s)
+                    .unwrap_or_else(|| ed.caret.min(ed.len()));
+                ed.doc.set_edit_hint(start, 0);
+                ed.doc.begin_group();
                 ed.delete_selection();
                 let at = ed.caret.min(ed.len());
                 let avail = (ed.len() - at) as usize;
@@ -1183,6 +1223,7 @@ impl App {
                 }
                 ed.caret = (at + bytes.len() as u64).min(ed.len());
                 ed.slot = 0;
+                ed.doc.end_group();
             }
             PendingOp::ReplaceAll { patterns, replacement, ci } => {
                 let mut total = 0;
@@ -1198,6 +1239,26 @@ impl App {
                 ed.caret = (off + replacement.len() as u64).min(ed.len());
                 ed.slot = 0;
                 ed.anchor = None;
+            }
+            PendingOp::TypeOverSelection { start, end, hex_digit, text_byte } => {
+                ed.doc.set_edit_hint(start, 1);
+                ed.doc.begin_group();
+                let _ = ed.doc.delete(start, end - start);
+                ed.caret = start;
+                ed.slot = 0;
+                ed.anchor = None;
+                if let Some(d) = hex_digit {
+                    ed.type_hex_digit(d);
+                } else if let Some(b) = text_byte {
+                    if ed.insert_mode || ed.caret >= ed.len() {
+                        let _ = ed.doc.insert(ed.caret, &[b]);
+                    } else {
+                        let _ = ed.doc.overwrite(ed.caret, &[b]);
+                    }
+                    ed.caret = (ed.caret + 1).min(ed.len());
+                    ed.slot = 0;
+                }
+                ed.doc.end_group();
             }
         }
         ed.ensure_visible();
@@ -1262,17 +1323,55 @@ impl App {
     }
 
     fn copy_selection(&mut self, qh: &QueueHandle<Self>) {
-        if let Some(text) = self.selected_text() {
-            self.set_clipboard(qh, text);
+        // HxD: copy acts on the selection only; with no selection the
+        // clipboard is left untouched.
+        let prepared = (|| {
+            let ed = self.editor();
+            let (s, e) = ed.selection_bytes()?;
+            if s >= e {
+                return None;
+            }
+            let text = self.selected_text()?;
+            // Text-column copy with NUL bytes: NULs become U+FFFD on
+            // the system clipboard, with a warning (HxD behaviour).
+            let warn_nul = ed.text_col && text.contains('\0');
+            let clip = if warn_nul {
+                text.replace('\0', "\u{FFFD}")
+            } else {
+                text
+            };
+            Some((clip, warn_nul, e - s))
+        })();
+        let Some(prepared) = prepared else { return };
+        let (clip, warn_nul, n) = prepared;
+        self.set_clipboard(qh, clip);
+        if warn_nul {
+            self.dialog = Some(Dialog::Warning {
+                text: "The text copied to the clipboard was filtered. It contained null \
+                 characters (00h), which are interpreted in Windows' clipboard as \
+                 text termination, and therefore they were replaced by \u{FFFD}.\n\n\
+                 This limitation only affects exchange with other applications, \
+                 internally HxD uses its own clipboard that never filters."
+                    .to_string(),
+            });
         }
+        self.status_msg = Some(format!("Copied {n} byte(s)"));
+        self.dirty = true;
     }
 
     fn copy_as(&mut self, qh: &QueueHandle<Self>, fmt: hhd_core::copyas::CopyAsFormat) {
         let ed = self.editor();
+        // Selection if present, else the single caret byte (HxD).
         let (start, end) = match ed.selection_bytes() {
             Some(v) => v,
-            None => return,
+            None => (
+                ed.caret.min(ed.len()),
+                (ed.caret + 1).min(ed.len()),
+            ),
         };
+        if start >= end {
+            return;
+        }
         let Ok(bytes) = ed.doc.read_range(start, end - start) else {
             return;
         };
@@ -1292,6 +1391,8 @@ impl App {
             self.settings.charset,
         );
         self.set_clipboard(qh, text);
+        self.status_msg = Some(format!("Copied {} byte(s)", end - start));
+        self.dirty = true;
     }
 
     fn receive_clipboard_text(&mut self, conn: &Connection) -> Option<String> {
@@ -1343,35 +1444,103 @@ impl App {
         }
     }
 
-    fn clipboard_bytes(&mut self, conn: &Connection, text_mode: bool) -> Vec<u8> {
-        let Some(text) = self.receive_clipboard_text(conn) else {
-            return Vec::new();
+    fn paste(&mut self, conn: &Connection, insert_mode: bool) {
+        let Some(text) = self.receive_clipboard_text(conn).filter(|t| !t.is_empty()) else {
+            self.status_msg = Some("Clipboard contains no text".to_string());
+            self.dirty = true;
+            return;
         };
-        if text_mode {
-            text.chars()
-                .filter_map(|c| encode_char(c, self.settings.charset))
-                .collect()
-        } else {
-            let mut v = parse_hex_dump(&text);
-            if v.is_empty() {
-                v = parse_hex_pattern(text.trim()).unwrap_or_default();
+        // Decide bytes + gating without holding an editor borrow.
+        enum Action2 {
+            Gate(PendingOp),
+            Apply(PendingOp),
+            Status(String),
+            Error(String),
+        }
+        let act = {
+            let ed = self.editor();
+            let cs = self.settings.charset;
+            if ed.text_col {
+                let data: Vec<u8> = text
+                    .chars()
+                    .map(|c| encode_char(c, cs).unwrap_or(0))
+                    .collect();
+                if data.is_empty() {
+                    Action2::Status("Clipboard text is not valid hex data".to_string())
+                } else {
+                    let len = ed.len();
+                    let start = ed
+                        .selection_bytes()
+                        .map(|(s, _)| s)
+                        .unwrap_or_else(|| ed.caret.min(len));
+                    let gated = insert_mode
+                        || ed.selection().is_some()
+                        || start + data.len() as u64 > len;
+                    let op = if insert_mode {
+                        PendingOp::PasteInsert(data)
+                    } else {
+                        PendingOp::PasteOverwrite(data)
+                    };
+                    if gated {
+                        Action2::Gate(op)
+                    } else {
+                        Action2::Apply(op)
+                    }
+                }
+            } else {
+                let mut v = parse_hex_dump(&text);
+                if v.is_empty() {
+                    v = parse_hex_pattern(text.trim()).unwrap_or_default();
+                }
+                if v.is_empty() {
+                    Action2::Error(
+                        "Pasting is not possible, as the text in the clipboard contains \
+                         invalid hex-values.\n\n\
+                         If you want to paste text, move to the text-column."
+                            .to_string(),
+                    )
+                } else {
+                    let len = ed.len();
+                    let start = ed
+                        .selection_bytes()
+                        .map(|(s, _)| s)
+                        .unwrap_or_else(|| ed.caret.min(len));
+                    let gated = insert_mode
+                        || ed.selection().is_some()
+                        || start + v.len() as u64 > len;
+                    let op = if insert_mode {
+                        PendingOp::PasteInsert(v)
+                    } else {
+                        PendingOp::PasteOverwrite(v)
+                    };
+                    if gated {
+                        Action2::Gate(op)
+                    } else {
+                        Action2::Apply(op)
+                    }
+                }
             }
-            v
+        };
+        match act {
+            Action2::Gate(op) => self.gate(op),
+            Action2::Apply(op) => self.apply_pending(op),
+            Action2::Status(s) => {
+                self.status_msg = Some(s);
+                self.dirty = true;
+            }
+            Action2::Error(t) => {
+                self.dialog = Some(Dialog::Error { text: t });
+                self.dirty = true;
+            }
         }
     }
 
     fn paste_insert(&mut self, conn: &Connection) {
-        let bytes = self.clipboard_bytes(conn, self.editor().text_col);
-        if !bytes.is_empty() {
-            self.gate(PendingOp::PasteInsert(bytes));
-        }
+        self.paste(conn, true);
     }
 
     fn paste_overwrite(&mut self, conn: &Connection) {
-        let bytes = self.clipboard_bytes(conn, self.editor().text_col);
-        if !bytes.is_empty() {
-            self.gate(PendingOp::PasteOverwrite(bytes));
-        }
+        self.paste(conn, false);
     }
 
     // ---- find / replace ----
@@ -1459,54 +1628,171 @@ impl App {
         self.dirty = true;
     }
 
+    fn find_ci(&self) -> bool {
+        // Case-insensitive matching applies to the Text tab only.
+        self.find.case_insensitive && self.find.tab == FindTab::Text
+    }
+
     fn find_next_match(&mut self, forward: bool) -> Option<(u64, usize)> {
+        let dir = if forward {
+            FindDir::Forward
+        } else {
+            FindDir::Backward
+        };
+        self.search_hit(dir, false)
+    }
+
+    /// First hit of any pattern at/after `from` (forward), or the last
+    /// hit at/before the limit (backward) / first from 0 (All).
+    /// Mirrors the egui frontend's `search_hit`.
+    fn search_hit(&self, dir: FindDir, inclusive: bool) -> Option<(u64, usize)> {
         let pats = self.build_find_patterns(&self.find.clone()).ok()?;
+        if pats.is_empty() {
+            return None;
+        }
+        let ci = self.find_ci();
         let ed = self.editor();
-        let caret = ed.caret;
-        let sel_start = ed.selection().map(|(lo, _)| lo / 2).unwrap_or(0);
-        let mut best: Option<(u64, usize)> = None;
-        for pat in &pats {
-            let hit = if forward {
-                let start = if ed.selection().is_some() && sel_start == caret {
-                    caret + 1
-                } else {
-                    caret
-                };
-                find_next(&ed.doc, pat, start, true, self.find.case_insensitive).ok().flatten()
-            } else {
-                if caret == 0 {
-                    None
-                } else {
-                    find_next(&ed.doc, pat, caret - 1, false, self.find.case_insensitive)
-                        .ok()
-                        .flatten()
+        let first_from = |from: u64| -> Option<(u64, usize)> {
+            let mut best: Option<(u64, usize)> = None;
+            for p in &pats {
+                if let Ok(mut h) = find_all_from(&ed.doc, p, from, ci, Some(1)) {
+                    if let Some(h0) = h.pop() {
+                        if best.is_none_or(|(bh, _)| h0 < bh) {
+                            best = Some((h0, p.len()));
+                        }
+                    }
                 }
-            };
-            if let Some(h) = hit {
-                let better = match best {
-                    None => true,
-                    Some((bh, _)) => {
-                        if forward {
-                            h < bh
+            }
+            best
+        };
+        match dir {
+            FindDir::All => first_from(0),
+            FindDir::Forward => {
+                let sel = ed.selection_bytes();
+                let start = match sel {
+                    Some((_, e)) => e,
+                    None => {
+                        if inclusive {
+                            ed.caret
                         } else {
-                            h > bh
+                            ed.caret + 1
                         }
                     }
                 };
-                if better {
-                    best = Some((h, pat.len()));
+                match first_from(start) {
+                    Some(h) => Some(h),
+                    None => {
+                        let w = first_from(0);
+                        match w {
+                            Some((h, _))
+                                if h == ed.caret && sel.is_none() && start > 0 =>
+                            {
+                                first_from(h + 1)
+                            }
+                            other => other,
+                        }
+                    }
                 }
             }
+            FindDir::Backward => {
+                let sel = ed.selection_bytes();
+                let limit: i128 = match sel {
+                    Some((s, _)) => s as i128 - 1,
+                    None => ed.caret as i128 - 1,
+                };
+                let last_upto = |lim: i128| -> Option<(u64, usize)> {
+                    if lim < 0 {
+                        return None;
+                    }
+                    let mut best: Option<(u64, usize)> = None;
+                    for p in &pats {
+                        if let Ok(all) = find_all_from(&ed.doc, p, 0, ci, None) {
+                            if let Some(h) =
+                                all.iter().rev().find(|&&h| h as i128 <= lim)
+                            {
+                                if best.is_none_or(|(bh, _)| *h > bh) {
+                                    best = Some((*h, p.len()));
+                                }
+                            }
+                        }
+                    }
+                    best
+                };
+                if limit >= 0 {
+                    if let Some(hit) = last_upto(limit) {
+                        return Some(hit);
+                    }
+                }
+                last_upto(i64::MAX as i128)
+            }
         }
-        best
+    }
+
+    fn find_display_text(st: &FindState) -> String {
+        match st.tab {
+            FindTab::Text => st.text.clone(),
+            FindTab::Hex => st.hex.clone(),
+            FindTab::Integer => st.int_text.clone(),
+            FindTab::Float => st.float_text.clone(),
+        }
+    }
+
+    fn set_find_status(&mut self, msg: String) {
+        match &mut self.dialog {
+            Some(Dialog::Find { status, .. }) | Some(Dialog::Replace { status, .. }) => {
+                *status = msg
+            }
+            _ => self.status_msg = Some(msg),
+        }
+        self.dirty = true;
     }
 
     fn do_find_next(&mut self, forward: bool) {
+        if let Err(e) = self.build_find_patterns(&self.find.clone()) {
+            self.set_find_status(e);
+            return;
+        }
         match self.find_next_match(forward) {
-            Some((off, len)) => self.select_range(off, len as u64),
+            Some((off, len)) => {
+                self.select_range(off, len as u64);
+                let msg = format!("Found at offset 0x{off:X}");
+                self.set_find_status(msg);
+            }
             None => {
-                self.status_msg = Some("Search string not found".to_string());
-                self.dirty = true;
+                let disp = Self::find_display_text(&self.find);
+                self.set_find_status(format!("Can't find \"{disp}\""));
+            }
+        }
+    }
+
+    /// Find honoring the dialog's direction radios (F3).
+    fn do_find_direction(&mut self) {
+        if let Err(e) = self.build_find_patterns(&self.find.clone()) {
+            self.set_find_status(e);
+            return;
+        }
+        let dir = self.find.direction;
+        match self.search_hit(dir, true) {
+            Some((off, len)) => {
+                self.select_range(off, len as u64);
+                let msg = format!("Found at offset 0x{off:X}");
+                self.set_find_status(msg);
+            }
+            None => {
+                let disp = Self::find_display_text(&self.find);
+                match &mut self.dialog {
+                    Some(Dialog::Find { status, .. })
+                    | Some(Dialog::Replace { status, .. }) => {
+                        *status = format!("Can't find \"{disp}\"");
+                        self.dirty = true;
+                    }
+                    _ => {
+                        self.dialog = Some(Dialog::Error {
+                            text: format!("Can't find \"{disp}\"."),
+                        });
+                        self.dirty = true;
+                    }
+                }
             }
         }
     }
@@ -1518,7 +1804,7 @@ impl App {
         let ed = self.editor();
         let mut hits: Vec<(u64, usize)> = Vec::new();
         for pat in &pats {
-            if let Ok(found) = find_all_from(&ed.doc, pat, 0, self.find.case_insensitive, None) {
+            if let Ok(found) = find_all_from(&ed.doc, pat, 0, self.find_ci(), None) {
                 for h in found {
                     hits.push((h, pat.len()));
                 }
@@ -1555,8 +1841,8 @@ impl App {
 
     fn do_replace_next(&mut self, prompt: bool) {
         let Some((off, len)) = self.find_next_match(true) else {
-            self.status_msg = Some("Search string not found".to_string());
-            self.dirty = true;
+            let disp = Self::find_display_text(&self.find);
+            self.set_find_status(format!("Can't find \"{disp}\""));
             return;
         };
         self.select_range(off, len as u64);
@@ -1591,7 +1877,7 @@ impl App {
                 find,
             });
             self.dialog = Some(Dialog::Confirm {
-                message: "Replace this occurrence?".to_string(),
+                message: format!("Replace the occurrence at offset 0x{off:X}?"),
                 buttons: vec!["Replace".into(), "Skip".into(), "Cancel".into()],
                 dont_ask: false,
             });
@@ -1620,7 +1906,7 @@ impl App {
         };
         // Integer tab: replacement width follows each pattern width.
         if self.find.tab == FindTab::Integer {
-            let ci = self.find.case_insensitive;
+            let ci = self.find_ci();
             let ed = &mut self.tabs[self.active];
             let mut total = 0;
             ed.doc.begin_group();
@@ -1658,7 +1944,7 @@ impl App {
         let op = PendingOp::ReplaceAll {
             patterns: pats,
             replacement: repl,
-            ci: self.find.case_insensitive,
+            ci: self.find_ci(),
         };
         if same_len {
             self.apply_pending(op);
@@ -1718,14 +2004,31 @@ impl App {
                 }
             }
             Action::SaveSelection => {
-                let ed = self.editor();
-                let Some((start, end)) = ed
-                    .selection_bytes()
-                    .or(Some((0, ed.len())))
-                else {
+                // HxD: saving a selection requires one (egui parity).
+                let prepared = {
+                    let ed = self.editor();
+                    ed.selection_bytes().map(|(s, e)| {
+                        let stem = ed
+                            .doc
+                            .path()
+                            .and_then(|p| p.file_stem())
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "untitled".to_string());
+                        (s, e, stem)
+                    })
+                };
+                let Some((start, end, stem)) = prepared else {
+                    self.status_msg = Some("No selection to save".to_string());
+                    self.dirty = true;
                     return;
                 };
-                if let Some(path) = rfd::FileDialog::new().set_title("Save selection").save_file() {
+                let fname = format!("{stem}-selection.bin");
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Save selection")
+                    .set_file_name(&fname)
+                    .save_file()
+                {
+                    let ed = self.editor();
                     if let Ok(mut f) = File::create(&path) {
                         let _ = ed.doc.write_range(start, end - start, &mut f);
                         self.push_recent(&path);
@@ -1836,7 +2139,11 @@ impl App {
             }
             Action::Cut => {
                 self.copy_selection(qh);
-                self.active_editor().delete_selection();
+                // Like Ctrl+X: size-changing cut goes through the gate.
+                let ed = &mut self.tabs[self.active];
+                if let Some((s, e)) = ed.selection_bytes() {
+                    self.gate(PendingOp::DeleteRange(s, e - s));
+                }
                 self.dirty = true;
             }
             Action::Copy => self.copy_selection(qh),
@@ -1874,7 +2181,7 @@ impl App {
             Action::FillSelection => {
                 self.dialog = Some(Dialog::Fill {
                     pattern: String::new(),
-                    error: false,
+                    error: String::new(),
                 });
             }
             Action::SelectBlock => {
@@ -1988,14 +2295,35 @@ impl App {
                 self.dialog = Some(Dialog::About);
             }
             Action::Refresh => {
-                let ed = &mut self.tabs[self.active];
-                if !ed.doc.is_modified() {
-                    if let Some(p) = ed.doc.path().map(|p| p.to_path_buf()) {
-                        if let Ok(doc) = HexDocument::open_path(&p) {
-                            *ed = Editor::new(doc);
+                // F5 (HxD Refresh): reload from disk if unmodified,
+                // preserving the caret (mirrors the egui frontend).
+                let path = self.editor().doc.path().map(|p| p.to_path_buf());
+                if self.editor().doc.is_modified() {
+                    self.status_msg = Some("Refresh skipped: unsaved changes".to_string());
+                } else if let Some(p) = path {
+                    match HexDocument::open_path(&p) {
+                        Ok(doc) => {
+                            let ed = &mut self.tabs[self.active];
+                            ed.caret = ed.caret.min(doc.len());
+                            ed.doc = doc;
+                            ed.anchor = None;
+                            ed.slot = 0;
+                            ed.scroll_row = 0;
+                            ed.ensure_visible();
+                            self.status_msg = Some("Refreshed".to_string());
+                        }
+                        Err(e) => {
+                            self.dialog = Some(Dialog::Error {
+                                text: format!("Refresh failed:\n{e}"),
+                            });
                         }
                     }
                 }
+                self.dirty = true;
+            }
+            Action::ToggleInsertMode => {
+                let ed = &mut self.tabs[self.active];
+                ed.insert_mode = !ed.insert_mode;
                 self.dirty = true;
             }
             Action::ConfirmChoice(choice) => {
@@ -2083,7 +2411,7 @@ impl App {
         // Ctrl+Shift+S arrives as keysym 'S'; normalize to lowercase
         // so letter matches below work with modifiers held.
         let sym = if (0x41..=0x5a).contains(&sym) { sym + 32 } else { sym };
-        self.status_msg = None;
+        // status_msg persists until overwritten (egui behaviour).
         if ctrl && alt {
             match sym {
                 s if s == KEY_d => {
@@ -2146,9 +2474,11 @@ impl App {
                 s if s == KEY_v => self.paste_insert(conn),
                 s if s == KEY_b => self.paste_overwrite(conn),
                 s if s == KEY_f => self.actions.push(Action::FindOpen),
-                s if s == KEY_h => self.actions.push(Action::ReplaceOpen),
+                s if s == KEY_h || s == KEY_r => self.actions.push(Action::ReplaceOpen),
                 s if s == KEY_g => self.actions.push(Action::Goto),
                 s if s == KEY_e => self.actions.push(Action::SelectBlock),
+                s if s == KEY_p => self.actions.push(Action::Print),
+                s if s == KEY_k => self.actions.push(Action::CompareOpen),
                 s if s == KEY_Insert => self.copy_selection(qh),
                 s if s == KEY_Home => {
                     self.active_editor().move_byte_abs(0, 0, shift);
@@ -2247,7 +2577,7 @@ impl App {
                     let (s, e) = ed.selection_bytes().unwrap();
                     self.gate(PendingOp::DeleteRange(s, e - s));
                 } else if ed.slot == 1 {
-                    ed.slot = 0;
+                    // HxD: Backspace between nibbles is ignored.
                 } else if ed.caret > 0 {
                     let p = ed.caret - 1;
                     self.gate(PendingOp::DeleteRange(p, 1));
@@ -2267,7 +2597,7 @@ impl App {
                 if shift {
                     self.do_find_next(false);
                 } else {
-                    self.do_find_next(true);
+                    self.do_find_direction();
                 }
             }
             s if s == KEY_F5 => self.actions.push(Action::Refresh),
@@ -2291,6 +2621,15 @@ impl App {
 
     fn type_hex_gated(&mut self, d: u8) {
         let ed = self.editor();
+        if let Some((s, e)) = ed.selection_bytes() {
+            self.gate(PendingOp::TypeOverSelection {
+                start: s,
+                end: e,
+                hex_digit: Some(d),
+                text_byte: None,
+            });
+            return;
+        }
         let size_change = ed.caret >= ed.len() && ed.slot == 0
             || (ed.insert_mode && ed.slot == 0 && ed.caret < ed.len());
         if size_change {
@@ -2303,11 +2642,19 @@ impl App {
 
     fn type_text_gated(&mut self, c: char) {
         let ed = self.editor();
-        if ed.insert_mode {
-            if let Some(b) = encode_char(c, self.settings.charset) {
-                let pos = ed.caret;
-                self.gate(PendingOp::InsertBytesAt(pos, vec![b]));
-            }
+        let Some(b) = encode_char(c, self.settings.charset) else {
+            return;
+        };
+        if let Some((s, e)) = ed.selection_bytes() {
+            self.gate(PendingOp::TypeOverSelection {
+                start: s,
+                end: e,
+                hex_digit: None,
+                text_byte: Some(b),
+            });
+        } else if ed.insert_mode || ed.caret >= ed.len() {
+            let pos = ed.caret;
+            self.gate(PendingOp::InsertBytesAt(pos, vec![b]));
         } else {
             let cs = self.settings.charset;
             self.tabs[self.active].type_text_char(c, cs);
@@ -2360,8 +2707,6 @@ impl App {
     fn build_menus(&self) -> Vec<MenuDef> {
         let ed = self.editor();
         let can_undo = ed.doc.can_undo();
-        let can_redo = ed.doc.can_redo();
-        let has_sel = ed.selection().is_some();
         let cs = self.settings.charset;
         let mut recent_items = Vec::new();
         if self.settings.recent_files.is_empty() {
@@ -2423,12 +2768,11 @@ impl App {
                 label: "Edit",
                 items: vec![
                     MenuItem::action_enabled("Undo", "Ctrl+Z", can_undo),
-                    MenuItem::action_enabled("Redo", "Ctrl+Y", can_redo),
-                    MenuItem::action_enabled("Cut", "Ctrl+X", has_sel),
-                    MenuItem::action_enabled("Copy", "Ctrl+C", has_sel),
+                    MenuItem::action("Cut", "Ctrl+X"),
+                    MenuItem::action("Copy", "Ctrl+C"),
                     MenuItem::action_enabled("Paste insert", "Ctrl+V", true),
                     MenuItem::action_enabled("Paste write", "Ctrl+B", true),
-                    MenuItem::action_enabled("Delete", "Del", has_sel),
+                    MenuItem::action("Delete", "Del"),
                     MenuItem::sep(),
                     MenuItem::sub("Copy as", {
                         use hhd_core::copyas::CopyAsFormat as F;
@@ -2441,7 +2785,7 @@ impl App {
                             ("PureBasic", F::PureBasic),
                         ]
                         .iter()
-                        .map(|(l, _)| MenuItem::action_enabled(l, "", has_sel))
+                        .map(|(l, _)| MenuItem::action(l, ""))
                         .collect();
                         v.push(MenuItem::sep());
                         for (l, _) in [
@@ -2450,12 +2794,12 @@ impl App {
                             ("Richtext", F::Rtf),
                             ("TeX", F::Tex),
                         ] {
-                            v.push(MenuItem::action_enabled(l, "", has_sel));
+                            v.push(MenuItem::action(l, ""));
                         }
                         v
                     }),
                     MenuItem::action("Insert bytes...", ""),
-                    MenuItem::action_enabled("Fill selection...", "", has_sel),
+                    MenuItem::action("Fill selection...", ""),
                     MenuItem::sep(),
                     MenuItem::action("Select block...", "Ctrl+E"),
                     MenuItem::action("Select all", "Ctrl+A"),
@@ -2810,12 +3154,14 @@ impl App {
                 shown.pop();
             }
             ui.text(r.x + 8.0, r.y + (r.h - 16.0) / 2.0, &shown, FontKind::Sans, 13.0, fg);
-            if ui.clickable(&format!("tab_{i}"), r) {
-                self.actions.push(Action::SwitchTab(i));
-            }
+            // The × must claim the press before the whole-tab
+            // clickable (first claimant wins; see ui.rs claim_press).
             let xr = Rect::new(r.right() - 22.0, r.y + 3.0, 18.0, r.h - 6.0);
             if ui.button(&format!("tabx_{i}"), xr, "×", true) {
                 self.actions.push(Action::CloseTab(i));
+            }
+            if ui.clickable(&format!("tab_{i}"), r) {
+                self.actions.push(Action::SwitchTab(i));
             }
             tx += tw + 3.0;
             if tx > w - 40.0 {
@@ -2887,14 +3233,27 @@ impl App {
             ui.text(sx + 4.0, sy + 5.0, &bl, FontKind::Sans, 13.0, ui::C_TEXT);
             sx += bw2;
             let ll = format!("Length({base_letter}): {}", fmt_offset_case((hi - lo) / 2, self.settings.offset_base, self.settings.hex_upper));
+            let lw = ui.measure(&ll, FontKind::Sans, 13.0) + 16.0;
+            if ui.clickable("status_length", Rect::new(sx, sy + 2.0, lw, status_h - 4.0)) {
+                self.actions.push(Action::SelectBlock);
+            }
             ui.text(sx + 4.0, sy + 5.0, &ll, FontKind::Sans, 13.0, ui::C_TEXT);
-            sx += ui.measure(&ll, FontKind::Sans, 13.0) + 20.0;
+            sx += lw + 6.0;
         }
-        let mode = if ed.insert_mode { "Insert" } else { "Overwrite" };
-        let mut st = format!("{mode}    {col} | {cs}", col = if ed.text_col { "Text" } else { "Hex" }, cs = self.settings.charset.label());
         if ed.doc.is_modified() {
-            st.push_str("    * Modified *");
+            ui.text(sx + 4.0, sy + 5.0, "* Modified *", FontKind::Sans, 13.0, ui::C_TEXT);
+            sx += ui.measure("* Modified *", FontKind::Sans, 13.0) + 16.0;
         }
+        // Insert/Overwrite toggle (HxD status-bar button)
+        let mode = if ed.insert_mode { "Insert" } else { "Overwrite" };
+        let mw = ui.measure(mode, FontKind::Sans, 13.0) + 16.0;
+        if ui.clickable("status_mode", Rect::new(sx, sy + 2.0, mw, status_h - 4.0)) {
+            self.actions.push(Action::ToggleInsertMode);
+        }
+        ui.text(sx + 4.0, sy + 5.0, mode, FontKind::Sans, 13.0, ui::C_TEXT);
+        sx += mw + 6.0;
+        let col = if ed.text_col { "Text" } else { "Hex" };
+        let mut st = format!("{col} | {cs}", cs = self.settings.charset.label());
         if let Some(msg) = &self.status_msg {
             st.push_str(&format!("    {msg}"));
         }
@@ -3107,17 +3466,20 @@ impl App {
         let rows = inspect(&ed.doc, caret, self.inspector.endian, self.inspector.hex_basis);
         let mut y = rect.y + 4.0;
         ui.text(rect.x + 8.0, y, "Data inspector", FontKind::SansBold, 13.0, ui::C_TEXT);
-        // endian + basis toggles at top-right of the header
+        // endian + basis toggles at top-right of the header; both
+        // buttons always enabled, current one marked with a bar.
         let le_r = Rect::new(rect.right() - 86.0, y - 2.0, 40.0, 20.0);
-        if ui.button("insp_le", le_r, "LE", self.inspector.endian == Endian::Little) {
+        if ui.button("insp_le", le_r, "LE", true) {
             self.inspector.endian = Endian::Little;
             self.dirty = true;
         }
         let be_r = Rect::new(rect.right() - 44.0, y - 2.0, 40.0, 20.0);
-        if ui.button("insp_be", be_r, "BE", self.inspector.endian == Endian::Big) {
+        if ui.button("insp_be", be_r, "BE", true) {
             self.inspector.endian = Endian::Big;
             self.dirty = true;
         }
+        let cur = if self.inspector.endian == Endian::Little { le_r } else { be_r };
+        ui.fill(Rect::new(cur.x + 4.0, cur.bottom() - 4.0, cur.w - 8.0, 3.0), ui::C_ACCENT);
         y += 22.0;
         let mut hex_on = self.inspector.hex_basis;
         if ui.checkbox("insp_hexbasis", Rect::new(rect.x + 8.0, y, 170.0, 20.0), "Hex basis", &mut hex_on) {
@@ -3145,15 +3507,17 @@ impl App {
                 val.pop();
             }
             ui.text(rr.x + label_w, ry + 3.0, &val, FontKind::Sans, 12.0, fg);
-            if ui.clickable(&format!("insp_row_{i}"), rr) {
-                self.inspector.selected = Some(i);
-                self.dirty = true;
-            }
+            // Go-to link claims before the whole-row clickable.
             if let Some(off) = row.goto_offset {
-                let gr = Rect::new(rr.x + label_w - 52.0, ry + 2.0, 48.0, row_h - 4.0);
+                let gr = Rect::new(rr.x + label_w - 56.0, ry + 2.0, 52.0, row_h - 4.0);
+                ui.text(gr.x + 2.0, ry + 3.0, "go to:", FontKind::Sans, 12.0, ui::C_ACCENT);
                 if ui.clickable(&format!("insp_goto_{i}"), gr) {
                     self.actions.push(Action::GotoOffset(off));
                 }
+            }
+            if ui.clickable(&format!("insp_row_{i}"), rr) {
+                self.inspector.selected = Some(i);
+                self.dirty = true;
             }
         }
     }
@@ -3165,6 +3529,7 @@ impl App {
         };
         let mut close: bool;
         let is_error_dialog = matches!(dialog, Dialog::Error { .. });
+        let is_warning_dialog = matches!(dialog, Dialog::Warning { .. });
         match &mut dialog {
             Dialog::Goto { input, error } => {
                 if ui.st.focus.is_none() {
@@ -3263,15 +3628,27 @@ impl App {
                 y += 24.0;
                 let out = ui.text_field("fill_pat", Rect::new(content.x, y, content.w, 24.0), pattern, true);
                 y += 34.0;
-                if *error {
-                    ui.text(content.x, y, "Invalid hex pattern", FontKind::Sans, 13.0, (0.8, 0.0, 0.0));
+                if !error.is_empty() {
+                    ui.text(content.x, y, error, FontKind::Sans, 13.0, (0.8, 0.0, 0.0));
                     y += 20.0;
                 }
-                let apply = |app: &mut App, pattern: &str| -> bool {
-                    let Ok(bytes) = parse_hex_pattern(pattern.trim()) else { return false };
-                    if bytes.is_empty() { return false; }
+                let apply = |app: &mut App, pattern: &str, error: &mut String| -> bool {
                     let ed = app.active_editor();
-                    let (s, e) = ed.selection_bytes().unwrap_or((0, ed.len()));
+                    let Some((s, e)) = ed.selection_bytes() else {
+                        *error = "Select a block first (click-drag or Shift+arrows)".to_string();
+                        return false;
+                    };
+                    let bytes = match parse_hex_pattern(pattern.trim()) {
+                        Ok(b) if !b.is_empty() => b,
+                        Ok(_) => {
+                            *error = "Enter a hex pattern".to_string();
+                            return false;
+                        }
+                        Err(e2) => {
+                            *error = e2;
+                            return false;
+                        }
+                    };
                     let _ = ed.doc.fill(s, e - s, &bytes);
                     ed.ensure_visible();
                     app.dirty = true;
@@ -3279,13 +3656,13 @@ impl App {
                 };
                 let bx = content.right() - 160.0;
                 if ui.button("dlg_ok", Rect::new(bx, y, 70.0, 26.0), "Fill", true) {
-                    if apply(self, pattern) { close = true; } else { *error = true; }
+                    if apply(self, pattern, error) { close = true; }
                 }
                 if ui.button("dlg_cancel", Rect::new(bx + 78.0, y, 70.0, 26.0), "Cancel", true) {
                     close = true;
                 }
                 if matches!(out, FieldOutcome::Submitted) {
-                    if apply(self, pattern) { close = true; } else { *error = true; }
+                    if apply(self, pattern, error) { close = true; }
                 }
                 if matches!(out, FieldOutcome::Cancelled) {
                     close = true;
@@ -3390,6 +3767,15 @@ impl App {
                     close = true;
                     self.confirm_kind = None;
                 }
+                // Enter activates the default (first) button, HxD-style.
+                if ui.take_key(ui::keys::RETURN) {
+                    if show_dont_ask && *dont_ask {
+                        self.settings.ask_on_size_change = false;
+                        save_settings(&self.settings);
+                    }
+                    self.actions.push(Action::ConfirmChoice(0));
+                    close = true;
+                }
             }
             Dialog::About => {
                 let (content, x_clicked) = ui.dialog(win, "About HHD", 380.0, 200.0);
@@ -3413,9 +3799,16 @@ impl App {
                     close = true;
                 }
             }
-            Dialog::Message { text } | Dialog::Error { text } => {
-                let is_err = is_error_dialog;
-                let (content, x_clicked) = ui.dialog(win, if is_err { "Error" } else { "HHD" }, 380.0, 140.0);
+            Dialog::Message { text } | Dialog::Error { text } | Dialog::Warning { text } => {
+                let title = if is_error_dialog {
+                    "HxD"
+                } else if is_warning_dialog {
+                    "Warning"
+                } else {
+                    "HHD"
+                };
+                let dh = if is_warning_dialog { 210.0 } else { 140.0 };
+                let (content, x_clicked) = ui.dialog(win, title, 380.0, dh);
                 close = x_clicked;
                 let mut y = content.y;
                 let words: Vec<&str> = text.split_whitespace().collect();
@@ -3989,7 +4382,6 @@ impl App {
                         Ok(_) => {
                             *error = false;
                             self.do_find_next(state.direction == FindDir::Forward);
-                            *status = "found".to_string();
                         }
                         Err(_) => *error = true,
                     }
@@ -4260,7 +4652,13 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for App {
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
     fn event(state: &mut Self, _: &xdg_toplevel::XdgToplevel, event: xdg_toplevel::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match event {
-            xdg_toplevel::Event::Close => state.running = false,
+            // Window close goes through the same modified-document
+            // confirmation as Ctrl+Q (ignored while a dialog is up).
+            xdg_toplevel::Event::Close => {
+                if state.dialog.is_none() {
+                    state.request_quit();
+                }
+            }
             xdg_toplevel::Event::Configure { width, height, .. } => {
                 if width > 0 && height > 0 {
                     state.size = (width as u32, height as u32);
@@ -4518,7 +4916,7 @@ fn main() {
         .collect();
     let settings = load_settings();
     let mut tabs: Vec<Editor> = Vec::new();
-    for p in initial.iter().take(1) {
+    for p in initial.iter() {
         match HexDocument::open_path(p) {
             Ok(doc) => tabs.push(Editor::new(doc)),
             Err(e) => eprintln!("hhd-wayland: cannot open {}: {e}", p.display()),
