@@ -82,6 +82,7 @@ struct FieldState {
 pub struct UiState {
     pub pointer: (f64, f64),
     pub press: Option<(f64, f64)>,
+    pub right_press: Option<(f64, f64)>,
     pub release: Option<(f64, f64)>,
     pub press_claimed: bool,
     pub active: Option<String>,
@@ -114,6 +115,10 @@ impl UiState {
     }
     pub fn on_release(&mut self, x: f64, y: f64) {
         self.release = Some((x, y));
+        self.pointer = (x, y);
+    }
+    pub fn on_right_press(&mut self, x: f64, y: f64) {
+        self.right_press = Some((x, y));
         self.pointer = (x, y);
     }
     pub fn on_move(&mut self, x: f64, y: f64) {
@@ -233,6 +238,7 @@ impl<'a> Ui<'a> {
 
     pub fn end_frame(&mut self) {
         self.st.press = None;
+        self.st.right_press = None;
         self.st.release = None;
         self.st.wheel = 0;
         self.st.keys.clear();

@@ -479,6 +479,24 @@ impl Editor {
         }
     }
 
+    /// Screen position of the caret (for Shift+F10 context menu).
+    fn caret_screen_pos(&self) -> Option<(f64, f64)> {
+        let m = &self.metrics;
+        let bpr = m.bpr.max(1);
+        let row = self.caret / bpr;
+        if row < self.scroll_row || row >= self.scroll_row + m.rows {
+            return None;
+        }
+        let idx = self.caret % bpr;
+        let x = if self.text_col {
+            self.byte_text_x(idx)
+        } else {
+            self.byte_hex_x(idx)
+        };
+        let y = m.oy + m.header_h + (row - self.scroll_row) as f64 * m.row_h;
+        Some((x, y))
+    }
+
     fn byte_hex_x(&self, i: u64) -> f64 {
         let m = &self.metrics;
         let gap = if m.group > 1 {
@@ -943,6 +961,7 @@ enum Action {
     PasteInsert,
     PasteOverwrite,
     DeleteSel,
+    DeleteForward,
     InsertBytes,
     FillSelection,
     SelectBlock,
@@ -992,6 +1011,51 @@ struct Kbd {
     ctrl_mask: u32,
     shift_mask: u32,
     alt_mask: u32,
+}
+
+// ---- right-click context menus (editor + inspector) ----
+
+#[derive(Clone, Copy, PartialEq)]
+enum CtxKind {
+    Editor,
+    Inspector,
+}
+
+#[derive(Clone, Copy)]
+enum CtxAct {
+    Undo,
+    Cut,
+    Copy,
+    PasteInsert,
+    PasteOverwrite,
+    DeleteForward,
+    Fill,
+    SelectBlock,
+    SelectAll,
+    CopyOffset,
+    Options,
+}
+
+#[derive(Clone)]
+enum CtxItem {
+    Sep,
+    Act {
+        label: &'static str,
+        shortcut: &'static str,
+        enabled: bool,
+        act: CtxAct,
+    },
+}
+
+#[derive(Clone)]
+struct CtxMenu {
+    kind: CtxKind,
+    x: f64,
+    y: f64,
+    items: Vec<CtxItem>,
+    /// Index into `items` of the keyboard/hover highlight
+    /// (Act rows only).
+    highlight: Option<usize>,
 }
 
 struct App {
@@ -1054,6 +1118,13 @@ struct App {
     blink_visible: bool,
     blink_last: Instant,
     blink_sig: (usize, u64, bool, Option<u64>),
+    // pointer drag / double-click tracking
+    left_down: bool,
+    dragging: bool,
+    drag_anchor_g: u64,
+    last_click: Option<(Instant, (f64, f64))>,
+    // right-click context menu
+    ctx_menu: Option<CtxMenu>,
 }
 
 impl App {
@@ -2191,6 +2262,17 @@ impl App {
                     self.gate(PendingOp::DeleteRange(s, e - s));
                 }
             }
+            Action::DeleteForward => {
+                // Context-menu Delete: selection, else the byte at
+                // the caret (only at a nibble boundary, like Del).
+                let ed = &mut self.tabs[self.active];
+                if let Some((s, e)) = ed.selection_bytes() {
+                    self.gate(PendingOp::DeleteRange(s, e - s));
+                } else if ed.slot == 0 && ed.caret < ed.len() {
+                    let p = ed.caret;
+                    self.gate(PendingOp::DeleteRange(p, 1));
+                }
+            }
             Action::SelectAll => {
                 let ed = &mut self.tabs[self.active];
                 ed.anchor = Some(0);
@@ -2439,6 +2521,51 @@ impl App {
         // so letter matches below work with modifiers held.
         let sym = if (0x41..=0x5a).contains(&sym) { sym + 32 } else { sym };
         // status_msg persists until overwritten (egui behaviour).
+        // Editor context-menu keyboard handling (no modifiers):
+        // Up/Down move the highlight (wrapping incl. disabled
+        // rows), Enter/Space activates only when enabled.
+        if !ctrl && !alt && !shift
+            && self
+                .ctx_menu
+                .as_ref()
+                .is_some_and(|c| c.kind == CtxKind::Editor)
+        {
+            use xkbcommon::xkb::keysyms::*;
+            match sym {
+                s if s == KEY_Escape => {
+                    self.ctx_menu = None;
+                    self.dirty = true;
+                    return;
+                }
+                s if s == KEY_Up => {
+                    self.ctx_move_highlight(-1);
+                    self.dirty = true;
+                    return;
+                }
+                s if s == KEY_Down => {
+                    self.ctx_move_highlight(1);
+                    self.dirty = true;
+                    return;
+                }
+                s if s == KEY_Return || s == KEY_KP_Enter || s == KEY_space => {
+                    let act = self.ctx_menu.as_ref().and_then(|ctx| {
+                        ctx.highlight.and_then(|i| match ctx.items.get(i) {
+                            Some(CtxItem::Act {
+                                enabled: true, act, ..
+                            }) => Some(*act),
+                            _ => None,
+                        })
+                    });
+                    if let Some(act) = act {
+                        self.ctx_execute(&act);
+                        self.ctx_menu = None;
+                    }
+                    self.dirty = true;
+                    return;
+                }
+                _ => {}
+            }
+        }
         if ctrl && alt {
             match sym {
                 s if s == KEY_d => {
@@ -2584,6 +2711,7 @@ impl App {
         match sym {
             s if s == KEY_Escape => {
                 self.active_editor().anchor = None;
+                self.ctx_menu = None;
                 self.ui.open_menu = None;
                 self.ui.open_submenu = None;
                 self.ui.open_combo = None;
@@ -2669,6 +2797,13 @@ impl App {
             }
             s if s == KEY_F5 => self.actions.push(Action::Refresh),
             s if s == KEY_F6 => self.cycle_diff(shift),
+            s if s == KEY_F10 && shift => {
+                // Shift+F10: editor context menu at the caret.
+                if let Some((x, y)) = self.editor().caret_screen_pos() {
+                    let inside = self.editor().selection().is_some();
+                    self.open_editor_ctx(x, y, inside);
+                }
+            }
             _ => {
                 if let Some(c) = utf8.chars().next() {
                     let ed = &mut self.tabs[self.active];
@@ -2771,6 +2906,264 @@ fn prompt_continue(st: &FindState) -> bool {
 // ---------------------------------------------------------------- drawing
 
 impl App {
+    fn clipboard_has_text(&self) -> bool {
+        if self.own_clipboard && !self.clipboard_text.is_empty() {
+            return true;
+        }
+        if let Some((_, mimes, _)) = &self.data_offer {
+            return mimes.iter().any(|m| {
+                m == "text/plain;charset=utf-8"
+                    || m == "text/plain"
+                    || m == "UTF8_STRING"
+                    || m == "STRING"
+            });
+        }
+        false
+    }
+
+    fn open_editor_ctx(&mut self, x: f64, y: f64, click_inside: bool) {
+        let ed = self.editor();
+        let undo = ed.doc.can_undo();
+        let clip = self.clipboard_has_text();
+        let delete_en = click_inside || ed.slot == 0;
+        let items = vec![
+            CtxItem::Act { label: "Undo", shortcut: "Ctrl+Z", enabled: undo, act: CtxAct::Undo },
+            CtxItem::Sep,
+            CtxItem::Act { label: "Cut", shortcut: "Ctrl+X", enabled: click_inside, act: CtxAct::Cut },
+            CtxItem::Act { label: "Copy", shortcut: "Ctrl+C", enabled: click_inside, act: CtxAct::Copy },
+            CtxItem::Act { label: "Paste insert", shortcut: "Ctrl+V", enabled: clip, act: CtxAct::PasteInsert },
+            CtxItem::Act { label: "Paste write", shortcut: "Ctrl+B", enabled: clip, act: CtxAct::PasteOverwrite },
+            CtxItem::Act { label: "Delete", shortcut: "Del", enabled: delete_en, act: CtxAct::DeleteForward },
+            CtxItem::Sep,
+            CtxItem::Act { label: "Fill selection...", shortcut: "", enabled: click_inside, act: CtxAct::Fill },
+            CtxItem::Sep,
+            CtxItem::Act { label: "Select block...", shortcut: "Ctrl+E", enabled: true, act: CtxAct::SelectBlock },
+            CtxItem::Act { label: "Select all", shortcut: "Ctrl+A", enabled: true, act: CtxAct::SelectAll },
+            CtxItem::Act { label: "Copy offset", shortcut: "Alt+Ins", enabled: true, act: CtxAct::CopyOffset },
+        ];
+        self.ctx_menu = Some(CtxMenu {
+            kind: CtxKind::Editor,
+            x,
+            y,
+            items,
+            highlight: None,
+        });
+        self.dirty = true;
+    }
+
+    fn open_inspector_ctx(&mut self, x: f64, y: f64) {
+        self.ctx_menu = Some(CtxMenu {
+            kind: CtxKind::Inspector,
+            x,
+            y,
+            items: vec![CtxItem::Act {
+                label: "Options...",
+                shortcut: "",
+                enabled: true,
+                act: CtxAct::Options,
+            }],
+            highlight: None,
+        });
+        self.dirty = true;
+    }
+
+    fn ctx_execute(&mut self, act: &CtxAct) {
+        let a = match act {
+            CtxAct::Undo => Action::Undo,
+            CtxAct::Cut => Action::Cut,
+            CtxAct::Copy => Action::Copy,
+            CtxAct::PasteInsert => Action::PasteInsert,
+            CtxAct::PasteOverwrite => Action::PasteOverwrite,
+            CtxAct::DeleteForward => Action::DeleteForward,
+            CtxAct::Fill => Action::FillSelection,
+            CtxAct::SelectBlock => Action::SelectBlock,
+            CtxAct::SelectAll => Action::SelectAll,
+            CtxAct::CopyOffset => Action::CopyOffset,
+            CtxAct::Options => Action::Options,
+        };
+        self.actions.push(a);
+    }
+
+    fn ctx_move_highlight(&mut self, delta: i32) {
+        if let Some(ctx) = &mut self.ctx_menu {
+            let act_idx: Vec<usize> = ctx
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(i, it)| {
+                    if matches!(it, CtxItem::Act { .. }) {
+                        Some(i)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if act_idx.is_empty() {
+                ctx.highlight = None;
+                return;
+            }
+            ctx.highlight = Some(match ctx.highlight {
+                None => {
+                    if delta < 0 {
+                        *act_idx.last().unwrap()
+                    } else {
+                        act_idx[0]
+                    }
+                }
+                Some(cur) => {
+                    let pos = act_idx.iter().position(|&i| i == cur).unwrap_or(0) as i32;
+                    act_idx[(pos + delta).rem_euclid(act_idx.len() as i32) as usize]
+                }
+            });
+        }
+    }
+
+    /// Identifier run [A-Za-z0-9_] around `byte` (document-wide),
+    /// for text-column double-click word selection.
+    fn word_range_at(&self, byte: u64) -> Option<(u64, u64)> {
+        let ed = self.editor();
+        let cs = self.settings.charset;
+        let is_word = |b: u8| {
+            let c = decode_char(b, cs);
+            c.is_alphanumeric() || c == '_'
+        };
+        let first = ed.doc.read_range(byte, 1).ok()?;
+        if first.is_empty() || !is_word(first[0]) {
+            return None;
+        }
+        let mut s = byte;
+        let mut e = byte + 1;
+        loop {
+            let want = 8192u64.min(ed.len().saturating_sub(e));
+            if want == 0 {
+                break;
+            }
+            let chunk = ed.doc.read_range(e, want).unwrap_or_default();
+            let mut n = 0usize;
+            while n < chunk.len() && is_word(chunk[n]) {
+                n += 1;
+            }
+            e += n as u64;
+            if n < chunk.len() || e >= ed.len() {
+                break;
+            }
+        }
+        loop {
+            if s == 0 {
+                break;
+            }
+            let want = 8192u64.min(s);
+            let start = s - want;
+            let chunk = ed.doc.read_range(start, want).unwrap_or_default();
+            let mut n = 0u64;
+            while n < chunk.len() as u64 && is_word(chunk[chunk.len() - 1 - n as usize]) {
+                n += 1;
+            }
+            s -= n;
+            if n < want {
+                break;
+            }
+        }
+        Some((s, e))
+    }
+
+    fn word_select_at(&mut self, byte: u64) {
+        let range = self.word_range_at(byte);
+        let ed = &mut self.tabs[self.active];
+        ed.text_col = true;
+        match range {
+            Some((s, e)) => {
+                // HxD: anchor at run end, caret at run start.
+                ed.anchor = Some(e * 2);
+                ed.caret = s;
+                ed.slot = 0;
+            }
+            None => {
+                ed.anchor = None;
+                ed.caret = byte;
+                ed.slot = 0;
+            }
+        }
+        ed.ensure_visible();
+        self.dirty = true;
+    }
+
+    fn draw_ctx_menu(&mut self, ui: &mut Ui, win_w: f64, win_h: f64) {
+        let Some(mut ctx) = self.ctx_menu.take() else {
+            return;
+        };
+        let width = if ctx.kind == CtxKind::Editor { 215.0 } else { 150.0 };
+        let item_h = 24.0;
+        let height: f64 = ctx
+            .items
+            .iter()
+            .map(|it| if matches!(it, CtxItem::Sep) { 9.0 } else { item_h })
+            .sum();
+        let x = ctx.x.min((win_w - width - 4.0).max(0.0));
+        let y = ctx.y.min((win_h - height - 4.0).max(0.0));
+        let rect = Rect::new(x, y, width, height);
+        ui.block_press(rect);
+        ui.fill(rect, C_WHITE);
+        ui.stroke(rect, ui::C_BORDER_STRONG, 1.2);
+        let saved = ui.st.claim_priority;
+        ui.st.claim_priority = true;
+        let mut chosen: Option<CtxAct> = None;
+        let mut iy = y;
+        for (idx, item) in ctx.items.iter().enumerate() {
+            match item {
+                CtxItem::Sep => {
+                    ui.hline(x + 8.0, x + width - 8.0, iy + 4.5, ui::C_BORDER);
+                    iy += 9.0;
+                }
+                CtxItem::Act {
+                    label,
+                    shortcut,
+                    enabled,
+                    act,
+                } => {
+                    let r = Rect::new(x, iy, width, item_h);
+                    if ui.hovered(r) {
+                        ctx.highlight = Some(idx);
+                    }
+                    if ctx.highlight == Some(idx) {
+                        ui.fill(r, ui::C_BUTTON_HOVER);
+                        ui.stroke(r, ui::C_ACCENT, 1.2);
+                    }
+                    let fg = if *enabled { ui::C_TEXT } else { ui::C_TEXT_DIM };
+                    ui.text(x + 10.0, iy + (item_h - 16.0) / 2.0, label, FontKind::Sans, 13.0, fg);
+                    if !shortcut.is_empty() {
+                        let sw = ui.measure(shortcut, FontKind::Sans, 13.0);
+                        ui.text(
+                            x + width - sw - 10.0,
+                            iy + (item_h - 16.0) / 2.0,
+                            shortcut,
+                            FontKind::Sans,
+                            13.0,
+                            fg,
+                        );
+                    }
+                    if *enabled {
+                        if let Some((px, py)) = ui.st.press {
+                            if r.contains(px, py) {
+                                ui.st.press_claimed = true;
+                                ui.st.active = None;
+                                chosen = Some(*act);
+                            }
+                        }
+                    }
+                    iy += item_h;
+                }
+            }
+        }
+        ui.st.claim_priority = saved;
+        if let Some(act) = chosen {
+            self.ctx_execute(&act);
+            // ctx_menu stays None: closed.
+        } else {
+            self.ctx_menu = Some(ctx);
+        }
+    }
+
     fn build_menus(&self) -> Vec<MenuDef> {
         let ed = self.editor();
         let can_undo = ed.doc.can_undo();
@@ -3120,6 +3513,7 @@ impl App {
         // Actions pushed by the keyboard handler between frames must
         // survive until execution at the end of this frame.
         let pre_actions: Vec<Action> = std::mem::take(&mut self.actions);
+        let ctx_was_open = self.ctx_menu.is_some();
         // Blink phase resets whenever the caret state changes.
         {
             let ed0 = &self.tabs[self.active];
@@ -3301,11 +3695,11 @@ impl App {
         }
         ui.text(8.0, sy + 5.0, &off_label, FontKind::Sans, 13.0, ui::C_TEXT);
         let mut sx = 8.0 + ow + 10.0;
-        if let Some((lo, hi)) = ed.selection() {
+        if let Some((bs, be)) = ed.selection_bytes() {
             let bl = format!(
                 "Block({base_letter}): {}-{}",
-                fmt_offset_case(lo / 2, self.settings.offset_base, self.settings.hex_upper),
-                fmt_offset_case(hi / 2, self.settings.offset_base, self.settings.hex_upper)
+                fmt_offset_case(bs, self.settings.offset_base, self.settings.hex_upper),
+                fmt_offset_case(be.saturating_sub(1), self.settings.offset_base, self.settings.hex_upper)
             );
             let bw2 = ui.measure(&bl, FontKind::Sans, 13.0) + 16.0;
             if ui.clickable("status_block", Rect::new(sx, sy + 2.0, bw2, status_h - 4.0)) {
@@ -3313,7 +3707,7 @@ impl App {
             }
             ui.text(sx + 4.0, sy + 5.0, &bl, FontKind::Sans, 13.0, ui::C_TEXT);
             sx += bw2;
-            let ll = format!("Length({base_letter}): {}", fmt_offset_case((hi - lo) / 2, self.settings.offset_base, self.settings.hex_upper));
+            let ll = format!("Length({base_letter}): {}", fmt_offset_case(be - bs, self.settings.offset_base, self.settings.hex_upper));
             let lw = ui.measure(&ll, FontKind::Sans, 13.0) + 16.0;
             if ui.clickable("status_length", Rect::new(sx, sy + 2.0, lw, status_h - 4.0)) {
                 self.actions.push(Action::SelectBlock);
@@ -3359,6 +3753,8 @@ impl App {
         if self.dialog.is_some() {
             self.draw_dialog(&mut ui, win);
         }
+        // right-click context menus above everything but combos
+        self.draw_ctx_menu(&mut ui, w, h);
 
         // combo dropdowns above everything (registered by combo()
         // calls this frame; selection routed by combo id)
@@ -3374,25 +3770,92 @@ impl App {
                 ui.close_menus();
                 ui.close_combo();
                 ui.st.focus = None;
-                if self.dialog.is_none() && !ui.st.blocked(px, py) && editor_rect.contains(px, py) {
+                if ctx_was_open {
+                    // Any left press dismisses the context menu and
+                    // is suppressed for caret placement.
+                    self.ctx_menu = None;
+                    self.dirty = true;
+                } else if self.dialog.is_none() && !ui.st.blocked(px, py) && editor_rect.contains(px, py) {
                     if let Some((byte, slot, col)) = self.tabs[self.active].caret_at(px, py) {
-                        let ed = &mut self.tabs[self.active];
-                        ed.text_col = col == Column::Text;
-                        if self.shift_down {
-                            if ed.anchor.is_none() {
-                                ed.anchor = Some(ed.caret_g());
-                            }
+                        let is_double = self.last_click.is_some_and(|(t, (lx, ly))| {
+                            t.elapsed() < Duration::from_millis(400)
+                                && (px - lx).abs() < 8.0
+                                && (py - ly).abs() < 8.0
+                        });
+                        self.last_click = Some((Instant::now(), (px, py)));
+                        if is_double && col == Column::Text {
+                            self.word_select_at(byte);
                         } else {
-                            ed.anchor = None;
+                            let press_g = byte * 2 + slot as u64;
+                            let ed = &mut self.tabs[self.active];
+                            ed.text_col = col == Column::Text;
+                            if self.shift_down {
+                                if ed.anchor.is_none() {
+                                    ed.anchor = Some(ed.caret_g());
+                                }
+                                self.drag_anchor_g = ed.anchor.unwrap();
+                            } else {
+                                ed.anchor = None;
+                                self.drag_anchor_g = press_g;
+                            }
+                            ed.caret = byte;
+                            ed.slot = slot;
+                            if ed.anchor == Some(ed.caret_g()) {
+                                ed.anchor = None;
+                            }
+                            self.dragging = true;
+                            ed.ensure_visible();
+                            self.dirty = true;
                         }
-                        ed.caret = byte;
-                        ed.slot = slot;
-                        if ed.anchor == Some(ed.caret_g()) {
-                            ed.anchor = None;
-                        }
-                        ed.ensure_visible();
-                        self.dirty = true;
                     }
+                }
+            }
+        }
+        // Editor drag: while the left button is held after an
+        // editor press, the caret follows the pointer slot and
+        // the selection extends from the drag anchor.
+        if self.dragging && self.left_down && self.dialog.is_none() && self.ctx_menu.is_none() {
+            let (px, py) = ui.st.pointer;
+            if editor_rect.contains(px, py) {
+                if let Some((byte, slot, col)) = self.tabs[self.active].caret_at(px, py) {
+                    let ed = &mut self.tabs[self.active];
+                    if ed.anchor.is_none() {
+                        ed.anchor = Some(self.drag_anchor_g);
+                    }
+                    ed.text_col = col == Column::Text;
+                    ed.caret = byte;
+                    ed.slot = slot;
+                    if ed.anchor == Some(ed.caret_g()) {
+                        ed.anchor = None;
+                    }
+                    ed.ensure_visible();
+                    self.dirty = true;
+                }
+            }
+        }
+        // Right-button press opens context menus (editor/inspector).
+        if let Some((px, py)) = ui.st.right_press {
+            if self.dialog.is_none() {
+                if self.settings.show_inspector && self.inspector_rect.contains(px, py) {
+                    ui.close_menus();
+                    self.open_inspector_ctx(px, py);
+                } else if editor_rect.contains(px, py) {
+                    match self.tabs[self.active].caret_at(px, py) {
+                        Some((byte, _, _)) => {
+                            let inside = self
+                                .tabs[self.active]
+                                .selection_bytes()
+                                .is_some_and(|(s, e)| byte >= s && byte < e);
+                            ui.close_menus();
+                            ui.close_combo();
+                            self.open_editor_ctx(px, py, inside);
+                        }
+                        None => {
+                            self.ctx_menu = None;
+                        }
+                    }
+                } else {
+                    self.ctx_menu = None;
                 }
             }
         }
@@ -4923,13 +5386,24 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
             }
             wl_pointer::Event::Button { serial, button, state: btn_state, .. } => {
                 state.serial = serial;
-                if button == 0x110 {
-                    let (x, y) = state.ui.pointer;
-                    match btn_state {
-                        WEnum::Value(wl_pointer::ButtonState::Pressed) => state.ui.on_press(x, y),
-                        WEnum::Value(wl_pointer::ButtonState::Released) => state.ui.on_release(x, y),
-                        _ => {}
+                let (x, y) = state.ui.pointer;
+                match btn_state {
+                    WEnum::Value(wl_pointer::ButtonState::Pressed) => {
+                        if button == 0x110 {
+                            state.ui.on_press(x, y);
+                            state.left_down = true;
+                        } else if button == 0x111 {
+                            state.ui.on_right_press(x, y);
+                        }
                     }
+                    WEnum::Value(wl_pointer::ButtonState::Released) => {
+                        if button == 0x110 {
+                            state.ui.on_release(x, y);
+                            state.left_down = false;
+                            state.dragging = false;
+                        }
+                    }
+                    _ => {}
                 }
             }
             wl_pointer::Event::AxisDiscrete { axis, discrete } => {
@@ -5158,6 +5632,11 @@ fn main() {
         blink_visible: true,
         blink_last: Instant::now(),
         blink_sig: (usize::MAX, 0, false, None),
+        left_down: false,
+        dragging: false,
+        drag_anchor_g: 0,
+        last_click: None,
+        ctx_menu: None,
     };
     state.qh_stored = Some(qh.clone());
     state.conn_stored = Some(conn.clone());
