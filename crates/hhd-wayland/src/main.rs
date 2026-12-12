@@ -1574,6 +1574,13 @@ impl Editor {
     }
 }
 
+fn draw_focus_outline(ctx: &cairo::Context, r: Rect, color: (f64, f64, f64)) {
+    ctx.set_source_rgb(color.0, color.1, color.2);
+    ctx.set_line_width(2.0);
+    ctx.rectangle(r.x + 1.0, r.y + 1.0, (r.w - 2.0).max(0.0), (r.h - 2.0).max(0.0));
+    let _ = ctx.stroke();
+}
+
 fn draw_str(
     ctx: &cairo::Context,
     x: f64,
@@ -1772,6 +1779,12 @@ enum Dialog {
     Warning {
         text: String,
     },
+    Info {
+        text: String,
+    },
+    BytesPerRow {
+        input: String,
+    },
     Statistics {
         scroll: f64,
     },
@@ -1850,6 +1863,11 @@ enum Dialog {
     },
 }
 
+const DISK_RAM_TEXT: &str = "Disk and RAM editors are not part of this frontend (out of scope, like the egui frontend). File editing is fully supported.";
+const TILE_TEXT: &str = "Tiling document windows is not supported by this frontend yet (tabs are used instead).";
+const HELP_UPDATES_TEXT: &str = "HHD is a clean-room reimplementation and does not check for updates online.";
+const HELP_DONATE_TEXT: &str = "HHD is a free clean-room clone built for study. No donation endpoint is configured for this frontend.";
+
 #[derive(Clone)]
 enum Action {
     New,
@@ -1898,6 +1916,8 @@ enum Action {
     Options,
     OptionsInspectorPage,
     About,
+    Info(&'static str),
+    BytesPerRowOpen,
     SwitchTab(usize),
     Refresh,
     ToggleInsertMode,
@@ -1987,6 +2007,13 @@ struct CtxMenu {
     highlight: Option<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ToolFocus {
+    Editor,
+    Inspector,
+    Results,
+}
+
 struct App {
     running: bool,
     tabs: Vec<Editor>,
@@ -2055,6 +2082,8 @@ struct App {
     status_msg: Option<String>,
     editor_rect: Rect,
     inspector_rect: Rect,
+    results_rect: Rect,
+    tool_focus: ToolFocus,
     dialog_rect: Option<Rect>,
     pending_clipboard: Option<Action>,
     qh_stored: Option<QueueHandle<App>>,
@@ -3701,6 +3730,14 @@ impl App {
             Action::About => {
                 self.dialog = Some(Dialog::About);
             }
+            Action::Info(text) => {
+                self.dialog = Some(Dialog::Info { text: text.to_string() });
+            }
+            Action::BytesPerRowOpen => {
+                self.dialog = Some(Dialog::BytesPerRow {
+                    input: self.settings.bytes_per_row.to_string(),
+                });
+            }
             Action::Refresh => {
                 // F5 (HxD Refresh): reload from disk if unmodified,
                 // preserving the caret (mirrors the egui frontend).
@@ -3802,6 +3839,27 @@ impl App {
                 self.dirty = true;
             }
         }
+    }
+
+    /// Alt+F7 / Shift+Alt+F7: cycle keyboard focus between the
+    /// visible tool panes (Win32 cycle_tool_window).
+    fn cycle_tool_window(&mut self, forward: bool) {
+        let mut order = vec![ToolFocus::Editor];
+        if self.settings.show_inspector {
+            order.push(ToolFocus::Inspector);
+        }
+        if self.search_dock_open {
+            order.push(ToolFocus::Results);
+        }
+        let idx = order.iter().position(|&f| f == self.tool_focus).unwrap_or(0);
+        let len = order.len();
+        self.tool_focus = if forward {
+            order[(idx + 1) % len]
+        } else if idx == 0 {
+            order[len - 1]
+        } else {
+            order[idx - 1]
+        };
     }
 
     // ---- keyboard ----
@@ -3992,6 +4050,11 @@ impl App {
             }
             return;
         }
+        if alt && sym == KEY_F7 {
+            self.cycle_tool_window(!shift);
+            self.dirty = true;
+            return;
+        }
         if alt && sym == KEY_Insert {
             let v = fmt_offset_case(
                 self.editor().caret,
@@ -3999,6 +4062,67 @@ impl App {
                 self.settings.hex_upper,
             );
             self.set_clipboard(qh, v);
+            return;
+        }
+        // Tool-window focus: arrows drive the inspector/results
+        // selection instead of the editor caret (Esc returns).
+        if !ctrl && !alt && self.tool_focus != ToolFocus::Editor {
+            match self.tool_focus {
+                ToolFocus::Inspector => {
+                    let ed = &self.tabs[self.active];
+                    let caret = ed.caret.min(ed.len());
+                    let rows = apply_inspector_prefs(
+                        inspect(&ed.doc, caret, self.inspector.endian, self.inspector.hex_basis),
+                        &self.settings,
+                    )
+                    .len();
+                    if rows > 0 {
+                        let cur = self.inspector.selected.unwrap_or(0).min(rows - 1);
+                        let next = match sym {
+                            s if s == KEY_Up => cur.saturating_sub(1),
+                            s if s == KEY_Down => (cur + 1).min(rows - 1),
+                            s if s == KEY_Prior => cur.saturating_sub(10),
+                            s if s == KEY_Next => (cur + 10).min(rows - 1),
+                            s if s == KEY_Home => 0,
+                            s if s == KEY_End => rows - 1,
+                            _ => cur,
+                        };
+                        self.inspector.selected = Some(next);
+                    }
+                }
+                ToolFocus::Results => {
+                    if self.search_dock_tab == 1 && !self.search_results.is_empty() {
+                        let rows = self.search_results.len();
+                        let cur = self.search_selected_row.unwrap_or(0).min(rows - 1);
+                        match sym {
+                            s if s == KEY_Up => {
+                                self.search_selected_row = Some(cur.saturating_sub(1))
+                            }
+                            s if s == KEY_Down => {
+                                self.search_selected_row = Some((cur + 1).min(rows - 1))
+                            }
+                            s if s == KEY_Prior => {
+                                self.search_selected_row = Some(cur.saturating_sub(10))
+                            }
+                            s if s == KEY_Next => {
+                                self.search_selected_row = Some((cur + 10).min(rows - 1))
+                            }
+                            s if s == KEY_Home => self.search_selected_row = Some(0),
+                            s if s == KEY_End => self.search_selected_row = Some(rows - 1),
+                            s if s == KEY_Return || s == KEY_KP_Enter => {
+                                let (off, len) = self.search_results[cur];
+                                self.actions.push(Action::SearchHitJump(off, len));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                ToolFocus::Editor => {}
+            }
+            if sym == KEY_Escape {
+                self.tool_focus = ToolFocus::Editor;
+            }
+            self.dirty = true;
             return;
         }
         match sym {
@@ -4852,8 +4976,16 @@ impl App {
     }
 
     fn build_menus(&self) -> Vec<MenuDef> {
+        // Structure, labels, order and shortcut texts mirror the
+        // Win32 canon menu (hhd-win32 build_menu + popup updates).
         let ed = self.editor();
         let can_undo = ed.doc.can_undo();
+        let has_sel = ed.selection_bytes().is_some();
+        let slot0 = ed.slot == 0;
+        let clip_text = !self.clipboard_text.is_empty()
+            || self.data_offer.as_ref().is_some_and(|(_, mimes, _)| {
+                mimes.iter().any(|m| m.starts_with("text/plain"))
+            });
         let cs = self.settings.charset;
         let mut recent_items = Vec::new();
         if self.settings.recent_files.is_empty() {
@@ -4870,10 +5002,11 @@ impl App {
         let window_items: Vec<MenuItem> = self
             .tabs
             .iter()
-            .map(|t| {
-                let mut it = MenuItem::action(&t.title(), "");
+            .enumerate()
+            .map(|(i, t)| {
+                let mut it = MenuItem::action(&format!("{}. {}", i + 1, t.title()), "");
                 if let MenuItem::Action { check, .. } = &mut it {
-                    *check = Some(std::ptr::eq(t, &self.tabs[self.active]));
+                    *check = Some(i == self.active);
                 }
                 it
             })
@@ -4884,14 +5017,14 @@ impl App {
                 items: vec![
                     MenuItem::action("New", "Ctrl+N"),
                     MenuItem::action("Open...", "Ctrl+O"),
-                    MenuItem::action("Close", "Ctrl+W"),
+                    MenuItem::action("Close", "Ctrl+F4"),
                     MenuItem::action("Save", "Ctrl+S"),
                     MenuItem::action("Save as...", "Ctrl+Shift+S"),
                     MenuItem::sep(),
                     MenuItem::action("Save all", ""),
                     MenuItem::action("Close all", ""),
                     MenuItem::sep(),
-                    MenuItem::action_enabled("Save selection...", "", true),
+                    MenuItem::action_enabled("Save selection...", "", has_sel),
                     MenuItem::sep(),
                     MenuItem::sub("Import", vec![
                         MenuItem::action("Motorola S-Record...", ""),
@@ -4908,18 +5041,18 @@ impl App {
                     MenuItem::sep(),
                     MenuItem::sub("Recent files", recent_items),
                     MenuItem::sep(),
-                    MenuItem::action("Exit", "Ctrl+Q"),
+                    MenuItem::action("Exit", ""),
                 ],
             },
             MenuDef {
                 label: "Edit",
                 items: vec![
                     MenuItem::action_enabled("Undo", "Ctrl+Z", can_undo),
-                    MenuItem::action("Cut", "Ctrl+X"),
-                    MenuItem::action("Copy", "Ctrl+C"),
-                    MenuItem::action_enabled("Paste insert", "Ctrl+V", true),
-                    MenuItem::action_enabled("Paste write", "Ctrl+B", true),
-                    MenuItem::action("Delete", "Del"),
+                    MenuItem::action_enabled("Cut", "Ctrl+X", has_sel),
+                    MenuItem::action_enabled("Copy", "Ctrl+C", has_sel),
+                    MenuItem::action_enabled("Paste insert", "Ctrl+V", clip_text),
+                    MenuItem::action_enabled("Paste write", "Ctrl+B", clip_text),
+                    MenuItem::action_enabled("Delete", "Del", has_sel || slot0),
                     MenuItem::sep(),
                     MenuItem::sub("Copy as", {
                         use hhd_core::copyas::CopyAsFormat as F;
@@ -4946,7 +5079,7 @@ impl App {
                         v
                     }),
                     MenuItem::action("Insert bytes...", ""),
-                    MenuItem::action("Fill selection...", ""),
+                    MenuItem::action_enabled("Fill selection...", "", has_sel),
                     MenuItem::sep(),
                     MenuItem::action("Select block...", "Ctrl+E"),
                     MenuItem::action("Select all", "Ctrl+A"),
@@ -4956,27 +5089,21 @@ impl App {
             MenuDef {
                 label: "Search",
                 items: vec![
-                    MenuItem::action("Find...", "Ctrl+F"),
-                    MenuItem::action("Replace...", "Ctrl+H"),
+                    MenuItem::action("Find", "Ctrl+F"),
+                    MenuItem::action("Replace...", "Ctrl+R"),
                     MenuItem::sep(),
-                    MenuItem::action("Find next", "F3"),
-                    MenuItem::action("Find previous", "Shift+F3"),
+                    MenuItem::action("Find again", "F3"),
+                    MenuItem::action("Find again (reversed)", "Shift+F3"),
                     MenuItem::sep(),
-                    MenuItem::action("Go to offset...", "Ctrl+G"),
+                    MenuItem::action("Go to...", "Ctrl+G"),
                 ],
             },
             MenuDef {
                 label: "View",
                 items: vec![
-                    MenuItem::check("Data inspector", self.settings.show_inspector),
                     MenuItem::check("Adapt to window width", self.settings.adapt_width),
+                    MenuItem::action("Bytes per row...", ""),
                     MenuItem::sep(),
-                    MenuItem::sub("Bytes per row", {
-                        [8usize, 16, 32, 48, 64, 128]
-                            .iter()
-                            .map(|&v| MenuItem::radio(&v.to_string(), self.settings.bytes_per_row == v))
-                            .collect()
-                    }),
                     MenuItem::sub("Text encoding", {
                         TextCharset::ALL
                             .iter()
@@ -5000,44 +5127,70 @@ impl App {
                             .collect()
                     }),
                     MenuItem::sep(),
+                    MenuItem::check_sc("Data inspector", "Ctrl+Alt+D", self.settings.show_inspector),
+                    MenuItem::check_sc("Checksums", "Ctrl+Alt+C", self.search_dock_open && self.search_dock_tab == 0),
+                    MenuItem::check_sc("Search results", "Ctrl+Alt+S", self.search_dock_open && self.search_dock_tab == 1),
+                    MenuItem::sep(),
+                    MenuItem::action("Next tool window", "Alt+F7"),
+                    MenuItem::action("Prev tool window", "Shift+Alt+F7"),
+                    MenuItem::sep(),
                     MenuItem::action("Refresh", "F5"),
-                    MenuItem::check("Checksums", self.search_dock_open && self.search_dock_tab == 0),
-                    MenuItem::check("Search results", self.search_dock_open && self.search_dock_tab == 1),
                 ],
             },
             MenuDef {
                 label: "Analysis",
                 items: vec![
-                    MenuItem::action("Checksums...", "Ctrl+Alt+C"),
-                    MenuItem::action("Statistics...", ""),
-                    MenuItem::action("Data comparison...", "Ctrl+K"),
-                    MenuItem::action_enabled("End compare", "", self.compare.is_some()),
+                    MenuItem::action("Statistics", ""),
+                    MenuItem::action("Checksums...", ""),
+                    MenuItem::sub("Data comparison", vec![
+                        MenuItem::action("Compare two files...", ""),
+                        MenuItem::action_enabled("End data comparison", "", self.compare.is_some()),
+                    ]),
                 ],
             },
             MenuDef {
                 label: "Tools",
-                items: vec![MenuItem::sub("File tools", vec![
-                    MenuItem::action("Concatenate...", ""),
-                    MenuItem::action("Split...", ""),
+                items: vec![
+                    MenuItem::action("Open main memory...", "Shift+Ctrl+M"),
+                    MenuItem::action("Open disk...", "Shift+Ctrl+D"),
+                    MenuItem::action("Open disk image...", "Shift+Ctrl+I"),
                     MenuItem::sep(),
-                    MenuItem::action("Wipe securely (Shredder)...", ""),
-                ])],
-            },
-            MenuDef {
-                label: "Extras",
-                items: vec![MenuItem::action("Options...", "Ctrl+Alt+O")],
+                    MenuItem::sub("File tools", vec![
+                        MenuItem::action("Concatenate...", ""),
+                        MenuItem::action("Split...", ""),
+                        MenuItem::sep(),
+                        MenuItem::action("Wipe securely (Shredder)...", ""),
+                    ]),
+                    MenuItem::sep(),
+                    MenuItem::action("Options...", "Ctrl+Alt+O"),
+                ],
             },
             MenuDef {
                 label: "Window",
-                items: window_items,
+                items: {
+                    let mut v = vec![
+                        MenuItem::action("Tile vertically", ""),
+                        MenuItem::action("Tile horizontally", ""),
+                        MenuItem::action("Cascade", ""),
+                        MenuItem::sep(),
+                        MenuItem::action("Activate document window", ""),
+                        MenuItem::sep(),
+                    ];
+                    v.extend(window_items);
+                    v
+                },
             },
             MenuDef {
                 label: "Help",
-                items: vec![MenuItem::action("About HHD", "")],
+                items: vec![
+                    MenuItem::action("Find updates...", ""),
+                    MenuItem::action("Donate...", ""),
+                    MenuItem::sep(),
+                    MenuItem::action("About", ""),
+                ],
             },
         ]
     }
-
     fn map_menu_hit(&mut self, path: Vec<String>) {
         // Any menu selection closes the menu (HxD behaviour).
         self.ui.open_menu = None;
@@ -5066,12 +5219,14 @@ impl App {
                 self.toggle_results_pane(1, false);
                 return;
             }
-            ["View", "Bytes per row", v] => {
-                if let Ok(n) = v.parse::<usize>() {
-                    self.settings.bytes_per_row = n;
-                    save_settings(&self.settings);
-                    self.dirty = true;
-                }
+            ["View", "Next tool window"] => {
+                self.cycle_tool_window(true);
+                self.dirty = true;
+                return;
+            }
+            ["View", "Prev tool window"] => {
+                self.cycle_tool_window(false);
+                self.dirty = true;
                 return;
             }
             ["View", "Byte group size", v] => {
@@ -5172,25 +5327,36 @@ impl App {
                 };
                 Some(Action::CopyAs(fmt))
             }
-            ["Search", "Find..."] => Some(Action::FindOpen),
+            ["Search", "Find"] => Some(Action::FindOpen),
             ["Search", "Replace..."] => Some(Action::ReplaceOpen),
-            ["Search", "Find next"] => Some(Action::FindNext),
-            ["Search", "Find previous"] => Some(Action::FindPrev),
-            ["Search", "Go to offset..."] => Some(Action::Goto),
+            ["Search", "Find again"] => Some(Action::FindNext),
+            ["Search", "Find again (reversed)"] => Some(Action::FindPrev),
+            ["Search", "Go to..."] => Some(Action::Goto),
             ["View", "Refresh"] => Some(Action::Refresh),
+            ["View", "Bytes per row..."] => Some(Action::BytesPerRowOpen),
+            ["Analysis", "Statistics"] => Some(Action::Statistics),
             ["Analysis", "Checksums..."] => Some(Action::Checksums),
-            ["Analysis", "Statistics..."] => Some(Action::Statistics),
-            ["Analysis", "Data comparison..."] => Some(Action::CompareOpen),
-            ["Analysis", "End compare"] => Some(Action::EndCompare),
+            ["Analysis", "Data comparison", "Compare two files..."] => Some(Action::CompareOpen),
+            ["Analysis", "Data comparison", "End data comparison"] => Some(Action::EndCompare),
+            ["Tools", "Open main memory..."] => Some(Action::Info(DISK_RAM_TEXT)),
+            ["Tools", "Open disk..."] => Some(Action::Info(DISK_RAM_TEXT)),
+            ["Tools", "Open disk image..."] => Some(Action::Info(DISK_RAM_TEXT)),
             ["Tools", "File tools", "Concatenate..."] => Some(Action::ConcatOpen),
             ["Tools", "File tools", "Split..."] => Some(Action::SplitOpen),
             ["Tools", "File tools", "Wipe securely (Shredder)..."] => Some(Action::ShredderOpen),
-            ["Extras", "Options..."] => Some(Action::Options),
-            ["Help", "About HHD"] => Some(Action::About),
-            ["Window", title] => self
+            ["Tools", "Options..."] => Some(Action::Options),
+            ["Help", "Find updates..."] => Some(Action::Info(HELP_UPDATES_TEXT)),
+            ["Help", "Donate..."] => Some(Action::Info(HELP_DONATE_TEXT)),
+            ["Help", "About"] => Some(Action::About),
+            ["Window", "Tile vertically"] => Some(Action::Info(TILE_TEXT)),
+            ["Window", "Tile horizontally"] => Some(Action::Info(TILE_TEXT)),
+            ["Window", "Cascade"] => Some(Action::Info(TILE_TEXT)),
+            ["Window", "Activate document window"] => Some(Action::Info(DISK_RAM_TEXT)),
+            ["Window", label] => self
                 .tabs
                 .iter()
-                .position(|t| &t.title() == title)
+                .enumerate()
+                .position(|(i, t)| format!("{}. {}", i + 1, t.title()).as_str() == *label)
                 .map(Action::SwitchTab),
             _ => None,
         };
@@ -5356,9 +5522,22 @@ impl App {
         self.editor_rect = editor_rect;
         let opts = view_opts(&self.settings);
         {
+            // Tool focus follows pane visibility.
+            if !self.settings.show_inspector && self.tool_focus == ToolFocus::Inspector {
+                self.tool_focus = ToolFocus::Editor;
+            }
+            if !self.search_dock_open {
+                if self.tool_focus == ToolFocus::Results {
+                    self.tool_focus = ToolFocus::Editor;
+                }
+                self.results_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+            }
             // Caret is painted only while the editor owns the
-            // keyboard (no dialog, no focused text field).
-            let show_caret = self.dialog.is_none() && ui.st.focus.is_none();
+            // keyboard (no dialog, no focused text field, editor
+            // tool focus).
+            let show_caret = self.dialog.is_none()
+                && ui.st.focus.is_none()
+                && self.tool_focus == ToolFocus::Editor;
             let blink_on = self.blink_visible;
             let highlight = if self.settings.show_inspector {
                 self.inspector.selected.and_then(|sel| {
@@ -5427,6 +5606,9 @@ impl App {
             let ir = Rect::new(split_x + 3.0, main_y, insp_w - 3.0, main_h);
             self.inspector_rect = ir;
             self.draw_inspector(&mut ui, ir);
+            if self.tool_focus == ToolFocus::Inspector {
+                draw_focus_outline(ui.ctx, ir, ui.st.palette.accent);
+            }
         } else {
             self.inspector_rect = Rect::new(w, main_y, 0.0, 0.0);
         }
@@ -5442,7 +5624,11 @@ impl App {
                 self.dirty = true;
             }
             let dock = Rect::new(0.0, dy, w, dock_h);
+            self.results_rect = dock;
             self.draw_search_dock(&mut ui, dock);
+            if self.tool_focus == ToolFocus::Results {
+                draw_focus_outline(ui.ctx, dock, ui.st.palette.accent);
+            }
         }
 
         // status bar
@@ -6269,6 +6455,7 @@ impl App {
         let mut close: bool;
         let is_error_dialog = matches!(dialog, Dialog::Error { .. });
         let is_warning_dialog = matches!(dialog, Dialog::Warning { .. });
+        let is_info_dialog = matches!(dialog, Dialog::Info { .. });
         match &mut dialog {
             Dialog::Goto { input, base, relative, error } => {
                 if ui.st.focus.is_none() {
@@ -6666,9 +6853,15 @@ impl App {
                     close = true;
                 }
             }
-            Dialog::Error { text } | Dialog::Warning { text } => {
-                let title = if is_error_dialog { "HxD" } else { "Warning" };
-                let dh = if is_warning_dialog { 210.0 } else { 140.0 };
+            Dialog::Error { text } | Dialog::Warning { text } | Dialog::Info { text } => {
+                let title = if is_info_dialog {
+                    "HHD Hex Editor"
+                } else if is_error_dialog {
+                    "HxD"
+                } else {
+                    "Warning"
+                };
+                let dh = if is_warning_dialog || is_info_dialog { 210.0 } else { 140.0 };
                 let (content, x_clicked) = ui.dialog(win, title, 380.0, dh);
                 close = x_clicked;
                 let mut y = content.y;
@@ -6691,6 +6884,36 @@ impl App {
                     close = true;
                 }
                 if ui.take_key(ui::keys::ESCAPE) || ui.take_key(ui::keys::RETURN) {
+                    close = true;
+                }
+            }
+            Dialog::BytesPerRow { input } => {
+                if ui.st.focus.is_none() {
+                    ui.st.focus = Some("bpr_input".to_string());
+                }
+                let (content, x_clicked) = ui.dialog(win, "Bytes per row", 300.0, 160.0);
+                close = x_clicked;
+                let mut y = content.y;
+                ui.text(content.x, y + 3.0, "Bytes per row:", FontKind::Sans, 13.0, ui.st.palette.text);
+                y += 26.0;
+                let out = ui.text_field("bpr_input", Rect::new(content.x, y, 270.0, 24.0), input, true);
+                if matches!(out, FieldOutcome::Cancelled) {
+                    close = true;
+                }
+                y += 38.0;
+                let do_ok = ui.button("dlg_ok", Rect::new(content.x, y, 70.0, 26.0), "OK", true);
+                let cancel = ui.button("dlg_cancel", Rect::new(content.x + 78.0, y, 70.0, 26.0), "Cancel", true);
+                if cancel {
+                    close = true;
+                }
+                if do_ok || matches!(out, FieldOutcome::Submitted) {
+                    // Canon: out-of-range input is silently ignored.
+                    if let Ok(n) = input.trim().parse::<usize>() {
+                        if (1..=4096).contains(&n) {
+                            self.settings.bytes_per_row = n;
+                            save_settings(&self.settings);
+                        }
+                    }
                     close = true;
                 }
             }
@@ -8412,6 +8635,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                         if button == 0x110 {
                             state.ui.on_press(x, y);
                             state.left_down = true;
+                            if state.dialog.is_none() {
+                                if state.inspector_rect.contains(x, y) {
+                                    state.tool_focus = ToolFocus::Inspector;
+                                } else if state.results_rect.contains(x, y) {
+                                    state.tool_focus = ToolFocus::Results;
+                                } else if state.editor_rect.contains(x, y) {
+                                    state.tool_focus = ToolFocus::Editor;
+                                }
+                            }
                         } else if button == 0x111 {
                             state.ui.on_right_press(x, y);
                         }
@@ -8760,6 +8992,8 @@ fn main() {
         status_msg: None,
         editor_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
         inspector_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+        results_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+        tool_focus: ToolFocus::Editor,
         dialog_rect: None,
         pending_clipboard: None,
         qh_stored: None,

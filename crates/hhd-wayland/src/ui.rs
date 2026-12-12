@@ -266,6 +266,14 @@ impl MenuItem {
             check: Some(on),
         }
     }
+    pub fn check_sc(label: &str, shortcut: &'static str, on: bool) -> MenuItem {
+        MenuItem::Action {
+            label: label.to_string(),
+            shortcut,
+            enabled: true,
+            check: Some(on),
+        }
+    }
     pub fn radio(label: &str, on: bool) -> MenuItem {
         MenuItem::Action {
             label: label.to_string(),

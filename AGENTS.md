@@ -265,6 +265,8 @@ dialog with canon JSON keys, fmt_* paint wiring (fg/bg/bold/italic/
 underline), bottom Results pane with toggle semantics, caret blink,
 centred Go-to, drag selection, bookmarks, double-click word select,
 context menus, inspector inline editing, dual-pane comparison,
+canon menu bar (labels/shortcuts/order, stub items, Bytes-per-row
+dialog, Alt+F7 tool-window cycling),
 status-bar segment semantics (mode double-click toggles), CUPS
 printing, size/maximized restore, scrollbar + horizontal scrolling,
 text-field click-to-position + Ctrl+C/X/V, file drag-and-drop,
