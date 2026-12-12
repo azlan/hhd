@@ -41,21 +41,68 @@ impl Rect {
     }
 }
 
-// Theme (egui light defaults, HxD-ish).
-pub const C_WINDOW: Rgb = (0.945, 0.945, 0.945);
-pub const C_PANEL: Rgb = (0.98, 0.98, 0.98);
-pub const C_BUTTON: Rgb = (0.98, 0.98, 0.98);
-pub const C_BUTTON_HOVER: Rgb = (0.90, 0.93, 0.98);
-pub const C_BUTTON_DOWN: Rgb = (0.78, 0.85, 0.95);
-pub const C_BORDER: Rgb = (0.65, 0.65, 0.68);
-pub const C_BORDER_STRONG: Rgb = (0.45, 0.45, 0.5);
-pub const C_TEXT: Rgb = (0.05, 0.05, 0.05);
-pub const C_TEXT_DIM: Rgb = (0.45, 0.45, 0.48);
-pub const C_ACCENT: Rgb = (0.25, 0.55, 0.95);
-pub const C_SEL_BG: Rgb = (66.0 / 255.0, 140.0 / 255.0, 1.0);
-pub const C_WHITE: Rgb = (1.0, 1.0, 1.0);
-pub const C_FIELD_BG: Rgb = (1.0, 1.0, 1.0);
-pub const C_FIELD_DISABLED: Rgb = (0.92, 0.92, 0.92);
+// Theme palettes (light = egui defaults; dark selectable in
+// Options > General, like the Windows build's theme setting).
+#[derive(Clone, Copy, PartialEq)]
+pub struct Palette {
+    pub window: Rgb,
+    pub panel: Rgb,
+    pub button: Rgb,
+    pub button_hover: Rgb,
+    pub button_down: Rgb,
+    pub border: Rgb,
+    pub border_strong: Rgb,
+    pub text: Rgb,
+    pub text_dim: Rgb,
+    pub accent: Rgb,
+    pub sel_bg: Rgb,
+    pub surface: Rgb,
+    pub on_accent: Rgb,
+    pub field_bg: Rgb,
+    pub field_disabled: Rgb,
+}
+
+pub const PALETTE_LIGHT: Palette = Palette {
+    window: (0.945, 0.945, 0.945),
+    panel: (0.98, 0.98, 0.98),
+    button: (0.98, 0.98, 0.98),
+    button_hover: (0.90, 0.93, 0.98),
+    button_down: (0.78, 0.85, 0.95),
+    border: (0.65, 0.65, 0.68),
+    border_strong: (0.45, 0.45, 0.5),
+    text: (0.05, 0.05, 0.05),
+    text_dim: (0.45, 0.45, 0.48),
+    accent: (0.25, 0.55, 0.95),
+    sel_bg: (66.0 / 255.0, 140.0 / 255.0, 1.0),
+    surface: (1.0, 1.0, 1.0),
+    on_accent: (1.0, 1.0, 1.0),
+    field_bg: (1.0, 1.0, 1.0),
+    field_disabled: (0.92, 0.92, 0.92),
+};
+
+pub const PALETTE_DARK: Palette = Palette {
+    window: (0.16, 0.16, 0.18),
+    panel: (0.20, 0.20, 0.22),
+    button: (0.24, 0.24, 0.27),
+    button_hover: (0.32, 0.36, 0.44),
+    button_down: (0.30, 0.38, 0.55),
+    border: (0.35, 0.35, 0.38),
+    border_strong: (0.55, 0.55, 0.60),
+    text: (0.92, 0.92, 0.92),
+    text_dim: (0.62, 0.62, 0.62),
+    accent: (0.35, 0.60, 0.98),
+    sel_bg: (66.0 / 255.0, 140.0 / 255.0, 1.0),
+    surface: (0.25, 0.25, 0.28),
+    on_accent: (1.0, 1.0, 1.0),
+    field_bg: (0.14, 0.14, 0.16),
+    field_disabled: (0.20, 0.20, 0.22),
+};
+
+impl Default for Palette {
+    fn default() -> Self {
+        PALETTE_LIGHT
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum FontKind {
@@ -101,6 +148,11 @@ pub struct UiState {
     pub combo_overlay: Option<(String, Rect, Vec<String>, String)>,
     pub block_rects: Vec<Rect>,
     pub scroll_regions: Vec<(String, Rect)>,
+    pub palette: Palette,
+    /// Editor font family override (empty = "Monospace").
+    pub font_family: String,
+    /// Editor font size override (0 = per-widget default).
+    pub font_size: f64,
     fields: HashMap<String, FieldState>,
 }
 
@@ -247,16 +299,28 @@ impl<'a> Ui<'a> {
     // ---- drawing primitives ----
 
     fn set_font(&self, kind: FontKind, size: f64) {
-        self.ctx.set_font_size(size);
         match kind {
             FontKind::Sans => {
+                self.ctx.set_font_size(size);
                 self.ctx.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Normal)
             }
             FontKind::SansBold => {
+                self.ctx.set_font_size(size);
                 self.ctx.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold)
             }
             FontKind::Mono => {
-                self.ctx.select_font_face("Monospace", cairo::FontSlant::Normal, cairo::FontWeight::Normal)
+                let sz = if self.st.font_size > 0.0 {
+                    self.st.font_size
+                } else {
+                    size
+                };
+                self.ctx.set_font_size(sz);
+                let fam: &str = if self.st.font_family.is_empty() {
+                    "Monospace"
+                } else {
+                    &self.st.font_family
+                };
+                self.ctx.select_font_face(fam, cairo::FontSlant::Normal, cairo::FontWeight::Normal)
             }
         }
     }
@@ -362,17 +426,17 @@ impl<'a> Ui<'a> {
         let claimed = enabled && self.claim_press(id, r);
         let _ = claimed;
         let bg = if !enabled {
-            C_BUTTON
+            self.st.palette.button
         } else if pressed {
-            C_BUTTON_DOWN
+            self.st.palette.button_down
         } else if hovered {
-            C_BUTTON_HOVER
+            self.st.palette.button_hover
         } else {
-            C_BUTTON
+            self.st.palette.button
         };
         self.fill(r, bg);
-        self.stroke(r, C_BORDER, 1.0);
-        let fg = if enabled { C_TEXT } else { C_TEXT_DIM };
+        self.stroke(r, self.st.palette.border, 1.0);
+        let fg = if enabled { self.st.palette.text } else { self.st.palette.text_dim };
         let tw = self.measure(label, FontKind::Sans, 13.0);
         self.text(r.x + (r.w - tw) / 2.0, r.y + (r.h - 16.0) / 2.0, label, FontKind::Sans, 13.0, fg);
         if enabled && self.released_inside(id, r) {
@@ -386,8 +450,8 @@ impl<'a> Ui<'a> {
     pub fn checkbox(&mut self, id: &str, r: Rect, label: &str, value: &mut bool) -> bool {
         let claimed = self.claim_press(id, r);
         let box_r = Rect::new(r.x + 1.0, r.y + (r.h - 14.0) / 2.0, 14.0, 14.0);
-        self.fill(box_r, C_WHITE);
-        self.stroke(box_r, C_BORDER_STRONG, 1.0);
+        self.fill(box_r, self.st.palette.surface);
+        self.stroke(box_r, self.st.palette.border_strong, 1.0);
         if *value {
             self.ctx.set_source_rgb(0.1, 0.1, 0.1);
             self.ctx.set_line_width(1.6);
@@ -396,7 +460,7 @@ impl<'a> Ui<'a> {
             self.ctx.line_to(box_r.x + 11.0, box_r.y + 3.5);
             let _ = self.ctx.stroke();
         }
-        self.text(r.x + 20.0, r.y + (r.h - 16.0) / 2.0, label, FontKind::Sans, 13.0, C_TEXT);
+        self.text(r.x + 20.0, r.y + (r.h - 16.0) / 2.0, label, FontKind::Sans, 13.0, self.st.palette.text);
         let clicked = claimed && self.released_inside(id, r);
         if clicked {
             *value = !*value;
@@ -412,7 +476,7 @@ impl<'a> Ui<'a> {
         self.ctx.set_source_rgb(1.0, 1.0, 1.0);
         self.ctx.arc(c.0, c.1, 7.0, 0.0, std::f64::consts::TAU);
         let _ = self.ctx.fill();
-        self.ctx.set_source_rgb(C_BORDER_STRONG.0, C_BORDER_STRONG.1, C_BORDER_STRONG.2);
+        self.ctx.set_source_rgb(self.st.palette.border_strong.0, self.st.palette.border_strong.1, self.st.palette.border_strong.2);
         self.ctx.set_line_width(1.0);
         self.ctx.arc(c.0, c.1, 7.0, 0.0, std::f64::consts::TAU);
         let _ = self.ctx.stroke();
@@ -421,7 +485,7 @@ impl<'a> Ui<'a> {
             self.ctx.arc(c.0, c.1, 3.2, 0.0, std::f64::consts::TAU);
             let _ = self.ctx.fill();
         }
-        self.text(r.x + 20.0, r.y + (r.h - 16.0) / 2.0, label, FontKind::Sans, 13.0, C_TEXT);
+        self.text(r.x + 20.0, r.y + (r.h - 16.0) / 2.0, label, FontKind::Sans, 13.0, self.st.palette.text);
         let clicked = claimed && self.released_inside(id, r);
         if clicked {
             self.st.active = None;
@@ -444,9 +508,9 @@ impl<'a> Ui<'a> {
             }
         }
         let focused = enabled && self.st.focus.as_deref() == Some(id);
-        let bg = if enabled { C_FIELD_BG } else { C_FIELD_DISABLED };
+        let bg = if enabled { self.st.palette.field_bg } else { self.st.palette.field_disabled };
         self.fill(r, bg);
-        self.stroke(r, if focused { C_ACCENT } else { C_BORDER }, if focused { 1.6 } else { 1.0 });
+        self.stroke(r, if focused { self.st.palette.accent } else { self.st.palette.border }, if focused { 1.6 } else { 1.0 });
 
         let mut outcome = FieldOutcome::None;
         if focused {
@@ -593,13 +657,13 @@ impl<'a> Ui<'a> {
             if lo < hi {
                 let x0 = r.x + 5.0 + self.measure(&value[..lo], FontKind::Sans, 13.0) + dx;
                 let x1 = r.x + 5.0 + self.measure(&value[..hi], FontKind::Sans, 13.0) + dx;
-                self.fill(Rect::new(x0.max(r.x + 1.0), r.y + 2.0, (x1 - x0.max(r.x + 1.0)).max(0.0), r.h - 4.0), C_SEL_BG);
+                self.fill(Rect::new(x0.max(r.x + 1.0), r.y + 2.0, (x1 - x0.max(r.x + 1.0)).max(0.0), r.h - 4.0), self.st.palette.sel_bg);
             }
         }
         let _ = self.ctx.save();
         self.ctx.rectangle(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0);
         let _ = self.ctx.clip();
-        let fg = if enabled { C_TEXT } else { C_TEXT_DIM };
+        let fg = if enabled { self.st.palette.text } else { self.st.palette.text_dim };
         self.text(r.x + 5.0 + dx, r.y + (r.h - 16.0) / 2.0, value, FontKind::Sans, 13.0, fg);
         if focused {
             let cx = r.x + 5.0 + w_before + dx;
@@ -619,13 +683,13 @@ impl<'a> Ui<'a> {
     pub fn combo(&mut self, id: &str, r: Rect, current: &str, options: &[String]) {
         let _ = self.claim_press(id, r);
         let hovered = self.hovered(r);
-        self.fill(r, if hovered { C_BUTTON_HOVER } else { C_BUTTON });
-        self.stroke(r, C_BORDER, 1.0);
-        self.text(r.x + 6.0, r.y + (r.h - 16.0) / 2.0, current, FontKind::Sans, 13.0, C_TEXT);
+        self.fill(r, if hovered { self.st.palette.button_hover } else { self.st.palette.button });
+        self.stroke(r, self.st.palette.border, 1.0);
+        self.text(r.x + 6.0, r.y + (r.h - 16.0) / 2.0, current, FontKind::Sans, 13.0, self.st.palette.text);
         // drawn dropdown arrow (the ▾ glyph is missing in some fonts)
         let ax = r.right() - 14.0;
         let ay = r.y + r.h / 2.0;
-        self.ctx.set_source_rgb(C_TEXT_DIM.0, C_TEXT_DIM.1, C_TEXT_DIM.2);
+        self.ctx.set_source_rgb(self.st.palette.text_dim.0, self.st.palette.text_dim.1, self.st.palette.text_dim.2);
         self.ctx.move_to(ax - 4.0, ay - 2.5);
         self.ctx.line_to(ax + 4.0, ay - 2.5);
         self.ctx.line_to(ax, ay + 3.0);
@@ -658,8 +722,8 @@ impl<'a> Ui<'a> {
         let list_w = r.w.max(options.iter().map(|o| self.measure(o, FontKind::Sans, 13.0)).fold(0.0f64, f64::max) + 24.0);
         let list = Rect::new(r.x, r.bottom() + 1.0, list_w, item_h * options.len() as f64);
         self.block_press(list);
-        self.fill(list, C_PANEL);
-        self.stroke(list, C_BORDER_STRONG, 1.2);
+        self.fill(list, self.st.palette.panel);
+        self.stroke(list, self.st.palette.border_strong, 1.2);
         let saved_priority = self.st.claim_priority;
         self.st.claim_priority = true;
         let mut chosen = None;
@@ -667,9 +731,9 @@ impl<'a> Ui<'a> {
             let ir = Rect::new(list.x, list.y + i as f64 * item_h, list.w, item_h);
             let hov = self.hovered(ir);
             if hov {
-                self.fill(ir, C_SEL_BG);
+                self.fill(ir, self.st.palette.sel_bg);
             }
-            let fg = if hov { C_WHITE } else { C_TEXT };
+            let fg = if hov { self.st.palette.on_accent } else { self.st.palette.text };
             if *opt == current {
                 self.draw_check(ir.x + 5.0, ir.y + ir.h / 2.0, fg);
             }
@@ -691,8 +755,8 @@ impl<'a> Ui<'a> {
     /// toolbar/editor (menus are drawn after everything else).
     pub fn menu_bar(&mut self, x: f64, y: f64, w: f64, menus: &[MenuDef]) -> Option<MenuHit> {
         let bar_h = 26.0;
-        self.fill(Rect::new(x, y, w, bar_h), C_PANEL);
-        self.hline(x, x + w, y + bar_h - 0.5, C_BORDER);
+        self.fill(Rect::new(x, y, w, bar_h), self.st.palette.panel);
+        self.hline(x, x + w, y + bar_h - 0.5, self.st.palette.border);
         let hit: Option<MenuHit> = None;
         let mut cx = x + 4.0;
         let open_title = self.st.open_menu.clone();
@@ -701,14 +765,14 @@ impl<'a> Ui<'a> {
             let r = Rect::new(cx, y, tw, bar_h);
             let is_open = open_title.as_deref() == Some(menu.label);
             if is_open {
-                self.fill(r, C_BUTTON_HOVER);
+                self.fill(r, self.st.palette.button_hover);
             }
             // hover-switch while a menu is open
             if open_title.is_some() && !is_open && self.hovered(r) {
                 self.st.open_menu = Some(menu.label.to_string());
                 self.st.open_submenu = None;
             }
-            self.text(r.x + 8.0, y + (bar_h - 16.0) / 2.0 + 1.0, menu.label, FontKind::Sans, 13.0, C_TEXT);
+            self.text(r.x + 8.0, y + (bar_h - 16.0) / 2.0 + 1.0, menu.label, FontKind::Sans, 13.0, self.st.palette.text);
             if let Some((px, py)) = self.st.press {
                 if !self.st.press_claimed && r.contains(px, py) {
                     self.st.press_claimed = true;
@@ -768,29 +832,29 @@ impl<'a> Ui<'a> {
             .sum();
         let rect = Rect::new(x, y, width, height);
         self.block_press(rect);
-        self.fill(rect, C_WHITE);
-        self.stroke(rect, C_BORDER_STRONG, 1.2);
+        self.fill(rect, self.st.palette.surface);
+        self.stroke(rect, self.st.palette.border_strong, 1.2);
 
         let mut hit = None;
         let mut iy = y;
         for item in items {
             match item {
                 MenuItem::Separator => {
-                    self.hline(x + 8.0, x + width - 8.0, iy + 4.5, C_BORDER);
+                    self.hline(x + 8.0, x + width - 8.0, iy + 4.5, self.st.palette.border);
                     iy += 9.0;
                 }
                 MenuItem::Action { label, shortcut, enabled, check } => {
                     let r = Rect::new(x, iy, width, ITEM_H);
                     let hov = *enabled && self.hovered(r);
                     if hov {
-                        self.fill(r, C_SEL_BG);
+                        self.fill(r, self.st.palette.sel_bg);
                     }
                     let fg = if !enabled {
-                        C_TEXT_DIM
+                        self.st.palette.text_dim
                     } else if hov {
-                        C_WHITE
+                        self.st.palette.on_accent
                     } else {
-                        C_TEXT
+                        self.st.palette.text
                     };
                     if let Some(on) = check {
                         if *on {
@@ -823,9 +887,9 @@ impl<'a> Ui<'a> {
                         self.st.open_submenu = Some(id.clone());
                     }
                     if self.st.open_submenu.as_deref() == Some(id.as_str()) {
-                        self.fill(r, C_SEL_BG);
+                        self.fill(r, self.st.palette.sel_bg);
                     }
-                    let fg = if self.st.open_submenu.as_deref() == Some(id.as_str()) { C_WHITE } else { C_TEXT };
+                    let fg = if self.st.open_submenu.as_deref() == Some(id.as_str()) { self.st.palette.on_accent } else { self.st.palette.text };
                     self.text(x + 28.0, iy + (ITEM_H - 16.0) / 2.0, label, FontKind::Sans, 13.0, fg);
                     // submenu arrow (drawn; ▶ may be missing in some fonts)
                     let ax = x + width - 13.0;
@@ -905,14 +969,14 @@ impl<'a> Ui<'a> {
             w.min(win.w),
             h.min(win.h),
         );
-        self.fill(panel, C_PANEL);
-        self.stroke(panel, C_BORDER_STRONG, 1.4);
+        self.fill(panel, self.st.palette.panel);
+        self.stroke(panel, self.st.palette.border_strong, 1.4);
         let title_h = 28.0;
-        self.fill(Rect::new(panel.x, panel.y, panel.w, title_h), C_BUTTON_HOVER);
-        self.text(panel.x + 10.0, panel.y + (title_h - 16.0) / 2.0 + 1.0, title, FontKind::SansBold, 13.0, C_TEXT);
+        self.fill(Rect::new(panel.x, panel.y, panel.w, title_h), self.st.palette.button_hover);
+        self.text(panel.x + 10.0, panel.y + (title_h - 16.0) / 2.0 + 1.0, title, FontKind::SansBold, 13.0, self.st.palette.text);
         let close_r = Rect::new(panel.right() - 30.0, panel.y + 3.0, 24.0, 22.0);
         let closed = self.button("__dialog_close", close_r, "×", true);
-        self.hline(panel.x, panel.right(), panel.y + title_h, C_BORDER);
+        self.hline(panel.x, panel.right(), panel.y + title_h, self.st.palette.border);
         (panel.inset(12.0).with_top(panel.y + title_h + 10.0), closed)
     }
 }

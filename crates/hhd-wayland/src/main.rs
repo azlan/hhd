@@ -23,7 +23,7 @@ use hhd_core::encoding::{decode_char, encode_char, TextCharset};
 use hhd_core::filetools::WipePass;
 use hhd_core::inspector::{encode_value, inspect, Endian};
 use hhd_core::search::{find_all_from, parse_hex_dump, parse_hex_pattern};
-use ui::{FieldOutcome, FontKind, MenuDef, MenuItem, Rect, Rgb, Ui, UiState, C_WHITE};
+use ui::{FieldOutcome, FontKind, MenuDef, MenuItem, Rect, Rgb, Ui, UiState};
 use wayland_client::{
     delegate_noop,
     protocol::{
@@ -67,6 +67,30 @@ struct WSettings {
     recent_files: Vec<PathBuf>,
     export_intel_bpl: usize,
     export_srecord_bpl: usize,
+    create_backup: bool,
+    open_maximized: bool,
+    parallel_instances: bool,
+    config_mode: String,
+    theme: String,
+    font_family: String,
+    font_size: f32,
+    font_path: String,
+    fmt_offset_fg: [u8; 4],
+    fmt_data_fg: [u8; 4],
+    fmt_data_odd_fg: [u8; 4],
+    fmt_modified_fg: [u8; 4],
+    fmt_sel_bg: [u8; 4],
+    fmt_sel_fg: [u8; 4],
+    fmt_offset_bold: bool,
+    fmt_data_bold: bool,
+    fmt_data_odd_bold: bool,
+    fmt_modified_bold: bool,
+    inspector_hidden: Vec<String>,
+    inspector_order: Vec<String>,
+    inspector_renames: Vec<(String, String)>,
+    export_src_chars_mode: bool,
+    export_src_chars: usize,
+    export_src_bytes: usize,
 }
 
 impl Default for WSettings {
@@ -84,6 +108,30 @@ impl Default for WSettings {
             recent_files: Vec::new(),
             export_intel_bpl: 32,
             export_srecord_bpl: 32,
+            create_backup: true,
+            open_maximized: false,
+            parallel_instances: false,
+            config_mode: "preserve".to_string(),
+            theme: "default".to_string(),
+            font_family: String::new(),
+            font_size: 0.0,
+            font_path: String::new(),
+            fmt_offset_fg: [0, 0, 180, 255],
+            fmt_data_fg: [0, 0, 0, 255],
+            fmt_data_odd_fg: [128, 96, 96, 255],
+            fmt_modified_fg: [200, 0, 0, 255],
+            fmt_sel_bg: [66, 140, 255, 255],
+            fmt_sel_fg: [255, 255, 255, 255],
+            fmt_offset_bold: false,
+            fmt_data_bold: false,
+            fmt_data_odd_bold: false,
+            fmt_modified_bold: false,
+            inspector_hidden: Vec::new(),
+            inspector_order: Vec::new(),
+            inspector_renames: Vec::new(),
+            export_src_chars_mode: true,
+            export_src_chars: 80,
+            export_src_bytes: 16,
         }
     }
 }
@@ -168,6 +216,108 @@ fn load_settings() -> WSettings {
             s.export_srecord_bpl = n as usize;
         }
     }
+    if let Some(b) = get("create_backups").and_then(|x| x.as_bool()) {
+        s.create_backup = b;
+    }
+    if let Some(b) = get("open_maximized").and_then(|x| x.as_bool()) {
+        s.open_maximized = b;
+    }
+    if let Some(b) = get("parallel_instances").and_then(|x| x.as_bool()) {
+        s.parallel_instances = b;
+    }
+    if let Some(t) = get("config_mode").and_then(|x| x.as_str()) {
+        s.config_mode = t.to_string();
+    }
+    if let Some(t) = get("theme").and_then(|x| x.as_str()) {
+        s.theme = t.to_string();
+    }
+    if let Some(t) = get("font_family").and_then(|x| x.as_str()) {
+        s.font_family = t.to_string();
+    }
+    if let Some(f) = get("font_size").and_then(|x| x.as_f64()) {
+        if (0.0..=72.0).contains(&f) {
+            s.font_size = f as f32;
+        }
+    }
+    if let Some(t) = get("font_path").and_then(|x| x.as_str()) {
+        s.font_path = t.to_string();
+    }
+    let col = |k: &str, dst: &mut [u8; 4]| {
+        if let Some(arr) = get(k).and_then(|x| x.as_array()) {
+            if arr.len() == 4 {
+                for (i, v) in arr.iter().enumerate() {
+                    if let Some(n) = v.as_u64() {
+                        dst[i] = n.min(255) as u8;
+                    }
+                }
+            }
+        }
+    };
+    col("fmt_offset_fg", &mut s.fmt_offset_fg);
+    col("fmt_data_fg", &mut s.fmt_data_fg);
+    col("fmt_data_odd_fg", &mut s.fmt_data_odd_fg);
+    col("fmt_modified_fg", &mut s.fmt_modified_fg);
+    col("fmt_sel_bg", &mut s.fmt_sel_bg);
+    col("fmt_sel_fg", &mut s.fmt_sel_fg);
+    // Migration (mirrors the egui frontend): an all-black data+odd
+    // pair from an old config gets the mauve-brown odd default.
+    if s.fmt_data_fg == [0, 0, 0, 255] && s.fmt_data_odd_fg == [0, 0, 0, 255] {
+        s.fmt_data_odd_fg = [128, 96, 96, 255];
+    }
+    if let Some(b) = get("fmt_offset_bold").and_then(|x| x.as_bool()) {
+        s.fmt_offset_bold = b;
+    }
+    if let Some(b) = get("fmt_data_bold").and_then(|x| x.as_bool()) {
+        s.fmt_data_bold = b;
+    }
+    if let Some(b) = get("fmt_data_odd_bold").and_then(|x| x.as_bool()) {
+        s.fmt_data_odd_bold = b;
+    }
+    if let Some(b) = get("fmt_modified_bold").and_then(|x| x.as_bool()) {
+        s.fmt_modified_bold = b;
+    }
+    let strs = |k: &str, dst: &mut Vec<String>| {
+        if let Some(arr) = get(k).and_then(|x| x.as_array()) {
+            *dst = arr
+                .iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect();
+        }
+    };
+    strs("inspector_hidden", &mut s.inspector_hidden);
+    strs("inspector_order", &mut s.inspector_order);
+    if let Some(obj) = get("inspector_renames").and_then(|x| x.as_object()) {
+        s.inspector_renames = obj
+            .iter()
+            .filter_map(|(k, v)| v.as_str().map(|t| (k.clone(), t.to_string())))
+            .collect();
+    } else if let Some(arr) = get("inspector_renames").and_then(|x| x.as_array()) {
+        // Tolerate the [[label, name], ...] pair-array form.
+        s.inspector_renames = arr
+            .iter()
+            .filter_map(|p| {
+                let a = p.as_array()?;
+                if a.len() == 2 {
+                    Some((a[0].as_str()?.to_string(), a[1].as_str()?.to_string()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+    }
+    if let Some(b) = get("export_src_chars_mode").and_then(|x| x.as_bool()) {
+        s.export_src_chars_mode = b;
+    }
+    if let Some(n) = get("export_src_chars_per_line").and_then(|x| x.as_u64()) {
+        if (1..=100000).contains(&n) {
+            s.export_src_chars = n as usize;
+        }
+    }
+    if let Some(n) = get("export_src_bytes_per_line").and_then(|x| x.as_u64()) {
+        if (1..=4096).contains(&n) {
+            s.export_src_bytes = n as usize;
+        }
+    }
     s
 }
 
@@ -197,8 +347,63 @@ fn save_settings(s: &WSettings) {
         "recent_files": s.recent_files.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
         "export_intel_bytes_per_line": s.export_intel_bpl,
         "export_srecord_bytes_per_line": s.export_srecord_bpl,
+        "create_backups": s.create_backup,
+        "open_maximized": s.open_maximized,
+        "parallel_instances": s.parallel_instances,
+        "config_mode": s.config_mode,
+        "theme": s.theme,
+        "font_family": s.font_family,
+        "font_size": s.font_size,
+        "font_path": s.font_path,
+        "fmt_offset_fg": s.fmt_offset_fg,
+        "fmt_data_fg": s.fmt_data_fg,
+        "fmt_data_odd_fg": s.fmt_data_odd_fg,
+        "fmt_modified_fg": s.fmt_modified_fg,
+        "fmt_sel_bg": s.fmt_sel_bg,
+        "fmt_sel_fg": s.fmt_sel_fg,
+        "fmt_offset_bold": s.fmt_offset_bold,
+        "fmt_data_bold": s.fmt_data_bold,
+        "fmt_data_odd_bold": s.fmt_data_odd_bold,
+        "fmt_modified_bold": s.fmt_modified_bold,
+        "inspector_hidden": s.inspector_hidden,
+        "inspector_order": s.inspector_order,
+        "inspector_renames": s.inspector_renames.iter().cloned().collect::<std::collections::HashMap<_, _>>(),
+        "export_src_chars_mode": s.export_src_chars_mode,
+        "export_src_chars_per_line": s.export_src_chars,
+        "export_src_bytes_per_line": s.export_src_bytes,
     });
     let _ = std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap_or_default());
+}
+
+/// Apply Data-inspector preferences (hidden/order/renames are
+/// applied by callers for display; this handles hidden+order).
+fn apply_inspector_prefs(
+    rows: Vec<hhd_core::inspector::InspectorRow>,
+    s: &WSettings,
+) -> Vec<hhd_core::inspector::InspectorRow> {
+    let mut v: Vec<_> = rows
+        .into_iter()
+        .filter(|r| !s.inspector_hidden.iter().any(|h| h == &r.label))
+        .collect();
+    if !s.inspector_order.is_empty() {
+        let ord = &s.inspector_order;
+        v.sort_by_key(|r| {
+            ord.iter()
+                .position(|l| l == &r.label)
+                .unwrap_or(usize::MAX)
+        });
+    }
+    v
+}
+
+/// Bytes per line for C-array export (chars budget / 6, or the
+/// explicit byte count), mirroring the Windows build.
+fn src_bytes_per_line(chars_mode: bool, chars: usize, bytes: usize) -> usize {
+    if chars_mode {
+        (chars / 6).max(1)
+    } else {
+        bytes.max(1)
+    }
 }
 
 fn view_opts(s: &WSettings) -> ViewOpts {
@@ -211,6 +416,20 @@ fn view_opts(s: &WSettings) -> ViewOpts {
         offset_base: s.offset_base,
         hex_upper: s.hex_upper,
         charset: s.charset,
+        fmt: FmtColors {
+            offset: rgba(s.fmt_offset_fg),
+            data: rgba(s.fmt_data_fg),
+            odd: rgba(s.fmt_data_odd_fg),
+            modified: rgba(s.fmt_modified_fg),
+            sel_bg: rgba(s.fmt_sel_bg),
+            sel_fg: rgba(s.fmt_sel_fg),
+            offset_bold: s.fmt_offset_bold,
+            data_bold: s.fmt_data_bold,
+            odd_bold: s.fmt_data_odd_bold,
+            modified_bold: s.fmt_modified_bold,
+        },
+        font_size: if s.font_size > 0.0 { s.font_size as f64 } else { 14.0 },
+        font_family: s.font_family.clone(),
     }
 }
 
@@ -239,7 +458,7 @@ fn offset_width(len: Offset, base: OffsetBase) -> usize {
     fmt_offset(len, base).len().max(8)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ViewOpts {
     bpr: usize,
     adapt: bool,
@@ -249,6 +468,9 @@ struct ViewOpts {
     offset_base: OffsetBase,
     hex_upper: bool,
     charset: TextCharset,
+    fmt: FmtColors,
+    font_size: f64,
+    font_family: String,
 }
 
 // ------------------------------------------------------------------ editor
@@ -257,6 +479,24 @@ struct ViewOpts {
 enum Column {
     Hex,
     Text,
+}
+
+#[derive(Clone, Copy)]
+struct FmtColors {
+    offset: Rgb,
+    data: Rgb,
+    odd: Rgb,
+    modified: Rgb,
+    sel_bg: Rgb,
+    sel_fg: Rgb,
+    offset_bold: bool,
+    data_bold: bool,
+    odd_bold: bool,
+    modified_bold: bool,
+}
+
+fn rgba(c: [u8; 4]) -> Rgb {
+    (c[0] as f64 / 255.0, c[1] as f64 / 255.0, c[2] as f64 / 255.0)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -569,8 +809,13 @@ impl Editor {
         blink_on: bool,
         highlight: Option<(u64, u64)>,
     ) {
-        ctx.set_font_size(14.0);
-        ctx.select_font_face("Monospace", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+        let family: &str = if opts.font_family.is_empty() {
+            "Monospace"
+        } else {
+            &opts.font_family
+        };
+        ctx.set_font_size(opts.font_size);
+        ctx.select_font_face(family, cairo::FontSlant::Normal, cairo::FontWeight::Normal);
         let cw = ctx.text_extents("0").map(|e| e.x_advance()).unwrap_or(8.5);
         let font_h = ctx.font_extents().map(|e| e.height()).unwrap_or(17.0);
         let row_h = font_h * 1.35;
@@ -623,13 +868,13 @@ impl Editor {
 
         // header
         let hy = area.y + header_h * 0.72;
-        let cols: Rgb = (0.0, 0.0, 0.72);
+        let cols: Rgb = opts.fmt.offset;
         let base_letter = match opts.offset_base {
             OffsetBase::Hex => "h",
             OffsetBase::Decimal => "d",
             OffsetBase::Octal => "o",
         };
-        draw_str(ctx, area.x + pad, hy, &format!("Offset({base_letter})"), cols);
+        draw_str(ctx, area.x + pad, hy, &format!("Offset({base_letter})"), cols, opts.font_size, family, opts.fmt.offset_bold);
         if opts.show_hex {
             for i in 0..bpr {
                 let lbl = if opts.hex_upper {
@@ -637,11 +882,11 @@ impl Editor {
                 } else {
                     format!("{i:02x}")
                 };
-                draw_str(ctx, self.byte_hex_x(i), hy, &lbl, cols);
+                draw_str(ctx, self.byte_hex_x(i), hy, &lbl, cols, opts.font_size, family, opts.fmt.offset_bold);
             }
         }
         if opts.show_text {
-            draw_str(ctx, self.byte_text_x(0), hy, "Decoded text", cols);
+            draw_str(ctx, self.byte_text_x(0), hy, "Decoded text", cols, opts.font_size, family, opts.fmt.offset_bold);
         }
         ctx.set_source_rgb(0.75, 0.75, 0.75);
         ctx.set_line_width(1.0);
@@ -659,7 +904,7 @@ impl Editor {
             let y_top = area.y + header_h + r as f64 * row_h;
             let baseline = y_top + row_h * 0.78;
             let off_text = format!("{:0>width$}", fmt_offset_case(row_start, opts.offset_base, opts.hex_upper), width = digits);
-            draw_str(ctx, area.x + pad, baseline, &off_text, cols);
+            draw_str(ctx, area.x + pad, baseline, &off_text, cols, opts.font_size, family, opts.fmt.offset_bold);
             // Orange gutter marker on rows starting at a bookmark.
             if self.bookmarks.iter().any(|b| *b == Some(row_start)) {
                 ctx.set_source_rgb(1.0, 0.55, 0.0);
@@ -676,27 +921,35 @@ impl Editor {
                 let selected = sel.is_some_and(|(lo, hi)| g < hi && g + 2 > lo);
                 let bx = self.byte_hex_x(i as u64);
                 let tx = self.byte_text_x(i as u64);
+                // Selection fill: configured colours in the active
+                // column, fixed idle blue in the inactive column
+                // (HxD model). Bold is suppressed for selected
+                // bytes in the active column.
+                let idle_sel: Rgb = (190.0 / 255.0, 210.0 / 255.0, 240.0 / 255.0);
                 if selected {
-                    ctx.set_source_rgb(ui::C_SEL_BG.0, ui::C_SEL_BG.1, ui::C_SEL_BG.2);
                     if opts.show_hex {
+                        let c = if self.text_col { idle_sel } else { opts.fmt.sel_bg };
+                        ctx.set_source_rgb(c.0, c.1, c.2);
                         ctx.rectangle(bx - 1.0, y_top + 2.0, 2.0 * cw + 1.0, row_h - 4.0);
                         let _ = ctx.fill();
                     }
                     if opts.show_text {
+                        let c = if self.text_col { opts.fmt.sel_bg } else { idle_sel };
+                        ctx.set_source_rgb(c.0, c.1, c.2);
                         ctx.rectangle(tx - 1.0, y_top + 2.0, cw + 1.0, row_h - 4.0);
                         let _ = ctx.fill();
                     }
                 }
-                let col: Rgb = if selected {
-                    (1.0, 1.0, 1.0)
-                } else if info.undefined {
-                    (0.55, 0.55, 0.55)
-                } else if info.modified {
-                    (0.78, 0.0, 0.0)
-                } else if i % 2 == 1 {
-                    (128.0 / 255.0, 96.0 / 255.0, 96.0 / 255.0)
-                } else {
-                    (0.0, 0.0, 0.0)
+                let normal_col = |is_hex: bool| -> (Rgb, bool) {
+                    if info.modified {
+                        (opts.fmt.modified, opts.fmt.modified_bold)
+                    } else if info.undefined {
+                        ((140.0 / 255.0, 140.0 / 255.0, 140.0 / 255.0), opts.fmt.data_bold)
+                    } else if is_hex && i % 2 == 1 {
+                        (opts.fmt.odd, opts.fmt.odd_bold)
+                    } else {
+                        (opts.fmt.data, opts.fmt.data_bold)
+                    }
                 };
                 if opts.show_hex {
                     let hx = if opts.hex_upper {
@@ -704,12 +957,22 @@ impl Editor {
                     } else {
                         format!("{:02x}", info.value)
                     };
-                    draw_str(ctx, bx, baseline, &hx, col);
+                    let (col, bold) = if selected && !self.text_col {
+                        (opts.fmt.sel_fg, false)
+                    } else {
+                        normal_col(true)
+                    };
+                    draw_str(ctx, bx, baseline, &hx, col, opts.font_size, family, bold);
                 }
                 if opts.show_text {
                     let ch = decode_char(info.value, opts.charset);
                     let ch = if ch.is_control() { '.' } else { ch };
-                    draw_str(ctx, tx, baseline, &ch.to_string(), col);
+                    let (col, bold) = if selected && self.text_col {
+                        (opts.fmt.sel_fg, false)
+                    } else {
+                        normal_col(false)
+                    };
+                    draw_str(ctx, tx, baseline, &ch.to_string(), col, opts.font_size, family, bold);
                 }
             }
         }
@@ -779,12 +1042,26 @@ impl Editor {
     }
 }
 
-fn draw_str(ctx: &cairo::Context, x: f64, baseline: f64, s: &str, rgb: (f64, f64, f64)) {
-    ctx.set_font_size(14.0);
-    ctx.select_font_face("Monospace", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+fn draw_str(
+    ctx: &cairo::Context,
+    x: f64,
+    baseline: f64,
+    s: &str,
+    rgb: (f64, f64, f64),
+    size: f64,
+    family: &str,
+    bold: bool,
+) {
+    ctx.set_font_size(size);
+    ctx.select_font_face(family, cairo::FontSlant::Normal, cairo::FontWeight::Normal);
     ctx.set_source_rgb(rgb.0, rgb.1, rgb.2);
     ctx.move_to(x, baseline);
     let _ = ctx.show_text(s);
+    if bold {
+        // Simulated bold: double-strike offset by 0.6px (HxD model).
+        ctx.move_to(x + 0.6, baseline);
+        let _ = ctx.show_text(s);
+    }
 }
 
 // ---------------------------------------------------------------- actions
@@ -955,8 +1232,16 @@ enum Dialog {
     },
     Options {
         draft: WSettings,
+        page: usize,
+        scroll: f64,
         intel_bpl: String,
         srecord_bpl: String,
+        c_chars: String,
+        c_bytes: String,
+        font_size_text: String,
+        bpr_text: String,
+        fmt_texts: [String; 6],
+        renames: Vec<String>,
     },
     Find {
         state: FindState,
@@ -1059,6 +1344,7 @@ enum Action {
     ConcatOpen,
     ShredderOpen,
     Options,
+    OptionsInspectorPage,
     About,
     SwitchTab(usize),
     Refresh,
@@ -1233,6 +1519,9 @@ impl App {
         let xs = wm_base.get_xdg_surface(&surface, qh, ());
         let tl = xs.get_toplevel(qh, ());
         tl.set_app_id("hhd".to_string());
+        if self.settings.open_maximized {
+            tl.set_maximized();
+        }
         xs.set_window_geometry(0, 0, self.size.0 as i32, self.size.1 as i32);
         self.update_title(&tl);
         if let Some(mgr) = self.decoration_manager.as_ref() {
@@ -1338,10 +1627,21 @@ impl App {
         }
     }
 
+    fn maybe_backup(&self, path: &Path) {
+        if self.settings.create_backup && path.is_file() {
+            let mut bak = path.as_os_str().to_os_string();
+            bak.push(".bak");
+            let _ = std::fs::copy(path, PathBuf::from(bak));
+        }
+    }
+
     fn save_active(&mut self) {
         if self.tabs[self.active].doc.path().is_none() {
             self.save_active_as();
             return;
+        }
+        if let Some(p) = self.tabs[self.active].doc.path().map(|p| p.to_path_buf()) {
+            self.maybe_backup(&p);
         }
         let _ = self.tabs[self.active].doc.save();
         self.dirty = true;
@@ -1356,6 +1656,7 @@ impl App {
         else {
             return;
         };
+        self.maybe_backup(&path);
         if self.tabs[self.active].doc.save_as(&path).is_ok() {
             self.push_recent(&path);
         }
@@ -2184,6 +2485,55 @@ impl App {
 
     // ---- actions ----
 
+    fn open_options_dialog(&mut self, page: usize) {
+                let d = &self.settings;
+                let hexcol = |c: [u8; 4]| format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
+                // Canonical inspector labels (for the rename fields).
+                let labels: Vec<String> = inspect(
+                    &HexDocument::new_empty(),
+                    0,
+                    Endian::Little,
+                    false,
+                )
+                .iter()
+                .map(|r| r.label.clone())
+                .collect();
+                let renames: Vec<String> = labels
+                    .iter()
+                    .map(|l| {
+                        d.inspector_renames
+                            .iter()
+                            .find(|(k, _)| k == l)
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                self.dialog = Some(Dialog::Options {
+                    draft: d.clone(),
+                    page,
+                    scroll: 0.0,
+                    intel_bpl: d.export_intel_bpl.to_string(),
+                    srecord_bpl: d.export_srecord_bpl.to_string(),
+                    c_chars: d.export_src_chars.to_string(),
+                    c_bytes: d.export_src_bytes.to_string(),
+                    font_size_text: if d.font_size == 0.0 {
+                        "0".to_string()
+                    } else {
+                        format!("{}", d.font_size)
+                    },
+                    bpr_text: d.bytes_per_row.to_string(),
+                    fmt_texts: [
+                        hexcol(d.fmt_offset_fg),
+                        hexcol(d.fmt_data_fg),
+                        hexcol(d.fmt_data_odd_fg),
+                        hexcol(d.fmt_modified_fg),
+                        hexcol(d.fmt_sel_bg),
+                        hexcol(d.fmt_sel_fg),
+                    ],
+                    renames,
+                });
+    }
+
     fn apply_action(&mut self, action: Action, qh: &QueueHandle<Self>, conn: &Connection) {
         match action {
             Action::New => {
@@ -2211,6 +2561,14 @@ impl App {
             Action::Save => self.save_active(),
             Action::SaveAs => self.save_active_as(),
             Action::SaveAll => {
+                let paths: Vec<PathBuf> = self
+                    .tabs
+                    .iter()
+                    .filter_map(|t| t.doc.path().map(|p| p.to_path_buf()))
+                    .collect();
+                for p in &paths {
+                    self.maybe_backup(p);
+                }
                 for t in self.tabs.iter_mut() {
                     if t.doc.path().is_some() {
                         let _ = t.doc.save();
@@ -2330,7 +2688,11 @@ impl App {
                             .file_stem()
                             .map(|s| s.to_string_lossy().into_owned())
                             .unwrap_or_else(|| "data".into()),
-                        16,
+                        src_bytes_per_line(
+                            self.settings.export_src_chars_mode,
+                            self.settings.export_src_chars,
+                            self.settings.export_src_bytes,
+                        ),
                         &mut f,
                     ),
                 };
@@ -2581,13 +2943,8 @@ impl App {
                     }
                 }
             }
-            Action::Options => {
-                self.dialog = Some(Dialog::Options {
-                    draft: self.settings.clone(),
-                    intel_bpl: self.settings.export_intel_bpl.to_string(),
-                    srecord_bpl: self.settings.export_srecord_bpl.to_string(),
-                });
-            }
+            Action::Options => self.open_options_dialog(0),
+            Action::OptionsInspectorPage => self.open_options_dialog(3),
             Action::About => {
                 self.dialog = Some(Dialog::About);
             }
@@ -3448,7 +3805,7 @@ impl App {
             CtxAct::SelectBlock => Action::SelectBlock,
             CtxAct::SelectAll => Action::SelectAll,
             CtxAct::CopyOffset => Action::CopyOffset,
-            CtxAct::Options => Action::Options,
+            CtxAct::Options => Action::OptionsInspectorPage,
         };
         self.actions.push(a);
     }
@@ -3572,8 +3929,8 @@ impl App {
         let y = ctx.y.min((win_h - height - 4.0).max(0.0));
         let rect = Rect::new(x, y, width, height);
         ui.block_press(rect);
-        ui.fill(rect, C_WHITE);
-        ui.stroke(rect, ui::C_BORDER_STRONG, 1.2);
+        ui.fill(rect, ui.st.palette.surface);
+        ui.stroke(rect, ui.st.palette.border_strong, 1.2);
         let saved = ui.st.claim_priority;
         ui.st.claim_priority = true;
         let mut chosen: Option<CtxAct> = None;
@@ -3581,7 +3938,7 @@ impl App {
         for (idx, item) in ctx.items.iter().enumerate() {
             match item {
                 CtxItem::Sep => {
-                    ui.hline(x + 8.0, x + width - 8.0, iy + 4.5, ui::C_BORDER);
+                    ui.hline(x + 8.0, x + width - 8.0, iy + 4.5, ui.st.palette.border);
                     iy += 9.0;
                 }
                 CtxItem::Act {
@@ -3595,10 +3952,10 @@ impl App {
                         ctx.highlight = Some(idx);
                     }
                     if ctx.highlight == Some(idx) {
-                        ui.fill(r, ui::C_BUTTON_HOVER);
-                        ui.stroke(r, ui::C_ACCENT, 1.2);
+                        ui.fill(r, ui.st.palette.button_hover);
+                        ui.stroke(r, ui.st.palette.accent, 1.2);
                     }
-                    let fg = if *enabled { ui::C_TEXT } else { ui::C_TEXT_DIM };
+                    let fg = if *enabled { ui.st.palette.text } else { ui.st.palette.text_dim };
                     ui.text(x + 10.0, iy + (item_h - 16.0) / 2.0, label, FontKind::Sans, 13.0, fg);
                     if !shortcut.is_empty() {
                         let sw = ui.measure(shortcut, FontKind::Sans, 13.0);
@@ -3998,9 +4355,17 @@ impl App {
         // Take UiState out so widget drawing (holding &mut UiState
         // locally) never conflicts with &mut self editor access.
         let mut ui_state = std::mem::take(&mut self.ui);
+        // Theme + editor font settings (Windows-build Options).
+        ui_state.palette = if self.settings.theme == "dark" {
+            ui::PALETTE_DARK
+        } else {
+            ui::PALETTE_LIGHT
+        };
+        ui_state.font_family = self.settings.font_family.clone();
+        ui_state.font_size = self.settings.font_size as f64;
         let mut ui = Ui::new(ctx, &mut ui_state);
         ui.begin_frame();
-        ui.fill(win, ui::C_WINDOW);
+        ui.fill(win, ui.st.palette.window);
 
         let mut y = 0.0;
         if let Some(hit) = ui.menu_bar(0.0, y, w, &menus) {
@@ -4026,7 +4391,7 @@ impl App {
         if btn(&mut ui, &mut tx, y, "tb_undo", "Undo", can_undo) { self.actions.push(Action::Undo); }
         if btn(&mut ui, &mut tx, y, "tb_redo", "Redo", can_redo) { self.actions.push(Action::Redo); }
         tx += 6.0;
-        ui.text(tx, y + 8.0, "Bytes/row:", FontKind::Sans, 13.0, ui::C_TEXT);
+        ui.text(tx, y + 8.0, "Bytes/row:", FontKind::Sans, 13.0, ui.st.palette.text);
         tx += ui.measure("Bytes/row:", FontKind::Sans, 13.0) + 4.0;
         let bpr_opts: Vec<String> = [8usize, 16, 32, 48, 64, 128].iter().map(|v| v.to_string()).collect();
         ui.combo("tb_bpr", Rect::new(tx, y + 3.0, 52.0, 24.0), &self.settings.bytes_per_row.to_string(), &bpr_opts);
@@ -4051,13 +4416,13 @@ impl App {
             self.dirty = true;
         }
         y += tb_h;
-        ui.hline(0.0, w, y - 0.5, ui::C_BORDER);
+        ui.hline(0.0, w, y - 0.5, ui.st.palette.border);
 
         // recent files quick row
         if !self.settings.recent_files.is_empty() {
             let rh = 22.0;
             let mut rx = 6.0;
-            ui.text(rx, y + 3.0, "Recent:", FontKind::Sans, 13.0, ui::C_TEXT_DIM);
+            ui.text(rx, y + 3.0, "Recent:", FontKind::Sans, 13.0, ui.st.palette.text_dim);
             rx += ui.measure("Recent:", FontKind::Sans, 13.0) + 8.0;
             for (i, p) in self.settings.recent_files.clone().iter().enumerate() {
                 let name = p
@@ -4074,7 +4439,7 @@ impl App {
                 rx += tw + 4.0;
             }
             y += rh;
-            ui.hline(0.0, w, y - 0.5, ui::C_BORDER);
+            ui.hline(0.0, w, y - 0.5, ui.st.palette.border);
         }
 
         // tabs
@@ -4085,9 +4450,9 @@ impl App {
             let tw = (ui.measure(title, FontKind::Sans, 13.0) + 40.0).clamp(110.0, 230.0);
             let r = Rect::new(tx, y + 2.0, tw, tab_h - 2.0);
             let active_tab = i == self.active;
-            ui.fill(r, if active_tab { C_WHITE } else { ui::C_BUTTON });
-            ui.stroke(r, ui::C_BORDER, 1.0);
-            let fg = if active_tab { ui::C_TEXT } else { ui::C_TEXT_DIM };
+            ui.fill(r, if active_tab { ui.st.palette.surface } else { ui.st.palette.button });
+            ui.stroke(r, ui.st.palette.border, 1.0);
+            let fg = if active_tab { ui.st.palette.text } else { ui.st.palette.text_dim };
             // clip long titles
             let mut shown = title.clone();
             while ui.measure(&shown, FontKind::Sans, 13.0) > tw - 36.0 && shown.len() > 1 {
@@ -4109,7 +4474,7 @@ impl App {
             }
         }
         y += tab_h;
-        ui.hline(0.0, w, y - 0.5, ui::C_BORDER);
+        ui.hline(0.0, w, y - 0.5, ui.st.palette.border);
 
         // main split: editor | inspector
         let status_h = 26.0;
@@ -4133,11 +4498,14 @@ impl App {
                 self.inspector.selected.and_then(|sel| {
                     let ed = &self.tabs[self.active];
                     let caret = ed.caret.min(ed.len());
-                    let rows = inspect(
-                        &ed.doc,
-                        caret,
-                        self.inspector.endian,
-                        self.inspector.hex_basis,
+                    let rows = apply_inspector_prefs(
+                        inspect(
+                            &ed.doc,
+                            caret,
+                            self.inspector.endian,
+                            self.inspector.hex_basis,
+                        ),
+                        &self.settings,
                     );
                     rows.get(sel)
                         .filter(|r| r.byte_len > 1)
@@ -4171,9 +4539,9 @@ impl App {
                     self.tabs[tab].draw(ctx, rect, &opts, show_caret, blink_on, hl);
                 }
                 if cmp.vertical {
-                    ui.fill(Rect::new(ra.right() - 1.0, main_y, 2.0, main_h), ui::C_BORDER_STRONG);
+                    ui.fill(Rect::new(ra.right() - 1.0, main_y, 2.0, main_h), ui.st.palette.border_strong);
                 } else {
-                    ui.fill(Rect::new(0.0, ra.bottom() - 1.0, editor_w, 2.0), ui::C_BORDER_STRONG);
+                    ui.fill(Rect::new(0.0, ra.bottom() - 1.0, editor_w, 2.0), ui.st.palette.border_strong);
                 }
             } else {
                 self.compare_panes = None;
@@ -4184,7 +4552,7 @@ impl App {
         if self.settings.show_inspector {
             let split_x = editor_w;
             let sr = Rect::new(split_x - 3.0, main_y, 6.0, main_h);
-            ui.fill(sr, ui::C_BORDER);
+            ui.fill(sr, ui.st.palette.border);
             if let Some(nx) = ui.v_splitter("insp_splitter", sr) {
                 self.inspector.width = (w - nx).clamp(180.0, 650.0);
                 self.dirty = true;
@@ -4198,8 +4566,8 @@ impl App {
 
         // status bar
         let sy = h - status_h;
-        ui.fill(Rect::new(0.0, sy, w, status_h), ui::C_PANEL);
-        ui.hline(0.0, w, sy + 0.5, ui::C_BORDER);
+        ui.fill(Rect::new(0.0, sy, w, status_h), ui.st.palette.panel);
+        ui.hline(0.0, w, sy + 0.5, ui.st.palette.border);
         let ed = &self.tabs[self.active];
         let base_letter = match self.settings.offset_base {
             OffsetBase::Hex => "h",
@@ -4211,7 +4579,7 @@ impl App {
         if ui.clickable("status_offset", Rect::new(4.0, sy + 2.0, ow, status_h - 4.0)) {
             self.actions.push(Action::Goto);
         }
-        ui.text(8.0, sy + 5.0, &off_label, FontKind::Sans, 13.0, ui::C_TEXT);
+        ui.text(8.0, sy + 5.0, &off_label, FontKind::Sans, 13.0, ui.st.palette.text);
         let mut sx = 8.0 + ow + 10.0;
         if let Some((bs, be)) = ed.selection_bytes() {
             let bl = format!(
@@ -4223,18 +4591,18 @@ impl App {
             if ui.clickable("status_block", Rect::new(sx, sy + 2.0, bw2, status_h - 4.0)) {
                 self.actions.push(Action::SelectBlock);
             }
-            ui.text(sx + 4.0, sy + 5.0, &bl, FontKind::Sans, 13.0, ui::C_TEXT);
+            ui.text(sx + 4.0, sy + 5.0, &bl, FontKind::Sans, 13.0, ui.st.palette.text);
             sx += bw2;
             let ll = format!("Length({base_letter}): {}", fmt_offset_case(be - bs, self.settings.offset_base, self.settings.hex_upper));
             let lw = ui.measure(&ll, FontKind::Sans, 13.0) + 16.0;
             if ui.clickable("status_length", Rect::new(sx, sy + 2.0, lw, status_h - 4.0)) {
                 self.actions.push(Action::SelectBlock);
             }
-            ui.text(sx + 4.0, sy + 5.0, &ll, FontKind::Sans, 13.0, ui::C_TEXT);
+            ui.text(sx + 4.0, sy + 5.0, &ll, FontKind::Sans, 13.0, ui.st.palette.text);
             sx += lw + 6.0;
         }
         if ed.doc.is_modified() {
-            ui.text(sx + 4.0, sy + 5.0, "* Modified *", FontKind::Sans, 13.0, ui::C_TEXT);
+            ui.text(sx + 4.0, sy + 5.0, "* Modified *", FontKind::Sans, 13.0, ui.st.palette.text);
             sx += ui.measure("* Modified *", FontKind::Sans, 13.0) + 16.0;
         }
         if self.compare.is_some() {
@@ -4242,7 +4610,7 @@ impl App {
             if ui.clickable("status_endcompare", Rect::new(sx, sy + 2.0, ew, status_h - 4.0)) {
                 self.actions.push(Action::EndCompare);
             }
-            ui.text(sx + 4.0, sy + 5.0, "End compare", FontKind::Sans, 13.0, ui::C_TEXT);
+            ui.text(sx + 4.0, sy + 5.0, "End compare", FontKind::Sans, 13.0, ui.st.palette.text);
             sx += ew + 6.0;
         }
         // Insert/Overwrite toggle (HxD status-bar button)
@@ -4251,7 +4619,7 @@ impl App {
         if ui.clickable("status_mode", Rect::new(sx, sy + 2.0, mw, status_h - 4.0)) {
             self.actions.push(Action::ToggleInsertMode);
         }
-        ui.text(sx + 4.0, sy + 5.0, mode, FontKind::Sans, 13.0, ui::C_TEXT);
+        ui.text(sx + 4.0, sy + 5.0, mode, FontKind::Sans, 13.0, ui.st.palette.text);
         sx += mw + 6.0;
         let col = if ed.text_col { "Text" } else { "Hex" };
         let mut st = format!("{col} | {cs}", cs = self.settings.charset.label());
@@ -4268,7 +4636,7 @@ impl App {
             let vs = fmt_offset_case(v, OffsetBase::Hex, self.settings.hex_upper);
             st.push_str(&format!("    Bookmark {i}: 0x{vs}"));
         }
-        ui.text(sx + 4.0, sy + 5.0, &st, FontKind::Sans, 13.0, ui::C_TEXT_DIM);
+        ui.text(sx + 4.0, sy + 5.0, &st, FontKind::Sans, 13.0, ui.st.palette.text_dim);
 
         // open menu dropdown above everything except dialogs
         if let Some(hit) = ui.menu_dropdown(&menus, 26.0) {
@@ -4465,6 +4833,12 @@ impl App {
                 };
                 save_settings(&self.settings);
             }
+            "opt_theme" => {
+                if let Some(Dialog::Options { draft, .. }) = self.dialog.as_mut() {
+                    draft.theme = ["default", "light", "dark"][idx].to_string();
+                }
+                return;
+            }
             "opt_offbase" | "opt_bpr" | "opt_charset" | "opt_vis" | "opt_group" => {
                 if let Some(Dialog::Options { draft, .. }) = self.dialog.as_mut() {
                     match id.as_str() {
@@ -4542,6 +4916,7 @@ impl App {
             Some(Dialog::Checksums { scroll, .. })
             | Some(Dialog::Statistics { scroll, .. })
             | Some(Dialog::Concat { scroll, .. })
+            | Some(Dialog::Options { scroll, .. })
             | Some(Dialog::SearchResults { scroll, .. }) => {
                 *scroll = (*scroll - steps as f64 * 36.0).max(0.0);
                 self.dirty = true;
@@ -4624,7 +4999,7 @@ impl App {
     }
 
     fn draw_inspector(&mut self, ui: &mut Ui, rect: Rect) {
-        ui.fill(rect, ui::C_PANEL);
+        ui.fill(rect, ui.st.palette.panel);
         ui.register_scroll("inspector", rect);
         let ed = &self.tabs[self.active];
         let caret = ed.caret.min(ed.len());
@@ -4634,7 +5009,10 @@ impl App {
             self.inspector_texts.clear();
             self.inspector_last_caret = caret;
         }
-        let rows = inspect(&ed.doc, caret, self.inspector.endian, self.inspector.hex_basis);
+        let rows = apply_inspector_prefs(
+            inspect(&ed.doc, caret, self.inspector.endian, self.inspector.hex_basis),
+            &self.settings,
+        );
         if self
             .inspector
             .selected
@@ -4643,7 +5021,7 @@ impl App {
             self.inspector.selected = None;
         }
         let mut y = rect.y + 4.0;
-        ui.text(rect.x + 8.0, y, "Data inspector", FontKind::SansBold, 13.0, ui::C_TEXT);
+        ui.text(rect.x + 8.0, y, "Data inspector", FontKind::SansBold, 13.0, ui.st.palette.text);
         y += 22.0;
         // Array navigation: |<  <  >  >| by the selected row's step.
         let step: u64 = self
@@ -4666,11 +5044,11 @@ impl App {
             nx += 48.0;
         }
         y += 26.0;
-        ui.hline(rect.x, rect.right(), y - 4.0, ui::C_BORDER);
+        ui.hline(rect.x, rect.right(), y - 4.0, ui.st.palette.border);
         // Bottom controls (byte order + hex basis) like the
         // Windows build; the row list scrolls above them.
         let ctrl_y = rect.bottom() - 54.0;
-        ui.hline(rect.x, rect.right(), ctrl_y, ui::C_BORDER);
+        ui.hline(rect.x, rect.right(), ctrl_y, ui.st.palette.border);
         let le_r = Rect::new(rect.right() - 86.0, ctrl_y + 4.0, 40.0, 20.0);
         if ui.button("insp_le", le_r, "LE", true) {
             self.inspector.endian = Endian::Little;
@@ -4682,8 +5060,8 @@ impl App {
             self.dirty = true;
         }
         let cur = if self.inspector.endian == Endian::Little { le_r } else { be_r };
-        ui.fill(Rect::new(cur.x + 4.0, cur.bottom() - 4.0, cur.w - 8.0, 3.0), ui::C_ACCENT);
-        ui.text(rect.x + 8.0, ctrl_y + 6.0, "Byte order", FontKind::Sans, 12.0, ui::C_TEXT);
+        ui.fill(Rect::new(cur.x + 4.0, cur.bottom() - 4.0, cur.w - 8.0, 3.0), ui.st.palette.accent);
+        ui.text(rect.x + 8.0, ctrl_y + 6.0, "Byte order", FontKind::Sans, 12.0, ui.st.palette.text);
         let mut hex_on = self.inspector.hex_basis;
         if ui.checkbox("insp_hexbasis", Rect::new(rect.x + 8.0, ctrl_y + 28.0, 200.0, 20.0), "Hex basis", &mut hex_on) {
             self.inspector.hex_basis = hex_on;
@@ -4700,11 +5078,19 @@ impl App {
             let rr = Rect::new(rect.x + 2.0, ry, rect.w - 4.0, row_h - 2.0);
             let selected = self.inspector.selected == Some(i);
             if selected {
-                ui.fill(rr, ui::C_BUTTON_HOVER);
+                ui.fill(rr, ui.st.palette.button_hover);
             }
             let dim = row.display == "Invalid";
-            let fg = if dim { ui::C_TEXT_DIM } else { ui::C_TEXT };
-            ui.text(rr.x + 6.0, ry + 3.0, &row.label, FontKind::Sans, 12.0, fg);
+            let fg = if dim { ui.st.palette.text_dim } else { ui.st.palette.text };
+            let dlabel = self
+                .settings
+                .inspector_renames
+                .iter()
+                .find(|(k, _)| *k == row.label)
+                .map(|(_, v)| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&row.label);
+            ui.text(rr.x + 6.0, ry + 3.0, dlabel, FontKind::Sans, 12.0, fg);
             if row.editable {
                 let key = format!("{}@{caret}", row.label);
                 let fid = format!("insp_edit_{key}");
@@ -4733,7 +5119,7 @@ impl App {
             // Go-to link claims before the whole-row clickable.
             if let Some(off) = row.goto_offset {
                 let gr = Rect::new(rr.x + label_w - 56.0, ry + 2.0, 52.0, row_h - 4.0);
-                ui.text(gr.x + 2.0, ry + 3.0, "go to:", FontKind::Sans, 12.0, ui::C_ACCENT);
+                ui.text(gr.x + 2.0, ry + 3.0, "go to:", FontKind::Sans, 12.0, ui.st.palette.accent);
                 if ui.clickable(&format!("insp_goto_{i}"), gr) {
                     self.actions.push(Action::GotoOffset(off));
                 }
@@ -4782,7 +5168,7 @@ impl App {
                 let (content, x_clicked) = ui.dialog(win, "Go to", 340.0, 270.0);
                 close = x_clicked;
                 let mut y = content.y;
-                ui.text(content.x, y + 3.0, "Offset:", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.text(content.x, y + 3.0, "Offset:", FontKind::Sans, 13.0, ui.st.palette.text);
                 let out = ui.text_field("goto_input", Rect::new(content.x + 52.0, y, 220.0, 24.0), input, true);
                 if matches!(out, FieldOutcome::Cancelled) {
                     close = true;
@@ -4801,7 +5187,7 @@ impl App {
                     bx += 74.0;
                 }
                 y += 28.0;
-                ui.text(content.x, y, "Offset relative to", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.text(content.x, y, "Offset relative to", FontKind::Sans, 13.0, ui.st.palette.text);
                 y += 22.0;
                 let rels = [
                     (GotoRel::Begin, "begin"),
@@ -4815,7 +5201,7 @@ impl App {
                     y += 24.0;
                 }
                 if !error.is_empty() {
-                    ui.text(content.x, y, error, FontKind::Sans, 13.0, ui::C_TEXT);
+                    ui.text(content.x, y, error, FontKind::Sans, 13.0, ui.st.palette.text);
                     y += 20.0;
                 }
                 let do_ok = ui.button("dlg_ok", Rect::new(content.x, y, 70.0, 26.0), "OK", true);
@@ -4833,7 +5219,7 @@ impl App {
                 let (content, x_clicked) = ui.dialog(win, "Select block", 340.0, 250.0);
                 close = x_clicked;
                 let mut y = content.y;
-                ui.text(content.x, y + 3.0, "Start-offset:", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.text(content.x, y + 3.0, "Start-offset:", FontKind::Sans, 13.0, ui.st.palette.text);
                 let o1 = ui.text_field("sel_start", Rect::new(content.x + 92.0, y, 160.0, 24.0), start, true);
                 y += 32.0;
                 if ui.radio("sel_mode_end", Rect::new(content.x, y, 110.0, 22.0), "End-offset:", !*use_length) {
@@ -4845,7 +5231,7 @@ impl App {
                     *use_length = true;
                 }
                 let lw = ui.measure("(in the selected base)", FontKind::Sans, 13.0);
-                ui.text(content.x + 96.0, y + 3.0, "(in the selected base)", FontKind::Sans, 13.0, ui::C_TEXT_DIM);
+                ui.text(content.x + 96.0, y + 3.0, "(in the selected base)", FontKind::Sans, 13.0, ui.st.palette.text_dim);
                 let _ = lw;
                 y += 28.0;
                 let bases = [
@@ -4862,7 +5248,7 @@ impl App {
                 }
                 y += 28.0;
                 if !error.is_empty() {
-                    ui.text(content.x, y, error, FontKind::Sans, 13.0, ui::C_TEXT);
+                    ui.text(content.x, y, error, FontKind::Sans, 13.0, ui.st.palette.text);
                     y += 20.0;
                 }
                 let do_sel = ui.button("dlg_ok", Rect::new(content.x, y, 80.0, 26.0), "Select", true);
@@ -4903,7 +5289,7 @@ impl App {
 
                 // Left column: pass list + Add/Delete.
                 let list_w = 175.0;
-                ui.text(content.x, y, "Passes", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.text(content.x, y, "Passes", FontKind::Sans, 13.0, ui.st.palette.text);
                 y += 20.0;
                 let list_y = y;
                 let row_h = 22.0;
@@ -4911,9 +5297,9 @@ impl App {
                 for i in 0..passes.len().min(max_rows) {
                     let r = Rect::new(content.x, list_y + i as f64 * row_h, list_w, row_h);
                     if *selected == Some(i) {
-                        ui.fill(r, ui::C_BUTTON_HOVER);
+                        ui.fill(r, ui.st.palette.button_hover);
                     }
-                    ui.text(r.x + 6.0, r.y + 3.0, &format!("{}. pass", i + 1), FontKind::Sans, 13.0, ui::C_TEXT);
+                    ui.text(r.x + 6.0, r.y + 3.0, &format!("{}. pass", i + 1), FontKind::Sans, 13.0, ui.st.palette.text);
                     if ui.clickable(&format!("fill_pass_{i}"), r) {
                         let _ = commit_fields(passes, *selected, *random, hex, lo, hi);
                         *selected = Some(i);
@@ -4952,8 +5338,8 @@ impl App {
                 let gx = content.x + list_w + 16.0;
                 let gw = content.w - list_w - 16.0;
                 let mut gy = content.y;
-                ui.stroke(Rect::new(gx - 6.0, gy - 4.0, gw + 12.0, 118.0), ui::C_BORDER, 1.0);
-                ui.text(gx, gy, "Fill pattern of pass", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.stroke(Rect::new(gx - 6.0, gy - 4.0, gw + 12.0, 118.0), ui.st.palette.border, 1.0);
+                ui.text(gx, gy, "Fill pattern of pass", FontKind::Sans, 13.0, ui.st.palette.text);
                 gy += 24.0;
                 let mut fields_changed = false;
                 if ui.radio("fill_rhex", Rect::new(gx, gy, 140.0, 22.0), "Hex-values:", !*random) {
@@ -4971,10 +5357,10 @@ impl App {
                     fields_changed = true;
                 }
                 gy += 24.0;
-                ui.text(gx + 20.0, gy + 3.0, "Range (decimal):", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.text(gx + 20.0, gy + 3.0, "Range (decimal):", FontKind::Sans, 13.0, ui.st.palette.text);
                 let range_x = gx + 20.0 + ui.measure("Range (decimal):", FontKind::Sans, 13.0) + 6.0;
                 let o_lo = ui.text_field("fill_lo", Rect::new(range_x, gy, 50.0, 24.0), lo, *random);
-                ui.text(range_x + 54.0, gy + 3.0, "-", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.text(range_x + 54.0, gy + 3.0, "-", FontKind::Sans, 13.0, ui.st.palette.text);
                 let o_hi = ui.text_field("fill_hi", Rect::new(range_x + 66.0, gy, 50.0, 24.0), hi, *random);
                 if matches!(o_lo, FieldOutcome::Changed) || matches!(o_hi, FieldOutcome::Changed) {
                     fields_changed = true;
@@ -4989,8 +5375,8 @@ impl App {
 
                 // Presets.
                 let py = content.y + 150.0;
-                ui.stroke(Rect::new(content.x - 4.0, py - 4.0, content.w + 8.0, 52.0), ui::C_BORDER, 1.0);
-                ui.text(content.x, py, "Preset deletion methods", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.stroke(Rect::new(content.x - 4.0, py - 4.0, content.w + 8.0, 52.0), ui.st.palette.border, 1.0);
+                ui.text(content.x, py, "Preset deletion methods", FontKind::Sans, 13.0, ui.st.palette.text);
                 if ui.button("fill_preset_zero", Rect::new(content.x, py + 20.0, 100.0, 24.0), "Zerobytes", true) {
                     *passes = fill_preset_passes(false);
                     *selected = Some(0);
@@ -5031,15 +5417,15 @@ impl App {
                 let (content, x_clicked) = ui.dialog(win, "Insert bytes", 380.0, 220.0);
                 close = x_clicked;
                 let mut y = content.y;
-                ui.text(content.x, y, "Pattern (hex), repeated to reach the byte count:", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.text(content.x, y, "Pattern (hex), repeated to reach the byte count:", FontKind::Sans, 13.0, ui.st.palette.text);
                 y += 22.0;
                 let o1 = ui.text_field("ins_pat", Rect::new(content.x, y, 260.0, 24.0), pattern, true);
                 y += 32.0;
-                ui.text(content.x, y + 3.0, "Byte count:", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.text(content.x, y + 3.0, "Byte count:", FontKind::Sans, 13.0, ui.st.palette.text);
                 let o2 = ui.text_field("ins_count", Rect::new(content.x + 92.0, y, 120.0, 24.0), count, true);
                 y += 32.0;
                 if !error.is_empty() {
-                    ui.text(content.x, y, error, FontKind::Sans, 13.0, ui::C_TEXT);
+                    ui.text(content.x, y, error, FontKind::Sans, 13.0, ui.st.palette.text);
                     y += 20.0;
                 }
                 let apply = |app: &mut App, pattern: &str, count: &str, error: &mut String| -> bool {
@@ -5100,7 +5486,7 @@ impl App {
                 for wd in words {
                     let trial = if line.is_empty() { wd.to_string() } else { format!("{line} {wd}") };
                     if ui.measure(&trial, FontKind::Sans, 13.0) > content.w && !line.is_empty() {
-                        ui.text(content.x, y, &line, FontKind::Sans, 13.0, ui::C_TEXT);
+                        ui.text(content.x, y, &line, FontKind::Sans, 13.0, ui.st.palette.text);
                         y += 18.0;
                         line = wd.to_string();
                     } else {
@@ -5108,7 +5494,7 @@ impl App {
                     }
                 }
                 if !line.is_empty() {
-                    ui.text(content.x, y, &line, FontKind::Sans, 13.0, ui::C_TEXT);
+                    ui.text(content.x, y, &line, FontKind::Sans, 13.0, ui.st.palette.text);
                     y += 18.0;
                 }
                 y += 8.0;
@@ -5161,7 +5547,7 @@ impl App {
                     "",
                     "Backend: hhd-core (piece-table document).",
                 ] {
-                    ui.text(content.x, y, line, FontKind::Sans, 13.0, ui::C_TEXT);
+                    ui.text(content.x, y, line, FontKind::Sans, 13.0, ui.st.palette.text);
                     y += 20.0;
                 }
                 if ui.button("dlg_ok", Rect::new(content.right() - 78.0, y + 4.0, 70.0, 26.0), "OK", true) {
@@ -5188,7 +5574,7 @@ impl App {
                 for wd in words {
                     let trial = if line.is_empty() { wd.to_string() } else { format!("{line} {wd}") };
                     if ui.measure(&trial, FontKind::Sans, 13.0) > content.w && !line.is_empty() {
-                        ui.text(content.x, y, &line, FontKind::Sans, 13.0, ui::C_TEXT);
+                        ui.text(content.x, y, &line, FontKind::Sans, 13.0, ui.st.palette.text);
                         y += 18.0;
                         line = wd.to_string();
                     } else {
@@ -5196,7 +5582,7 @@ impl App {
                     }
                 }
                 if !line.is_empty() {
-                    ui.text(content.x, y, &line, FontKind::Sans, 13.0, ui::C_TEXT);
+                    ui.text(content.x, y, &line, FontKind::Sans, 13.0, ui.st.palette.text);
                 }
                 if ui.button("dlg_ok", Rect::new(content.right() - 78.0, content.bottom() - 34.0, 70.0, 26.0), "OK", true) {
                     close = true;
@@ -5242,7 +5628,7 @@ impl App {
                     while ui.measure(&shown, FontKind::Mono, 12.0) > content.w - 16.0 && shown.len() > 4 {
                         shown.pop();
                     }
-                    ui.text(r.x + 4.0, y + 2.0, &shown, FontKind::Mono, 12.0, ui::C_TEXT);
+                    ui.text(r.x + 4.0, y + 2.0, &shown, FontKind::Mono, 12.0, ui.st.palette.text);
                     if ui.clickable(&format!("sr_{i}"), r) {
                         let (o, l) = (*off, *len);
                         self.actions.push(Action::GotoOffset(o));
@@ -5260,68 +5646,279 @@ impl App {
                     self.search_results_open = false;
                 }
             }
-            Dialog::Options { draft, intel_bpl, srecord_bpl } => {
-                let (content, x_clicked) = ui.dialog(win, "Options", 460.0, 470.0);
+            Dialog::Options {
+                draft,
+                page,
+                scroll,
+                intel_bpl,
+                srecord_bpl,
+                c_chars,
+                c_bytes,
+                font_size_text,
+                bpr_text,
+                fmt_texts,
+                renames,
+            } => {
+                let (content, x_clicked) = ui.dialog(win, "Options", 700.0, 540.0);
                 close = x_clicked;
                 let mut y = content.y;
-                let r1 = Rect::new(content.x, y, content.w, 24.0); y += 28.0;
-                ui.checkbox("opt_ask", r1, "Ask before changing file size", &mut draft.ask_on_size_change);
-                let r2 = Rect::new(content.x, y, content.w, 24.0); y += 28.0;
-                ui.checkbox("opt_hexupper", r2, "Uppercase hex digits", &mut draft.hex_upper);
-                let r3 = Rect::new(content.x, y, content.w, 24.0); y += 28.0;
-                ui.checkbox("opt_adapt", r3, "Adapt to window width", &mut draft.adapt_width);
-                let r4 = Rect::new(content.x, y, content.w, 24.0); y += 28.0;
-                ui.checkbox("opt_insp", r4, "Show data inspector", &mut draft.show_inspector);
-                y += 4.0;
-                ui.text(content.x, y, "Offset base:", FontKind::Sans, 13.0, ui::C_TEXT);
-                y += 22.0;
-                let ob = ["Hexadecimal", "Decimal", "Octal"];
-                let ob_cur = match draft.offset_base { OffsetBase::Hex => ob[0], OffsetBase::Decimal => ob[1], OffsetBase::Octal => ob[2] };
-                ui.combo("opt_offbase", Rect::new(content.x, y, 150.0, 24.0), ob_cur, &ob.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-                y += 32.0;
-                ui.text(content.x, y, "Bytes per row:", FontKind::Sans, 13.0, ui::C_TEXT);
-                y += 22.0;
-                let bprs = ["8", "16", "32", "48", "64", "128"];
-                ui.combo("opt_bpr", Rect::new(content.x, y, 100.0, 24.0), &draft.bytes_per_row.to_string(), &bprs.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-                y += 32.0;
-                ui.text(content.x, y, "Text encoding:", FontKind::Sans, 13.0, ui::C_TEXT);
-                y += 22.0;
-                let cs_opts: Vec<String> = TextCharset::ALL.iter().map(|c| c.label().to_string()).collect();
-                ui.combo("opt_charset", Rect::new(content.x, y, 190.0, 24.0), draft.charset.label(), &cs_opts);
-                y += 32.0;
-                ui.text(content.x, y, "Visible columns:", FontKind::Sans, 13.0, ui::C_TEXT);
-                y += 22.0;
-                let vc = ["Hex and text", "Hex only", "Text only"];
-                let vc_cur = match draft.visible_columns { VisibleColumns::Both => vc[0], VisibleColumns::HexOnly => vc[1], VisibleColumns::TextOnly => vc[2] };
-                ui.combo("opt_vis", Rect::new(content.x, y, 170.0, 24.0), vc_cur, &vc.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-                y += 32.0;
-                ui.text(content.x, y, "Byte group size:", FontKind::Sans, 13.0, ui::C_TEXT);
-                y += 22.0;
-                let bg = ["1", "2", "4", "8", "16"];
-                ui.combo("opt_group", Rect::new(content.x, y, 100.0, 24.0), &draft.byte_group.to_string(), &bg.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+                // Page tabs: General / View / Format / Data inspector / Export.
+                let tabs = ["General", "View", "Format", "Data inspector", "Export"];
+                let mut tx = content.x;
+                for (i, t) in tabs.iter().enumerate() {
+                    let tw = ui.measure(t, FontKind::Sans, 13.0) + 20.0;
+                    let r = Rect::new(tx, y, tw, 26.0);
+                    if *page == i {
+                        ui.fill(r, ui.st.palette.button_hover);
+                    }
+                    ui.stroke(r, ui.st.palette.border, 1.0);
+                    ui.text(r.x + 10.0, y + 5.0, t, FontKind::Sans, 13.0, ui.st.palette.text);
+                    if ui.clickable(&format!("opt_tab_{i}"), r) {
+                        *page = i;
+                        *scroll = 0.0;
+                    }
+                    tx += tw + 2.0;
+                }
                 y += 34.0;
-                ui.text(content.x, y, "Export Intel HEX bytes/line:", FontKind::Sans, 13.0, ui::C_TEXT);
-                y += 22.0;
-                ui.text_field("opt_intel", Rect::new(content.x, y, 90.0, 24.0), intel_bpl, true);
-                y += 32.0;
-                ui.text(content.x, y, "Export S-Record bytes/line:", FontKind::Sans, 13.0, ui::C_TEXT);
-                y += 22.0;
-                ui.text_field("opt_srec", Rect::new(content.x, y, 90.0, 24.0), srecord_bpl, true);
-                y += 40.0;
+                let area = Rect::new(content.x, y, content.w, content.bottom() - 40.0 - y);
+                ui.register_scroll("options", area);
+                let pal_text = ui.st.palette.text;
+                match *page {
+                    0 => {
+                        // General
+                        ui.text(content.x, y, "Theme:", FontKind::Sans, 13.0, pal_text);
+                        y += 22.0;
+                        let themes = ["Default", "Light", "Dark"];
+                        let theme_cur = match draft.theme.as_str() {
+                            "dark" => "Dark",
+                            "light" => "Light",
+                            _ => "Default",
+                        };
+                        ui.combo("opt_theme", Rect::new(content.x, y, 150.0, 24.0), theme_cur, &themes.iter().map(|t| t.to_string()).collect::<Vec<_>>());
+                        y += 34.0;
+                        if ui.checkbox("opt_max", Rect::new(content.x, y, 420.0, 22.0), "Open maximized (applies at next launch)", &mut draft.open_maximized) { self.dirty = true; }
+                        y += 26.0;
+                        if ui.checkbox("opt_par", Rect::new(content.x, y, 520.0, 22.0), "Allow parallel instances (stored; multiple HHD processes are permitted)", &mut draft.parallel_instances) { self.dirty = true; }
+                        y += 26.0;
+                        if ui.checkbox("opt_bak", Rect::new(content.x, y, 460.0, 22.0), "Create backup (.bak) before overwriting a file", &mut draft.create_backup) { self.dirty = true; }
+                        y += 26.0;
+                        if ui.checkbox("opt_ask", Rect::new(content.x, y, 420.0, 22.0), "Ask before operations that change the file size", &mut draft.ask_on_size_change) { self.dirty = true; }
+                        y += 32.0;
+                        ui.text(content.x, y, "Configuration file:", FontKind::Sans, 13.0, pal_text);
+                        y += 22.0;
+                        if ui.radio("opt_cfg_keep", Rect::new(content.x, y, 240.0, 22.0), "Preserve configuration", draft.config_mode != "reset") {
+                            draft.config_mode = "preserve".to_string();
+                        }
+                        y += 24.0;
+                        if ui.radio("opt_cfg_reset", Rect::new(content.x, y, 260.0, 22.0), "Reset configuration on exit", draft.config_mode == "reset") {
+                            draft.config_mode = "reset".to_string();
+                        }
+                    }
+                    1 => {
+                        // View
+                        if ui.checkbox("opt_adapt", Rect::new(content.x, y, 300.0, 22.0), "Adapt to window width", &mut draft.adapt_width) { self.dirty = true; }
+                        y += 26.0;
+                        if ui.checkbox("opt_insp", Rect::new(content.x, y, 300.0, 22.0), "Show data inspector", &mut draft.show_inspector) { self.dirty = true; }
+                        y += 32.0;
+                        ui.text(content.x, y, "Bytes per row:", FontKind::Sans, 13.0, pal_text);
+                        y += 22.0;
+                        ui.text_field("opt_bprn", Rect::new(content.x, y, 110.0, 24.0), bpr_text, true);
+                        y += 34.0;
+                        ui.text(content.x, y, "Byte group size:", FontKind::Sans, 13.0, pal_text);
+                        y += 22.0;
+                        let bg = ["1", "2", "4", "8", "16"];
+                        ui.combo("opt_group", Rect::new(content.x, y, 100.0, 24.0), &draft.byte_group.to_string(), &bg.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+                        y += 34.0;
+                        ui.text(content.x, y, "Text encoding:", FontKind::Sans, 13.0, pal_text);
+                        y += 22.0;
+                        let cs_opts: Vec<String> = TextCharset::ALL.iter().map(|c| c.label().to_string()).collect();
+                        ui.combo("opt_charset", Rect::new(content.x, y, 220.0, 24.0), draft.charset.label(), &cs_opts);
+                        y += 34.0;
+                        ui.text(content.x, y, "Offset base:", FontKind::Sans, 13.0, pal_text);
+                        y += 22.0;
+                        let ob = ["Hexadecimal", "Decimal", "Octal"];
+                        let ob_cur = match draft.offset_base { OffsetBase::Hex => ob[0], OffsetBase::Decimal => ob[1], OffsetBase::Octal => ob[2] };
+                        ui.combo("opt_offbase", Rect::new(content.x, y, 170.0, 24.0), ob_cur, &ob.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+                        y += 34.0;
+                        if ui.checkbox("opt_hexupper", Rect::new(content.x, y, 300.0, 22.0), "Uppercase hex digits", &mut draft.hex_upper) { self.dirty = true; }
+                        y += 30.0;
+                        ui.text(content.x, y, "Visible columns:", FontKind::Sans, 13.0, pal_text);
+                        y += 22.0;
+                        let vc = ["Hex and text", "Hex only", "Text only"];
+                        let vc_cur = match draft.visible_columns { VisibleColumns::Both => vc[0], VisibleColumns::HexOnly => vc[1], VisibleColumns::TextOnly => vc[2] };
+                        ui.combo("opt_vis", Rect::new(content.x, y, 190.0, 24.0), vc_cur, &vc.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+                    }
+                    2 => {
+                        // Format: colours + fonts.
+                        let rows: [(&str, Option<&mut bool>); 6] = [
+                            ("Offsets and header:", Some(&mut draft.fmt_offset_bold)),
+                            ("Hex & text:", Some(&mut draft.fmt_data_bold)),
+                            ("Hex (odd columns):", Some(&mut draft.fmt_data_odd_bold)),
+                            ("Modified data:", Some(&mut draft.fmt_modified_bold)),
+                            ("Selection background:", None),
+                            ("Selection foreground:", None),
+                        ];
+                        for (i, (label, bold)) in rows.into_iter().enumerate() {
+                            ui.text(content.x, y + 3.0, label, FontKind::Sans, 13.0, pal_text);
+                            ui.text_field(&format!("opt_fmt_{i}"), Rect::new(content.x + 190.0, y, 110.0, 24.0), &mut fmt_texts[i], true);
+                            if let Some(b) = bold {
+                                ui.checkbox(&format!("opt_fmtb_{i}"), Rect::new(content.x + 310.0, y, 80.0, 22.0), "Bold", b);
+                            }
+                            y += 30.0;
+                        }
+                        y += 8.0;
+                        ui.text(content.x, y + 3.0, "Font size (0 = automatic):", FontKind::Sans, 13.0, pal_text);
+                        ui.text_field("opt_fsize", Rect::new(content.x + 220.0, y, 90.0, 24.0), font_size_text, true);
+                        y += 34.0;
+                        ui.text(content.x, y + 3.0, "Font family name (info):", FontKind::Sans, 13.0, pal_text);
+                        ui.text_field("opt_ffam", Rect::new(content.x + 220.0, y, 240.0, 24.0), &mut draft.font_family, true);
+                        y += 34.0;
+                        ui.text(content.x, y + 3.0, "Font file (TTF/OTF, optional):", FontKind::Sans, 13.0, pal_text);
+                        ui.text_field("opt_fpath", Rect::new(content.x + 220.0, y, 240.0, 24.0), &mut draft.font_path, true);
+                        if ui.button("opt_fpick", Rect::new(content.x + 464.0, y, 34.0, 24.0), "...", true) {
+                            if let Some(p) = rfd::FileDialog::new()
+                                .set_title("Font file")
+                                .add_filter("Font", &["ttf", "otf"])
+                                .pick_file()
+                            {
+                                draft.font_path = p.display().to_string();
+                            }
+                        }
+                        y += 28.0;
+                        ui.text(content.x, y, "Leave font file empty to use the built-in monospace font.", FontKind::Sans, 12.0, ui.st.palette.text_dim);
+                    }
+                    3 => {
+                        // Data inspector preferences.
+                        let labels: Vec<String> = inspect(&HexDocument::new_empty(), 0, Endian::Little, false)
+                            .iter()
+                            .map(|r| r.label.clone())
+                            .collect();
+                        // Effective order: saved order first, then missing canonical.
+                        let mut eff: Vec<String> = draft
+                            .inspector_order
+                            .iter()
+                            .filter(|l| labels.iter().any(|c| c == *l))
+                            .cloned()
+                            .collect();
+                        for l in &labels {
+                            if !eff.contains(l) {
+                                eff.push(l.clone());
+                            }
+                        }
+                        ui.text(content.x, y, "Visible", FontKind::SansBold, 13.0, pal_text);
+                        ui.text(content.x + 70.0, y, "Type", FontKind::SansBold, 13.0, pal_text);
+                        ui.text(content.x + 320.0, y, "Display name", FontKind::SansBold, 13.0, pal_text);
+                        ui.text(content.x + 560.0, y, "Order", FontKind::SansBold, 13.0, pal_text);
+                        y += 24.0;
+                        let row_h = 24.0;
+                        let skip = (*scroll / row_h) as usize;
+                        let vis = ((area.bottom() - y) / row_h).floor().max(1.0) as usize;
+                        for (vi, label) in eff.iter().enumerate().skip(skip).take(vis) {
+                            let ry = y + (vi - skip) as f64 * row_h;
+                            let mut visible = !draft.inspector_hidden.iter().any(|h| h == label);
+                            if ui.checkbox(&format!("insp_vis_{vi}"), Rect::new(content.x, ry, 60.0, 20.0), "", &mut visible) {
+                                if visible {
+                                    draft.inspector_hidden.retain(|h| h != label);
+                                } else if !draft.inspector_hidden.iter().any(|h| h == label) {
+                                    draft.inspector_hidden.push(label.clone());
+                                }
+                            }
+                            ui.text(content.x + 70.0, ry + 2.0, label, FontKind::Sans, 13.0, pal_text);
+                            let ci = labels.iter().position(|l| l == label).unwrap_or(0);
+                            if ci < renames.len() {
+                                ui.text_field(&format!("insp_rename_{ci}"), Rect::new(content.x + 320.0, ry - 1.0, 180.0, 22.0), &mut renames[ci], true);
+                            }
+                            if ui.button(&format!("insp_up_{vi}"), Rect::new(content.x + 560.0, ry, 44.0, 20.0), "Up", vi > 0) {
+                                let mut e2 = eff.clone();
+                                e2.swap(vi - 1, vi);
+                                draft.inspector_order = e2;
+                            }
+                            if ui.button(&format!("insp_down_{vi}"), Rect::new(content.x + 608.0, ry, 52.0, 20.0), "Down", vi + 1 < eff.len()) {
+                                let mut e2 = eff.clone();
+                                e2.swap(vi, vi + 1);
+                                draft.inspector_order = e2;
+                            }
+                        }
+                        let by = area.bottom() - 28.0;
+                        if ui.button("insp_reset", Rect::new(content.x, by, 180.0, 24.0), "Reset data inspector", true) {
+                            draft.inspector_hidden.clear();
+                            draft.inspector_order.clear();
+                            draft.inspector_renames.clear();
+                            for r in renames.iter_mut() {
+                                r.clear();
+                            }
+                        }
+                    }
+                    _ => {
+                        // Export
+                        ui.text(content.x, y, "Intel HEX bytes per line:", FontKind::Sans, 13.0, pal_text);
+                        y += 22.0;
+                        ui.text_field("opt_intel", Rect::new(content.x, y, 110.0, 24.0), intel_bpl, true);
+                        y += 36.0;
+                        ui.text(content.x, y, "Motorola S-Record bytes per line:", FontKind::Sans, 13.0, pal_text);
+                        y += 22.0;
+                        ui.text_field("opt_srec", Rect::new(content.x, y, 110.0, 24.0), srecord_bpl, true);
+                        y += 38.0;
+                        if ui.checkbox("opt_cmode", Rect::new(content.x, y, 520.0, 22.0), "Limit C-array export by characters per line (otherwise by bytes)", &mut draft.export_src_chars_mode) { self.dirty = true; }
+                        y += 30.0;
+                        ui.text(content.x, y + 3.0, "C export characters per line:", FontKind::Sans, 13.0, pal_text);
+                        ui.text_field("opt_cchars", Rect::new(content.x + 240.0, y, 110.0, 24.0), c_chars, draft.export_src_chars_mode);
+                        y += 34.0;
+                        ui.text(content.x, y + 3.0, "C export bytes per line:", FontKind::Sans, 13.0, pal_text);
+                        ui.text_field("opt_cbytes", Rect::new(content.x + 240.0, y, 110.0, 24.0), c_bytes, !draft.export_src_chars_mode);
+                    }
+                }
+                // Footer OK/Cancel.
+                let by = content.bottom() - 34.0;
                 let bx = content.right() - 160.0;
-                if ui.button("dlg_ok", Rect::new(bx, y, 70.0, 26.0), "OK", true) {
-                    if let Ok(n) = intel_bpl.trim().parse::<usize>() {
-                        if (1..=255).contains(&n) { draft.export_intel_bpl = n; }
+                if ui.button("dlg_ok", Rect::new(bx, by, 70.0, 26.0), "OK", true) {
+                    let parse_range = |t: &str, lo: usize, hi: usize, dst: &mut usize| {
+                        if let Ok(n) = t.trim().parse::<usize>() {
+                            if (lo..=hi).contains(&n) {
+                                *dst = n;
+                            }
+                        }
+                    };
+                    parse_range(intel_bpl, 1, 255, &mut draft.export_intel_bpl);
+                    parse_range(srecord_bpl, 1, 250, &mut draft.export_srecord_bpl);
+                    parse_range(c_chars, 1, 100000, &mut draft.export_src_chars);
+                    parse_range(c_bytes, 1, 4096, &mut draft.export_src_bytes);
+                    parse_range(bpr_text, 1, 4096, &mut draft.bytes_per_row);
+                    if let Ok(f) = font_size_text.trim().parse::<f32>() {
+                        draft.font_size = f.clamp(0.0, 32.0);
                     }
-                    if let Ok(n) = srecord_bpl.trim().parse::<usize>() {
-                        if (1..=250).contains(&n) { draft.export_srecord_bpl = n; }
-                    }
+                    let parse_col = |t: &str| -> Option<[u8; 4]> {
+                        let h = t.trim().strip_prefix('#').unwrap_or(t.trim());
+                        if h.len() == 6 {
+                            let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+                            let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+                            let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+                            return Some([r, g, b, 255]);
+                        }
+                        None
+                    };
+                    if let Some(c) = parse_col(&fmt_texts[0]) { draft.fmt_offset_fg = c; }
+                    if let Some(c) = parse_col(&fmt_texts[1]) { draft.fmt_data_fg = c; }
+                    if let Some(c) = parse_col(&fmt_texts[2]) { draft.fmt_data_odd_fg = c; }
+                    if let Some(c) = parse_col(&fmt_texts[3]) { draft.fmt_modified_fg = c; }
+                    if let Some(c) = parse_col(&fmt_texts[4]) { draft.fmt_sel_bg = c; }
+                    if let Some(c) = parse_col(&fmt_texts[5]) { draft.fmt_sel_fg = c; }
+                    let labels: Vec<String> = inspect(&HexDocument::new_empty(), 0, Endian::Little, false)
+                        .iter()
+                        .map(|r| r.label.clone())
+                        .collect();
+                    draft.inspector_renames = labels
+                        .iter()
+                        .zip(renames.iter())
+                        .filter(|(_, v)| !v.trim().is_empty())
+                        .map(|(l, v)| (l.clone(), v.clone()))
+                        .collect();
                     self.settings = draft.clone();
                     save_settings(&self.settings);
                     self.dirty = true;
                     close = true;
                 }
-                if ui.button("dlg_cancel", Rect::new(bx + 78.0, y, 70.0, 26.0), "Cancel", true) {
+                if ui.button("dlg_cancel", Rect::new(bx + 78.0, by, 70.0, 26.0), "Cancel", true) {
                     close = true;
                 }
                 if ui.take_key(ui::keys::ESCAPE) {
@@ -5339,7 +5936,7 @@ impl App {
                 close = x_clicked;
                 let mut y = content.y;
                 let src_row = |ui: &mut Ui, y: &mut f64, n: usize, label: &str, val: &mut String, app: &mut App| {
-                    ui.text(content.x, *y, label, FontKind::Sans, 13.0, ui::C_TEXT);
+                    ui.text(content.x, *y, label, FontKind::Sans, 13.0, ui.st.palette.text);
                     *y += 22.0;
                     ui.text_field(
                         &format!("cmp_src{n}"),
@@ -5358,7 +5955,7 @@ impl App {
                 };
                 src_row(ui, &mut y, 1, "1. Data source:", src1, self);
                 src_row(ui, &mut y, 2, "2. Data source:", src2, self);
-                ui.text(content.x, y, "Window arrangement", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.text(content.x, y, "Window arrangement", FontKind::Sans, 13.0, ui.st.palette.text);
                 y += 20.0;
                 if ui.radio("cmp_tile_v", Rect::new(content.x, y, 220.0, 22.0), "Tile vertically", *vertical) {
                     *vertical = true;
@@ -5368,7 +5965,7 @@ impl App {
                     *vertical = false;
                 }
                 y += 30.0;
-                ui.text(content.x, y, "Scope", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.text(content.x, y, "Scope", FontKind::Sans, 13.0, ui.st.palette.text);
                 y += 20.0;
                 if ui.radio("cmp_scope_all", Rect::new(content.x, y, 220.0, 22.0), "All", *scope_all) {
                     *scope_all = true;
@@ -5399,7 +5996,7 @@ impl App {
                 let (content, x_clicked) = ui.dialog(win, "Split file", 520.0, 340.0);
                 close = x_clicked;
                 let mut y = content.y;
-                ui.text(content.x, y + 3.0, "File to split:", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.text(content.x, y + 3.0, "File to split:", FontKind::Sans, 13.0, ui.st.palette.text);
                 let o1 = ui.text_field("split_src", Rect::new(content.x + 92.0, y, 320.0, 24.0), src, true);
                 if ui.button("split_src_pick", Rect::new(content.x + 416.0, y, 34.0, 24.0), "...", true) {
                     if let Some(p) = rfd::FileDialog::new().set_title("File to split").pick_file() {
@@ -5407,7 +6004,7 @@ impl App {
                     }
                 }
                 y += 34.0;
-                ui.text(content.x, y, "Base name for partial files (incl. path):", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.text(content.x, y, "Base name for partial files (incl. path):", FontKind::Sans, 13.0, ui.st.palette.text);
                 y += 22.0;
                 let o2 = ui.text_field("split_base", Rect::new(content.x, y, 320.0, 24.0), base, true);
                 if ui.button("split_base_pick", Rect::new(content.x + 324.0, y, 34.0, 24.0), "...", true) {
@@ -5420,8 +6017,8 @@ impl App {
                     }
                 }
                 y += 38.0;
-                ui.stroke(Rect::new(content.x - 4.0, y - 4.0, content.w + 8.0, 74.0), ui::C_BORDER, 1.0);
-                ui.text(content.x, y, "Naming pattern for partial files", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.stroke(Rect::new(content.x - 4.0, y - 4.0, content.w + 8.0, 74.0), ui.st.palette.border, 1.0);
+                ui.text(content.x, y, "Naming pattern for partial files", FontKind::Sans, 13.0, ui.st.palette.text);
                 y += 20.0;
                 if ui.radio("split_num", Rect::new(content.x, y, 220.0, 22.0), "Number consecutively", *numbered) {
                     *numbered = true;
@@ -5431,8 +6028,8 @@ impl App {
                     *numbered = false;
                 }
                 y += 38.0;
-                ui.stroke(Rect::new(content.x - 4.0, y - 4.0, content.w + 8.0, 86.0), ui::C_BORDER, 1.0);
-                ui.text(content.x, y, "Size of partial files", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.stroke(Rect::new(content.x - 4.0, y - 4.0, content.w + 8.0, 86.0), ui.st.palette.border, 1.0);
+                ui.text(content.x, y, "Size of partial files", FontKind::Sans, 13.0, ui.st.palette.text);
                 y += 22.0;
                 let preset_labels: Vec<String> = std::iter::once("Custom".to_string())
                     .chain(SPLIT_PRESETS.iter().map(|(l, _)| l.to_string()))
@@ -5532,23 +6129,23 @@ impl App {
                 let (content, x_clicked) = ui.dialog(win, "Concatenate files", 520.0, 360.0);
                 close = x_clicked;
                 let mut y = content.y;
-                ui.text(content.x, y, "File list (in order of concatenation)", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.text(content.x, y, "File list (in order of concatenation)", FontKind::Sans, 13.0, ui.st.palette.text);
                 y += 22.0;
                 let list_h = 140.0;
                 let row_h = 20.0;
                 let skip = (*scroll / row_h) as usize;
                 let visible = (list_h / row_h) as usize;
-                ui.stroke(Rect::new(content.x, y, 300.0, list_h), ui::C_BORDER, 1.0);
+                ui.stroke(Rect::new(content.x, y, 300.0, list_h), ui.st.palette.border, 1.0);
                 for (vi, i) in (skip..files.len()).take(visible).enumerate() {
                     let r = Rect::new(content.x + 2.0, y + 2.0 + vi as f64 * row_h, 296.0, row_h - 2.0);
                     if *selected == Some(i) {
-                        ui.fill(r, ui::C_BUTTON_HOVER);
+                        ui.fill(r, ui.st.palette.button_hover);
                     }
                     let mut lbl = files[i].display().to_string();
                     while ui.measure(&lbl, FontKind::Mono, 12.0) > 290.0 && lbl.len() > 4 {
                         lbl.pop();
                     }
-                    ui.text(r.x + 4.0, r.y + 2.0, &lbl, FontKind::Mono, 12.0, ui::C_TEXT);
+                    ui.text(r.x + 4.0, r.y + 2.0, &lbl, FontKind::Mono, 12.0, ui.st.palette.text);
                     if ui.clickable(&format!("concat_row_{i}"), r) {
                         *selected = Some(i);
                     }
@@ -5586,7 +6183,7 @@ impl App {
                     *selected = None;
                 }
                 y += 36.0;
-                ui.text(content.x, y + 3.0, "Output file name:", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.text(content.x, y + 3.0, "Output file name:", FontKind::Sans, 13.0, ui.st.palette.text);
                 let ow = ui.measure("Output file name:", FontKind::Sans, 13.0) + 8.0;
                 let o_out = ui.text_field("concat_output", Rect::new(content.x + ow, y, 320.0, 24.0), output, true);
                 if ui.button("concat_out_pick", Rect::new(content.x + ow + 324.0, y, 34.0, 24.0), "...", true) {
@@ -5629,7 +6226,7 @@ impl App {
                 close = x_clicked;
                 let mut y = content.y;
                 let list_w = 210.0;
-                ui.text(content.x, y, "Passes", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.text(content.x, y, "Passes", FontKind::Sans, 13.0, ui.st.palette.text);
                 y += 20.0;
                 let list_y = y;
                 let row_h = 22.0;
@@ -5645,9 +6242,9 @@ impl App {
                     };
                     let r = Rect::new(content.x, list_y + i as f64 * row_h, list_w, row_h);
                     if *selected == Some(i) {
-                        ui.fill(r, ui::C_BUTTON_HOVER);
+                        ui.fill(r, ui.st.palette.button_hover);
                     }
-                    ui.text(r.x + 6.0, r.y + 3.0, &label, FontKind::Sans, 13.0, ui::C_TEXT);
+                    ui.text(r.x + 6.0, r.y + 3.0, &label, FontKind::Sans, 13.0, ui.st.palette.text);
                     if ui.clickable(&format!("wipe_pass_{i}"), r) {
                         *selected = Some(i);
                         load_fill_fields(&passes[i].clone(), random, hex, lo, hi);
@@ -5688,8 +6285,8 @@ impl App {
                 let gx = content.x + list_w + 16.0;
                 let gw = content.w - list_w - 16.0;
                 let mut gy = content.y;
-                ui.stroke(Rect::new(gx - 6.0, gy - 4.0, gw + 12.0, 118.0), ui::C_BORDER, 1.0);
-                ui.text(gx, gy, "Fill pattern of pass", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.stroke(Rect::new(gx - 6.0, gy - 4.0, gw + 12.0, 118.0), ui.st.palette.border, 1.0);
+                ui.text(gx, gy, "Fill pattern of pass", FontKind::Sans, 13.0, ui.st.palette.text);
                 gy += 24.0;
                 if ui.radio("wipe_rhex", Rect::new(gx, gy, 140.0, 22.0), "Hex-values:", !*random) {
                     *random = false;
@@ -5701,14 +6298,14 @@ impl App {
                     *random = true;
                 }
                 gy += 24.0;
-                ui.text(gx + 20.0, gy + 3.0, "Range (decimal):", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.text(gx + 20.0, gy + 3.0, "Range (decimal):", FontKind::Sans, 13.0, ui.st.palette.text);
                 let range_x = gx + 20.0 + ui.measure("Range (decimal):", FontKind::Sans, 13.0) + 6.0;
                 let _ = ui.text_field("wipe_lo", Rect::new(range_x, gy, 50.0, 24.0), lo, *random);
-                ui.text(range_x + 54.0, gy + 3.0, "-", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.text(range_x + 54.0, gy + 3.0, "-", FontKind::Sans, 13.0, ui.st.palette.text);
                 let _ = ui.text_field("wipe_hi", Rect::new(range_x + 66.0, gy, 50.0, 24.0), hi, *random);
 
                 let py = content.y + 150.0;
-                ui.text(content.x, py, "Preset deletion methods", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.text(content.x, py, "Preset deletion methods", FontKind::Sans, 13.0, ui.st.palette.text);
                 if ui.button("wipe_preset_zero", Rect::new(content.x, py + 20.0, 100.0, 24.0), "Zerobytes", true) {
                     *passes = vec![WipePass::Hex(vec![0x00])];
                     *selected = Some(0);
@@ -5763,7 +6360,7 @@ impl App {
                     ),
                     FontKind::Sans,
                     13.0,
-                    ui::C_TEXT,
+                    ui.st.palette.text,
                 );
                 y += 40.0;
                 if ui.button("dlg_delete", Rect::new(content.x, y, 80.0, 26.0), "Delete", true) {
@@ -5830,8 +6427,8 @@ impl App {
     fn draw_lines_dialog(&mut self, ui: &mut Ui, content: Rect, lines: &[String], scroll: &mut f64, id: &str) {
         let area = Rect::new(content.x, content.y, content.w, content.h - 38.0);
         ui.register_scroll(id, area);
-        ui.fill(area, C_WHITE);
-        ui.stroke(area, ui::C_BORDER, 1.0);
+        ui.fill(area, ui.st.palette.surface);
+        ui.stroke(area, ui.st.palette.border, 1.0);
         let row_h = 20.0;
         let skip = (*scroll / row_h) as usize;
         let vis = ((area.h - 8.0) / row_h).floor() as usize;
@@ -5841,7 +6438,7 @@ impl App {
             while ui.measure(&shown, FontKind::Mono, 12.0) > area.w - 20.0 && shown.len() > 4 {
                 shown.pop();
             }
-            ui.text(area.x + 8.0, y, &shown, FontKind::Mono, 12.0, ui::C_TEXT);
+            ui.text(area.x + 8.0, y, &shown, FontKind::Mono, 12.0, ui.st.palette.text);
             y += row_h;
         }
         // scrollbar track/thumb
@@ -5850,9 +6447,9 @@ impl App {
         let thumb_h = (area.h * area.h / total.max(area.h)).clamp(20.0, area.h);
         if total > area.h {
             let tr = Rect::new(area.right() - 10.0, area.y, 8.0, area.h);
-            ui.fill(tr, ui::C_BUTTON);
+            ui.fill(tr, ui.st.palette.button);
             let th = Rect::new(tr.x, area.y + frac * (area.h - thumb_h), tr.w, thumb_h);
-            ui.fill(th, ui::C_BORDER_STRONG);
+            ui.fill(th, ui.st.palette.border_strong);
         }
     }
 
@@ -5888,9 +6485,9 @@ impl App {
             let tw = ui.measure(t, FontKind::Sans, 13.0) + 24.0;
             let r = Rect::new(tx, y, tw, 26.0);
             let active = state.tab as usize == i;
-            ui.fill(r, if active { C_WHITE } else { ui::C_BUTTON });
-            ui.stroke(r, ui::C_BORDER, 1.0);
-            ui.text(r.x + 12.0, y + 5.0, t, FontKind::Sans, 13.0, if active { ui::C_TEXT } else { ui::C_TEXT_DIM });
+            ui.fill(r, if active { ui.st.palette.surface } else { ui.st.palette.button });
+            ui.stroke(r, ui.st.palette.border, 1.0);
+            ui.text(r.x + 12.0, y + 5.0, t, FontKind::Sans, 13.0, if active { ui.st.palette.text } else { ui.st.palette.text_dim });
             if ui.clickable(&format!("findtab_{i}"), r) {
                 state.tab = match i { 0 => FindTab::Text, 1 => FindTab::Hex, 2 => FindTab::Integer, _ => FindTab::Float };
             }
@@ -5900,7 +6497,7 @@ impl App {
         let mut submitted = false;
         match state.tab {
             FindTab::Text => {
-                ui.text(content.x, y, "Search text:", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.text(content.x, y, "Search text:", FontKind::Sans, 13.0, ui.st.palette.text);
                 y += 22.0;
                 let out = ui.text_field("find_text", Rect::new(content.x, y, content.w, 24.0), &mut state.text, true);
                 submitted |= matches!(out, FieldOutcome::Submitted);
@@ -5910,7 +6507,7 @@ impl App {
                 y += 26.0;
             }
             FindTab::Hex => {
-                ui.text(content.x, y, "Search bytes (hex):", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.text(content.x, y, "Search bytes (hex):", FontKind::Sans, 13.0, ui.st.palette.text);
                 y += 22.0;
                 let out = ui.text_field("find_hex", Rect::new(content.x, y, content.w, 24.0), &mut state.hex, true);
                 submitted |= matches!(out, FieldOutcome::Submitted);
@@ -5918,13 +6515,13 @@ impl App {
                 y += 32.0;
             }
             FindTab::Integer => {
-                ui.text(content.x, y, "Integer value:", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.text(content.x, y, "Integer value:", FontKind::Sans, 13.0, ui.st.palette.text);
                 y += 22.0;
                 let out = ui.text_field("find_int", Rect::new(content.x, y, 220.0, 24.0), &mut state.int_text, true);
                 submitted |= matches!(out, FieldOutcome::Submitted);
                 if matches!(out, FieldOutcome::Cancelled) { close = true; }
                 y += 32.0;
-                ui.text(content.x, y, "Width:", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.text(content.x, y, "Width:", FontKind::Sans, 13.0, ui.st.palette.text);
                 y += 22.0;
                 let widths = ["Any", "8", "16", "24", "32", "64"];
                 let cur = match state.int_bits { None => "Any", Some(8) => "8", Some(16) => "16", Some(24) => "24", Some(32) => "32", _ => "64" };
@@ -5932,13 +6529,13 @@ impl App {
                 y += 32.0;
             }
             FindTab::Float => {
-                ui.text(content.x, y, "Float value:", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.text(content.x, y, "Float value:", FontKind::Sans, 13.0, ui.st.palette.text);
                 y += 22.0;
                 let out = ui.text_field("find_float", Rect::new(content.x, y, 220.0, 24.0), &mut state.float_text, true);
                 submitted |= matches!(out, FieldOutcome::Submitted);
                 if matches!(out, FieldOutcome::Cancelled) { close = true; }
                 y += 32.0;
-                ui.text(content.x, y, "Kind:", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.text(content.x, y, "Kind:", FontKind::Sans, 13.0, ui.st.palette.text);
                 y += 22.0;
                 let kinds = ["Single (float32)", "64-bit float", "Real48", "Extended (80-bit)"];
                 let allk = [
@@ -5954,7 +6551,7 @@ impl App {
         }
         ui.checkbox("find_ci", Rect::new(content.x, y, 230.0, 22.0), "Case insensitive", &mut state.case_insensitive);
         y += 26.0;
-        ui.text(content.x, y, "Direction:", FontKind::Sans, 13.0, ui::C_TEXT);
+        ui.text(content.x, y, "Direction:", FontKind::Sans, 13.0, ui.st.palette.text);
         y += 22.0;
         let dirs = ["Forward", "Backward", "All"];
         let curd = match state.direction { FindDir::Forward => dirs[0], FindDir::Backward => dirs[1], FindDir::All => dirs[2] };
@@ -5972,7 +6569,7 @@ impl App {
                 FindTab::Hex => ("Replace with (hex):", &mut state.replace_hex),
                 _ => ("Replace with:", &mut state.replace_text),
             };
-            ui.text(content.x, y, label, FontKind::Sans, 13.0, ui::C_TEXT);
+            ui.text(content.x, y, label, FontKind::Sans, 13.0, ui.st.palette.text);
             y += 22.0;
             let out = ui.text_field("replace_text", Rect::new(content.x, y, content.w, 24.0), field, true);
             submitted |= matches!(out, FieldOutcome::Submitted);
@@ -5984,7 +6581,7 @@ impl App {
         if *error {
             ui.text(content.x, y, "Invalid search pattern", FontKind::Sans, 13.0, (0.8, 0.0, 0.0));
         } else if !status.is_empty() {
-            ui.text(content.x, y, status, FontKind::Sans, 13.0, ui::C_TEXT_DIM);
+            ui.text(content.x, y, status, FontKind::Sans, 13.0, ui.st.palette.text_dim);
         }
         // buttons row at bottom
         let by = content.bottom() - 34.0;
@@ -6847,7 +7444,15 @@ fn main() {
             state.title_dirty = false;
         }
     }
-    save_settings(&state.settings);
+    // Config mode "reset" (Windows build): on exit, save defaults
+    // plus the current recent-files list.
+    if state.settings.config_mode == "reset" {
+        let mut d = WSettings::default();
+        d.recent_files = state.settings.recent_files.clone();
+        save_settings(&d);
+    } else {
+        save_settings(&state.settings);
+    }
 }
 
 #[cfg(test)]
