@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use hhd_core::document::{HexDocument, Offset, OffsetBase};
 use hhd_core::encoding::{decode_char, encode_char, TextCharset};
+use hhd_core::filetools::WipePass;
 use hhd_core::inspector::{encode_value, inspect, Endian};
 use hhd_core::search::{find_all_from, parse_hex_dump, parse_hex_pattern};
 use ui::{FieldOutcome, FontKind, MenuDef, MenuItem, Rect, Rgb, Ui, UiState, C_WHITE};
@@ -810,6 +811,11 @@ enum PendingOp {
         old_len: u64,
         replacement: Vec<u8>,
     },
+    InsertRepeated {
+        start: u64,
+        delete_end: Option<u64>,
+        data: Vec<u8>,
+    },
     // Typing over a selection: delete it and type one char/digit,
     // one undo group (HxD behaviour).
     TypeOverSelection {
@@ -889,24 +895,40 @@ impl Default for FindState {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum GotoRel {
+    Begin,
+    Current,
+    End,
+}
+
 enum Dialog {
     Goto {
         input: String,
-        error: bool,
+        base: OffsetBase,
+        relative: GotoRel,
+        error: String,
     },
     SelectBlock {
         start: String,
         end: String,
-        error: bool,
+        use_length: bool,
+        base: OffsetBase,
+        error: String,
     },
     Fill {
-        pattern: String,
+        passes: Vec<WipePass>,
+        selected: Option<usize>,
+        random: bool,
+        hex: String,
+        lo: String,
+        hi: String,
         error: String,
     },
     InsertBytes {
-        offset: String,
-        hex: String,
-        error: bool,
+        pattern: String,
+        count: String,
+        error: String,
     },
     Confirm {
         message: String,
@@ -1408,6 +1430,19 @@ impl App {
             PendingOp::ReplaceOne { off, old_len, replacement } => {
                 let _ = ed.doc.replace(off, old_len, &replacement);
                 ed.caret = (off + replacement.len() as u64).min(ed.len());
+                ed.slot = 0;
+                ed.anchor = None;
+            }
+            PendingOp::InsertRepeated { start, delete_end, data } => {
+                ed.doc.set_edit_hint(start, 0);
+                ed.doc.begin_group();
+                if let Some(e) = delete_end {
+                    let _ = ed.doc.delete(start, e - start);
+                }
+                let pos = start.min(ed.len());
+                let _ = ed.doc.insert(pos, &data);
+                ed.doc.end_group();
+                ed.caret = pos;
                 ed.slot = 0;
                 ed.anchor = None;
             }
@@ -2363,14 +2398,19 @@ impl App {
             }
             Action::InsertBytes => {
                 self.dialog = Some(Dialog::InsertBytes {
-                    offset: String::new(),
-                    hex: String::new(),
-                    error: false,
+                    pattern: "00".to_string(),
+                    count: "256".to_string(),
+                    error: String::new(),
                 });
             }
             Action::FillSelection => {
                 self.dialog = Some(Dialog::Fill {
-                    pattern: String::new(),
+                    passes: vec![WipePass::Hex(vec![0])],
+                    selected: Some(0),
+                    random: false,
+                    hex: "00".to_string(),
+                    lo: "0".to_string(),
+                    hi: "255".to_string(),
                     error: String::new(),
                 });
             }
@@ -2381,8 +2421,14 @@ impl App {
                     .unwrap_or((ed.caret, ed.caret));
                 self.dialog = Some(Dialog::SelectBlock {
                     start: fmt_offset_case(s, self.settings.offset_base, self.settings.hex_upper),
-                    end: fmt_offset_case(e, self.settings.offset_base, self.settings.hex_upper),
-                    error: false,
+                    end: fmt_offset_case(
+                        e.saturating_sub(1).max(s),
+                        self.settings.offset_base,
+                        self.settings.hex_upper,
+                    ),
+                    use_length: false,
+                    base: self.settings.offset_base,
+                    error: String::new(),
                 });
             }
             Action::Goto => {
@@ -2391,7 +2437,9 @@ impl App {
                 }
                 self.dialog = Some(Dialog::Goto {
                     input: String::new(),
-                    error: false,
+                    base: self.settings.offset_base,
+                    relative: GotoRel::Begin,
+                    error: String::new(),
                 });
             }
             Action::GotoOffset(off) => {
@@ -3078,6 +3126,172 @@ impl App {
 
 fn prompt_continue(st: &FindState) -> bool {
     st.prompt_on_replace
+}
+
+/// Resolve a Go-to-dialog input to an absolute offset (HxD
+/// semantics: End-relative counts back from the LAST byte).
+fn goto_target(
+    caret: u64,
+    len: u64,
+    base: OffsetBase,
+    relative: GotoRel,
+    input: &str,
+) -> Result<u64, String> {
+    let raw = input.trim();
+    let (sign, digits) = if let Some(r) = raw.strip_prefix('-') {
+        (-1i128, r.trim())
+    } else if let Some(r) = raw.strip_prefix('+') {
+        (1i128, r.trim())
+    } else {
+        (1i128, raw)
+    };
+    let mag = parse_base_value(digits, base)?;
+    let t: i128 = match relative {
+        GotoRel::Begin => {
+            if sign < 0 {
+                return Err(format!(
+                    "offset -{} is before the start (absolute {})",
+                    fmt_offset(mag, base),
+                    fmt_offset(mag, base)
+                ));
+            }
+            mag as i128
+        }
+        GotoRel::Current => caret as i128 + sign * mag as i128,
+        GotoRel::End => len as i128 - 1 - mag as i128,
+    };
+    if !(0..=len as i128).contains(&t) {
+        return Err(format!(
+            "computed offset {} is outside the data (length {}); relative {}, absolute {}",
+            fmt_offset(t.max(0) as u64, base),
+            fmt_offset(len, base),
+            fmt_offset(mag, base),
+            fmt_offset(t.max(0) as u64, base)
+        ));
+    }
+    Ok(t as u64)
+}
+
+/// Parse an unsigned offset/length in the given base
+/// (hex accepts an optional 0x prefix / h suffix).
+fn parse_base_value(text: &str, base: OffsetBase) -> Result<u64, String> {
+    let t = text.trim();
+    let (digits, radix) = match base {
+        OffsetBase::Hex => {
+            let d = t
+                .strip_prefix("0x")
+                .or_else(|| t.strip_prefix("0X"))
+                .unwrap_or(t);
+            let d = d
+                .strip_suffix('h')
+                .or_else(|| d.strip_suffix('H'))
+                .unwrap_or(d);
+            (d, 16)
+        }
+        OffsetBase::Decimal => (t, 10),
+        OffsetBase::Octal => (t, 8),
+    };
+    if digits.is_empty() {
+        return Err("empty number".to_string());
+    }
+    u64::from_str_radix(digits, radix).map_err(|_| format!("invalid number: {text}"))
+}
+
+/// Preset Fill pass lists (HxD): Zerobytes = one 00 pass;
+/// DoD Sanitizing = 00, FF, random.
+fn fill_preset_passes(dod: bool) -> Vec<WipePass> {
+    if dod {
+        vec![
+            WipePass::Hex(vec![0x00]),
+            WipePass::Hex(vec![0xFF]),
+            WipePass::Random(0, 255),
+        ]
+    } else {
+        vec![WipePass::Hex(vec![0x00])]
+    }
+}
+
+/// Parse the Fill dialog's pattern fields into a pass.
+fn parse_fill_fields(
+    random: bool,
+    hex: &str,
+    lo: &str,
+    hi: &str,
+) -> Result<WipePass, String> {
+    if random {
+        let lo: u8 = lo
+            .trim()
+            .parse()
+            .map_err(|_| "Random range bounds must be numbers (0-255)".to_string())?;
+        let hi: u8 = hi
+            .trim()
+            .parse()
+            .map_err(|_| "Random range bounds must be numbers (0-255)".to_string())?;
+        if lo > hi {
+            return Err("Random range minimum must not exceed maximum".to_string());
+        }
+        Ok(WipePass::Random(lo, hi))
+    } else {
+        let p = parse_hex_pattern(hex.trim())?;
+        if p.is_empty() {
+            return Err("Enter a valid hex pattern, e.g. 00 FF".to_string());
+        }
+        Ok(WipePass::Hex(p))
+    }
+}
+
+/// Load a pass into the Fill dialog fields.
+fn load_fill_fields(
+    p: &WipePass,
+    random: &mut bool,
+    hex: &mut String,
+    lo: &mut String,
+    hi: &mut String,
+) {
+    match p {
+        WipePass::Hex(bytes) => {
+            *random = false;
+            *hex = bytes
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+        WipePass::Random(l, h) => {
+            *random = true;
+            *lo = l.to_string();
+            *hi = h.to_string();
+        }
+    }
+}
+
+/// Small xorshift RNG for random fill passes (mirrors the
+/// Windows build's FillRng).
+struct FillRng(u64);
+
+impl FillRng {
+    fn new(seed: u64) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15);
+        Self(
+            nanos
+                ^ ((std::process::id() as u64) << 32)
+                ^ seed.wrapping_mul(0x2545_F491_4F6C_DD1D)
+                | 1,
+        )
+    }
+
+    fn byte(&mut self, lo: u8, hi: u8) -> u8 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        let span = (hi as u32 - lo as u32) + 1;
+        lo + (x % span as u64) as u8
+    }
 }
 
 /// Byte offsets where two documents differ (undefined/past-end
@@ -4502,187 +4716,315 @@ impl App {
         let is_error_dialog = matches!(dialog, Dialog::Error { .. });
         let is_warning_dialog = matches!(dialog, Dialog::Warning { .. });
         match &mut dialog {
-            Dialog::Goto { input, error } => {
+            Dialog::Goto { input, base, relative, error } => {
                 if ui.st.focus.is_none() {
                     ui.st.focus = Some("goto_input".to_string());
                 }
-                let (content, x_clicked) = ui.dialog(win, "Go to offset", 340.0, 150.0);
+                let (content, x_clicked) = ui.dialog(win, "Go to", 340.0, 270.0);
                 close = x_clicked;
                 let mut y = content.y;
-                ui.text(content.x, y, "Offset (hex/dec/oct by base, +/- relative):", FontKind::Sans, 13.0, ui::C_TEXT);
-                y += 24.0;
-                let out = ui.text_field("goto_input", Rect::new(content.x, y, content.w, 24.0), input, true);
+                ui.text(content.x, y + 3.0, "Offset:", FontKind::Sans, 13.0, ui::C_TEXT);
+                let out = ui.text_field("goto_input", Rect::new(content.x + 52.0, y, 220.0, 24.0), input, true);
                 if matches!(out, FieldOutcome::Cancelled) {
                     close = true;
                 }
-                y += 34.0;
-                if *error {
-                    ui.text(content.x, y, "Invalid offset expression", FontKind::Sans, 13.0, (0.8, 0.0, 0.0));
+                y += 32.0;
+                let bases = [
+                    (OffsetBase::Hex, "hex"),
+                    (OffsetBase::Decimal, "dec"),
+                    (OffsetBase::Octal, "oct"),
+                ];
+                let mut bx = content.x;
+                for (i, (b, lbl)) in bases.iter().enumerate() {
+                    if ui.radio(&format!("goto_base_{i}"), Rect::new(bx, y, 70.0, 22.0), lbl, *base == *b) {
+                        *base = *b;
+                    }
+                    bx += 74.0;
+                }
+                y += 28.0;
+                ui.text(content.x, y, "Offset relative to", FontKind::Sans, 13.0, ui::C_TEXT);
+                y += 22.0;
+                let rels = [
+                    (GotoRel::Begin, "begin"),
+                    (GotoRel::Current, "current offset"),
+                    (GotoRel::End, "end (backwards)"),
+                ];
+                for (i, (r, lbl)) in rels.iter().enumerate() {
+                    if ui.radio(&format!("goto_rel_{i}"), Rect::new(content.x, y, 220.0, 22.0), lbl, *relative == *r) {
+                        *relative = *r;
+                    }
+                    y += 24.0;
+                }
+                if !error.is_empty() {
+                    ui.text(content.x, y, error, FontKind::Sans, 13.0, ui::C_TEXT);
                     y += 20.0;
                 }
-                let bx = content.right() - 160.0;
-                if ui.button("dlg_ok", Rect::new(bx, y, 70.0, 26.0), "OK", true) {
-                    match self.goto_apply(input) {
+                let do_ok = ui.button("dlg_ok", Rect::new(content.x, y, 70.0, 26.0), "OK", true);
+                if do_ok || matches!(out, FieldOutcome::Submitted) {
+                    match self.do_goto(input, *base, *relative) {
                         Ok(()) => close = true,
-                        Err(()) => *error = true,
-                    }
-                }
-                if ui.button("dlg_cancel", Rect::new(bx + 78.0, y, 70.0, 26.0), "Cancel", true) {
-                    close = true;
-                }
-                if matches!(out, FieldOutcome::Submitted) {
-                    match self.goto_apply(input) {
-                        Ok(()) => close = true,
-                        Err(()) => *error = true,
+                        Err(e) => *error = e,
                     }
                 }
             }
-            Dialog::SelectBlock { start, end, error } => {
+            Dialog::SelectBlock { start, end, use_length, base, error } => {
                 if ui.st.focus.is_none() {
                     ui.st.focus = Some("sel_start".to_string());
                 }
-                let (content, x_clicked) = ui.dialog(win, "Select block", 340.0, 180.0);
+                let (content, x_clicked) = ui.dialog(win, "Select block", 340.0, 250.0);
                 close = x_clicked;
                 let mut y = content.y;
-                ui.text(content.x, y, "Start offset:", FontKind::Sans, 13.0, ui::C_TEXT);
-                y += 22.0;
-                let o1 = ui.text_field("sel_start", Rect::new(content.x, y, content.w, 24.0), start, true);
+                ui.text(content.x, y + 3.0, "Start-offset:", FontKind::Sans, 13.0, ui::C_TEXT);
+                let o1 = ui.text_field("sel_start", Rect::new(content.x + 92.0, y, 160.0, 24.0), start, true);
                 y += 32.0;
-                ui.text(content.x, y, "End offset:", FontKind::Sans, 13.0, ui::C_TEXT);
-                y += 22.0;
-                let o2 = ui.text_field("sel_end", Rect::new(content.x, y, content.w, 24.0), end, true);
-                y += 32.0;
-                if *error {
-                    ui.text(content.x, y, "Invalid block range", FontKind::Sans, 13.0, (0.8, 0.0, 0.0));
+                if ui.radio("sel_mode_end", Rect::new(content.x, y, 110.0, 22.0), "End-offset:", !*use_length) {
+                    *use_length = false;
+                }
+                let o2 = ui.text_field("sel_end", Rect::new(content.x + 112.0, y - 2.0, 140.0, 24.0), end, true);
+                y += 28.0;
+                if ui.radio("sel_mode_len", Rect::new(content.x, y, 90.0, 22.0), "Length:", *use_length) {
+                    *use_length = true;
+                }
+                let lw = ui.measure("(in the selected base)", FontKind::Sans, 13.0);
+                ui.text(content.x + 96.0, y + 3.0, "(in the selected base)", FontKind::Sans, 13.0, ui::C_TEXT_DIM);
+                let _ = lw;
+                y += 28.0;
+                let bases = [
+                    (OffsetBase::Hex, "hex"),
+                    (OffsetBase::Decimal, "dec"),
+                    (OffsetBase::Octal, "oct"),
+                ];
+                let mut bx = content.x;
+                for (i, (b, lbl)) in bases.iter().enumerate() {
+                    if ui.radio(&format!("sel_base_{i}"), Rect::new(bx, y, 70.0, 22.0), lbl, *base == *b) {
+                        *base = *b;
+                    }
+                    bx += 74.0;
+                }
+                y += 28.0;
+                if !error.is_empty() {
+                    ui.text(content.x, y, error, FontKind::Sans, 13.0, ui::C_TEXT);
                     y += 20.0;
                 }
-                let apply = |app: &mut App, start: &str, end: &str| -> bool {
-                    let base = app.settings.offset_base;
-                    let len = app.editor().len();
-                    let caret = app.editor().caret;
-                    let Ok(s) = hhd_core::document::parse_offset_expr(start, caret, len, base) else {
-                        return false;
-                    };
-                    let Ok(e) = hhd_core::document::parse_offset_expr(end, caret, len, base) else {
-                        return false;
-                    };
-                    let ed = app.active_editor();
-                    ed.anchor = Some(s * 2);
-                    ed.caret = e.min(ed.len());
-                    ed.slot = 0;
-                    ed.ensure_visible();
-                    app.dirty = true;
-                    true
-                };
-                let bx = content.right() - 160.0;
-                if ui.button("dlg_ok", Rect::new(bx, y, 70.0, 26.0), "OK", true) {
-                    if apply(self, start, end) { close = true; } else { *error = true; }
-                }
-                if ui.button("dlg_cancel", Rect::new(bx + 78.0, y, 70.0, 26.0), "Cancel", true) {
-                    close = true;
-                }
-                if matches!(o1, FieldOutcome::Submitted) || matches!(o2, FieldOutcome::Submitted) {
-                    if apply(self, start, end) { close = true; } else { *error = true; }
+                let do_sel = ui.button("dlg_ok", Rect::new(content.x, y, 80.0, 26.0), "Select", true);
+                if do_sel
+                    || matches!(o1, FieldOutcome::Submitted)
+                    || matches!(o2, FieldOutcome::Submitted)
+                {
+                    match self.do_select_block(start, end, *use_length, *base) {
+                        Ok(()) => close = true,
+                        Err(e) => *error = e,
+                    }
                 }
                 if matches!(o1, FieldOutcome::Cancelled) || matches!(o2, FieldOutcome::Cancelled) {
                     close = true;
                 }
             }
-            Dialog::Fill { pattern, error } => {
-                if ui.st.focus.is_none() {
-                    ui.st.focus = Some("fill_pat".to_string());
-                }
-                let (content, x_clicked) = ui.dialog(win, "Fill selection", 360.0, 150.0);
+            Dialog::Fill { passes, selected, random, hex, lo, hi, error } => {
+                let (content, x_clicked) = ui.dialog(win, "Fill selection", 540.0, 300.0);
                 close = x_clicked;
                 let mut y = content.y;
-                ui.text(content.x, y, "Fill pattern (hex bytes):", FontKind::Sans, 13.0, ui::C_TEXT);
-                y += 24.0;
-                let out = ui.text_field("fill_pat", Rect::new(content.x, y, content.w, 24.0), pattern, true);
-                y += 34.0;
+                // Commit the pattern fields into the selected pass
+                // (when valid), mirroring the Windows build.
+                let commit_fields = |passes: &mut Vec<WipePass>,
+                                     selected: Option<usize>,
+                                     random: bool,
+                                     hex: &str,
+                                     lo: &str,
+                                     hi: &str|
+                 -> Result<(), String> {
+                    let pass = parse_fill_fields(random, hex, lo, hi)?;
+                    if let Some(i) = selected {
+                        if i < passes.len() {
+                            passes[i] = pass;
+                        }
+                    }
+                    Ok(())
+                };
+
+                // Left column: pass list + Add/Delete.
+                let list_w = 175.0;
+                ui.text(content.x, y, "Passes", FontKind::Sans, 13.0, ui::C_TEXT);
+                y += 20.0;
+                let list_y = y;
+                let row_h = 22.0;
+                let max_rows = 6usize;
+                for i in 0..passes.len().min(max_rows) {
+                    let r = Rect::new(content.x, list_y + i as f64 * row_h, list_w, row_h);
+                    if *selected == Some(i) {
+                        ui.fill(r, ui::C_BUTTON_HOVER);
+                    }
+                    ui.text(r.x + 6.0, r.y + 3.0, &format!("{}. pass", i + 1), FontKind::Sans, 13.0, ui::C_TEXT);
+                    if ui.clickable(&format!("fill_pass_{i}"), r) {
+                        let _ = commit_fields(passes, *selected, *random, hex, lo, hi);
+                        *selected = Some(i);
+                        load_fill_fields(&passes[i].clone(), random, hex, lo, hi);
+                    }
+                }
+                y = list_y + (passes.len().min(max_rows) as f64) * row_h + 4.0;
+                if ui.button("fill_add", Rect::new(content.x, y, 60.0, 24.0), "Add", true) {
+                    if commit_fields(passes, *selected, *random, hex, lo, hi).is_ok() {
+                        let new_pass = selected
+                            .and_then(|i| passes.get(i).cloned())
+                            .unwrap_or(WipePass::Hex(vec![0]));
+                        passes.push(new_pass);
+                        *selected = Some(passes.len() - 1);
+                        load_fill_fields(&passes[passes.len() - 1].clone(), random, hex, lo, hi);
+                    }
+                }
+                let can_delete = selected.is_some() && passes.len() > 1;
+                if ui.button("fill_del", Rect::new(content.x + 66.0, y, 70.0, 24.0), "Delete", can_delete) {
+                    if let Some(i) = selected.take() {
+                        if i < passes.len() {
+                            passes.remove(i);
+                        }
+                        *selected = if passes.is_empty() {
+                            None
+                        } else {
+                            Some(i.min(passes.len() - 1))
+                        };
+                        if let Some(si) = *selected {
+                            load_fill_fields(&passes[si].clone(), random, hex, lo, hi);
+                        }
+                    }
+                }
+
+                // Right column: fill pattern of the selected pass.
+                let gx = content.x + list_w + 16.0;
+                let gw = content.w - list_w - 16.0;
+                let mut gy = content.y;
+                ui.stroke(Rect::new(gx - 6.0, gy - 4.0, gw + 12.0, 118.0), ui::C_BORDER, 1.0);
+                ui.text(gx, gy, "Fill pattern of pass", FontKind::Sans, 13.0, ui::C_TEXT);
+                gy += 24.0;
+                let mut fields_changed = false;
+                if ui.radio("fill_rhex", Rect::new(gx, gy, 140.0, 22.0), "Hex-values:", !*random) {
+                    *random = false;
+                    fields_changed = true;
+                }
+                gy += 24.0;
+                let o_hex = ui.text_field("fill_hex", Rect::new(gx + 20.0, gy, 220.0, 24.0), hex, !*random);
+                if matches!(o_hex, FieldOutcome::Changed) {
+                    fields_changed = true;
+                }
+                gy += 30.0;
+                if ui.radio("fill_rrnd", Rect::new(gx, gy, 150.0, 22.0), "Random bytes:", *random) {
+                    *random = true;
+                    fields_changed = true;
+                }
+                gy += 24.0;
+                ui.text(gx + 20.0, gy + 3.0, "Range (decimal):", FontKind::Sans, 13.0, ui::C_TEXT);
+                let range_x = gx + 20.0 + ui.measure("Range (decimal):", FontKind::Sans, 13.0) + 6.0;
+                let o_lo = ui.text_field("fill_lo", Rect::new(range_x, gy, 50.0, 24.0), lo, *random);
+                ui.text(range_x + 54.0, gy + 3.0, "-", FontKind::Sans, 13.0, ui::C_TEXT);
+                let o_hi = ui.text_field("fill_hi", Rect::new(range_x + 66.0, gy, 50.0, 24.0), hi, *random);
+                if matches!(o_lo, FieldOutcome::Changed) || matches!(o_hi, FieldOutcome::Changed) {
+                    fields_changed = true;
+                }
+                if fields_changed {
+                    let _ = commit_fields(passes, *selected, *random, hex, lo, hi);
+                }
+                // Live parse error (red), like the Windows build.
+                if let Err(e) = parse_fill_fields(*random, hex, lo, hi) {
+                    ui.text(gx, gy + 28.0, &e, FontKind::Sans, 13.0, (0.8, 0.0, 0.0));
+                }
+
+                // Presets.
+                let py = content.y + 150.0;
+                ui.stroke(Rect::new(content.x - 4.0, py - 4.0, content.w + 8.0, 52.0), ui::C_BORDER, 1.0);
+                ui.text(content.x, py, "Preset deletion methods", FontKind::Sans, 13.0, ui::C_TEXT);
+                if ui.button("fill_preset_zero", Rect::new(content.x, py + 20.0, 100.0, 24.0), "Zerobytes", true) {
+                    *passes = fill_preset_passes(false);
+                    *selected = Some(0);
+                    load_fill_fields(&passes[0].clone(), random, hex, lo, hi);
+                }
+                if ui.button("fill_preset_dod", Rect::new(content.x + 108.0, py + 20.0, 140.0, 24.0), "DoD Sanitizing", true) {
+                    *passes = fill_preset_passes(true);
+                    *selected = Some(0);
+                    load_fill_fields(&passes[0].clone(), random, hex, lo, hi);
+                }
+
+                y = py + 62.0;
                 if !error.is_empty() {
                     ui.text(content.x, y, error, FontKind::Sans, 13.0, (0.8, 0.0, 0.0));
                     y += 20.0;
                 }
-                let apply = |app: &mut App, pattern: &str, error: &mut String| -> bool {
-                    let ed = app.active_editor();
-                    let Some((s, e)) = ed.selection_bytes() else {
-                        *error = "Select a block first (click-drag or Shift+arrows)".to_string();
-                        return false;
-                    };
-                    let bytes = match parse_hex_pattern(pattern.trim()) {
-                        Ok(b) if !b.is_empty() => b,
-                        Ok(_) => {
-                            *error = "Enter a hex pattern".to_string();
-                            return false;
-                        }
-                        Err(e2) => {
-                            *error = e2;
-                            return false;
-                        }
-                    };
-                    let _ = ed.doc.fill(s, e - s, &bytes);
-                    ed.ensure_visible();
-                    app.dirty = true;
-                    true
-                };
                 let bx = content.right() - 160.0;
-                if ui.button("dlg_ok", Rect::new(bx, y, 70.0, 26.0), "Fill", true) {
-                    if apply(self, pattern, error) { close = true; }
+                if ui.button("dlg_ok", Rect::new(bx, y, 70.0, 26.0), "OK", true) {
+                    match commit_fields(passes, *selected, *random, hex, lo, hi) {
+                        Ok(()) => match self.do_fill_passes(passes) {
+                            Ok(()) => close = true,
+                            Err(e) => *error = e,
+                        },
+                        Err(e) => *error = e,
+                    }
                 }
                 if ui.button("dlg_cancel", Rect::new(bx + 78.0, y, 70.0, 26.0), "Cancel", true) {
                     close = true;
                 }
-                if matches!(out, FieldOutcome::Submitted) {
-                    if apply(self, pattern, error) { close = true; }
-                }
-                if matches!(out, FieldOutcome::Cancelled) {
+                if ui.take_key(ui::keys::ESCAPE) {
                     close = true;
                 }
             }
-            Dialog::InsertBytes { offset, hex, error } => {
+            Dialog::InsertBytes { pattern, count, error } => {
                 if ui.st.focus.is_none() {
-                    ui.st.focus = Some("ins_off".to_string());
+                    ui.st.focus = Some("ins_pat".to_string());
                 }
-                let (content, x_clicked) = ui.dialog(win, "Insert bytes", 380.0, 200.0);
+                let (content, x_clicked) = ui.dialog(win, "Insert bytes", 380.0, 220.0);
                 close = x_clicked;
                 let mut y = content.y;
-                ui.text(content.x, y, "Offset:", FontKind::Sans, 13.0, ui::C_TEXT);
+                ui.text(content.x, y, "Pattern (hex), repeated to reach the byte count:", FontKind::Sans, 13.0, ui::C_TEXT);
                 y += 22.0;
-                let o1 = ui.text_field("ins_off", Rect::new(content.x, y, content.w, 24.0), offset, true);
+                let o1 = ui.text_field("ins_pat", Rect::new(content.x, y, 260.0, 24.0), pattern, true);
                 y += 32.0;
-                ui.text(content.x, y, "Bytes (hex):", FontKind::Sans, 13.0, ui::C_TEXT);
-                y += 22.0;
-                let o2 = ui.text_field("ins_hex", Rect::new(content.x, y, content.w, 24.0), hex, true);
+                ui.text(content.x, y + 3.0, "Byte count:", FontKind::Sans, 13.0, ui::C_TEXT);
+                let o2 = ui.text_field("ins_count", Rect::new(content.x + 92.0, y, 120.0, 24.0), count, true);
                 y += 32.0;
-                if *error {
-                    ui.text(content.x, y, "Invalid offset or bytes", FontKind::Sans, 13.0, (0.8, 0.0, 0.0));
+                if !error.is_empty() {
+                    ui.text(content.x, y, error, FontKind::Sans, 13.0, ui::C_TEXT);
                     y += 20.0;
                 }
-                let apply = |app: &mut App, offset: &str, hex: &str| -> bool {
-                    let base = app.settings.offset_base;
-                    let len = app.editor().len();
-                    let caret = app.editor().caret;
-                    let Ok(off) = hhd_core::document::parse_offset_expr(offset, caret, len, base) else {
-                        return false;
+                let apply = |app: &mut App, pattern: &str, count: &str, error: &mut String| -> bool {
+                    let pat = match parse_hex_pattern(pattern.trim()) {
+                        Ok(p) if !p.is_empty() => p,
+                        _ => {
+                            *error = "Enter a valid hex pattern, e.g. DE AD".to_string();
+                            return false;
+                        }
                     };
-                    let Ok(bytes) = parse_hex_pattern(hex.trim()) else {
-                        return false;
+                    let count: u64 = match count.trim().parse() {
+                        Ok(v) if v > 0 => v,
+                        _ => {
+                            *error = "Byte count must be greater than 0".to_string();
+                            return false;
+                        }
                     };
-                    if bytes.is_empty() {
+                    if count > 16 * 1024 * 1024 {
+                        *error = "Byte count is too large for this operation".to_string();
                         return false;
                     }
-                    app.gate(PendingOp::InsertBytesAt(off.min(len), bytes));
+                    let mut data = Vec::with_capacity(count as usize);
+                    while (data.len() as u64) < count {
+                        let take = (pat.len() as u64).min(count - data.len() as u64) as usize;
+                        data.extend_from_slice(&pat[..take]);
+                    }
+                    let ed = app.editor();
+                    let (sel, caret_pos) = (ed.selection_bytes(), ed.caret.min(ed.len()));
+                    let start = sel.map(|(s, _)| s).unwrap_or(caret_pos);
+                    app.gate(PendingOp::InsertRepeated {
+                        start,
+                        delete_end: sel.map(|(_, e)| e),
+                        data,
+                    });
                     true
                 };
-                let bx = content.right() - 160.0;
-                if ui.button("dlg_ok", Rect::new(bx, y, 70.0, 26.0), "Insert", true) {
-                    if apply(self, offset, hex) { close = true; } else { *error = true; }
-                }
-                if ui.button("dlg_cancel", Rect::new(bx + 78.0, y, 70.0, 26.0), "Cancel", true) {
-                    close = true;
-                }
-                if matches!(o1, FieldOutcome::Submitted) || matches!(o2, FieldOutcome::Submitted) {
-                    if apply(self, offset, hex) { close = true; } else { *error = true; }
+                let do_ins = ui.button("dlg_ok", Rect::new(content.x, y, 80.0, 26.0), "Insert", true);
+                if do_ins
+                    || matches!(o1, FieldOutcome::Submitted)
+                    || matches!(o2, FieldOutcome::Submitted)
+                {
+                    if apply(self, pattern, count, error) {
+                        close = true;
+                    }
                 }
                 if matches!(o1, FieldOutcome::Cancelled) || matches!(o2, FieldOutcome::Cancelled) {
                     close = true;
@@ -5426,13 +5768,96 @@ impl App {
         close
     }
 
-    fn goto_apply(&mut self, input: &str) -> Result<(), ()> {
-        let ed = self.editor();
-        let base = self.settings.offset_base;
-        let off = hhd_core::document::parse_offset_expr(input.trim(), ed.caret, ed.len(), base)
-            .map_err(|_| ())?;
+    fn do_goto(
+        &mut self,
+        input: &str,
+        base: OffsetBase,
+        relative: GotoRel,
+    ) -> Result<(), String> {
+        let (caret, len) = {
+            let ed = self.editor();
+            (ed.caret, ed.len())
+        };
+        let off = goto_target(caret, len, base, relative, input)?;
         let ed = &mut self.tabs[self.active];
-        ed.caret = off.min(ed.len());
+        ed.caret = off;
+        ed.slot = 0;
+        ed.anchor = None;
+        ed.ensure_visible();
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn do_select_block(
+        &mut self,
+        start: &str,
+        end: &str,
+        use_length: bool,
+        base: OffsetBase,
+    ) -> Result<(), String> {
+        let len = self.editor().len();
+        let from = match parse_base_value(start, base) {
+            Ok(v) if v <= len => v,
+            Ok(_) => {
+                return Err(format!(
+                    "start offset is past the end (length {})",
+                    fmt_offset(len, base)
+                ))
+            }
+            Err(e) => return Err(e),
+        };
+        let end_excl = if use_length {
+            match parse_base_value(end, base) {
+                Ok(n) if n > 0 => (from + n).min(len),
+                _ => return Err("Enter a positive length".to_string()),
+            }
+        } else {
+            match parse_base_value(end, base) {
+                Ok(to) => (to + 1).min(len),
+                Err(e) => return Err(e),
+            }
+        };
+        if end_excl <= from {
+            return Err("End is before the start".to_string());
+        }
+        self.select_range(from, end_excl - from);
+        Ok(())
+    }
+
+    /// Apply all Fill passes sequentially over the selection as
+    /// one undo group (HxD multi-pass fill).
+    fn do_fill_passes(&mut self, passes: &[WipePass]) -> Result<(), String> {
+        if passes.is_empty() {
+            return Err("No passes configured".to_string());
+        }
+        let ed = &mut self.tabs[self.active];
+        let Some((s, e)) = ed.selection_bytes() else {
+            return Err("Select a block first (click-drag or Shift+arrows)".to_string());
+        };
+        ed.doc.set_edit_hint(s, 0);
+        ed.doc.begin_group();
+        let mut rng = FillRng::new(s);
+        for pass in passes {
+            match pass {
+                WipePass::Hex(pat) => {
+                    let _ = ed.doc.fill(s, e - s, pat);
+                }
+                WipePass::Random(lo, hi) => {
+                    let mut pos = s;
+                    let mut remaining = e - s;
+                    while remaining > 0 {
+                        let want = remaining.min(64 * 1024);
+                        let buf: Vec<u8> =
+                            (0..want).map(|_| rng.byte(*lo, *hi)).collect();
+                        let _ = ed.doc.overwrite(pos, &buf);
+                        pos += want;
+                        remaining -= want;
+                    }
+                }
+            }
+        }
+        ed.doc.end_group();
+        ed.caret = e.min(ed.len());
         ed.slot = 0;
         ed.anchor = None;
         ed.ensure_visible();
@@ -6127,4 +6552,62 @@ fn main() {
         }
     }
     save_settings(&state.settings);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn goto_begin_absolute() {
+        assert_eq!(
+            goto_target(0x50, 0x100, OffsetBase::Hex, GotoRel::Begin, "20"),
+            Ok(0x20)
+        );
+        assert_eq!(
+            goto_target(0x50, 0x100, OffsetBase::Hex, GotoRel::Begin, "0x2A"),
+            Ok(0x2A)
+        );
+        assert!(goto_target(0x50, 0x100, OffsetBase::Hex, GotoRel::Begin, "-5").is_err());
+        assert!(goto_target(0x50, 0x100, OffsetBase::Hex, GotoRel::Begin, "200").is_err());
+    }
+
+    #[test]
+    fn goto_current_relative() {
+        assert_eq!(
+            goto_target(0x50, 0x100, OffsetBase::Hex, GotoRel::Current, "+10"),
+            Ok(0x60)
+        );
+        assert_eq!(
+            goto_target(0x50, 0x100, OffsetBase::Hex, GotoRel::Current, "-10"),
+            Ok(0x40)
+        );
+        assert_eq!(
+            goto_target(0x50, 0x100, OffsetBase::Hex, GotoRel::Current, "10"),
+            Ok(0x60)
+        );
+        assert!(goto_target(0x50, 0x100, OffsetBase::Hex, GotoRel::Current, "-60").is_err());
+    }
+
+    #[test]
+    fn goto_end_backwards_from_last_byte() {
+        // HxD probed semantics: End+0 -> len-1, End+0x10 -> len-1-0x10.
+        assert_eq!(
+            goto_target(0, 0x100, OffsetBase::Hex, GotoRel::End, "0"),
+            Ok(0xFF)
+        );
+        assert_eq!(
+            goto_target(0, 0x100, OffsetBase::Hex, GotoRel::End, "10"),
+            Ok(0xEF)
+        );
+    }
+
+    #[test]
+    fn goto_decimal_base() {
+        assert_eq!(
+            goto_target(0, 1000, OffsetBase::Decimal, GotoRel::Begin, "255"),
+            Ok(255)
+        );
+        assert!(goto_target(0, 1000, OffsetBase::Decimal, GotoRel::Begin, "FF").is_err());
+    }
 }
