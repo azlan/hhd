@@ -55,7 +55,7 @@ serves as proof the backend needs no GUI.
 
 - **Preferences** (`Extras > Options`, Ctrl+Alt+O): General/View/Format/
   Data-inspector/Export pages editing a draft settings copy, persisted
-  per frontend (`hhd-win32.json` on Windows, `hhd-wayland.json` on Linux).
+  per frontend (shared `hhd.jsonc` name on both).
   Analysis menu,
   HxD-layout menus throughout (File with Recent/Import/Export submenus,
   Edit with Copy-as, View setting submenus, Window document list).
@@ -157,8 +157,8 @@ confirmation). `Ctrl+V` is paste-insert, `Ctrl+B` paste-write, as in HxD.
 | F5 | Refresh (reload from disk if unmodified) |
 | Esc | Clear selection; from a text field, back to the editor |
 
-Settings live per frontend: `%APPDATA%\HHD\hhd-win32.json` on Windows,
-`~/.config/hhd/hhd-wayland.json` on Linux — or beside the executable in
+Settings live per frontend: `%APPDATA%\HHD\hhd.jsonc` on Windows,
+`~/.config/hhd/hhd.jsonc` on Linux — or beside the executable in
 portable mode (the settings file already there, or `HHD_PORTABLE=1`). Keys cover the
 size-change prompt, offset base, bytes-per-row, charset (by label),
 inspector visibility, adapt-width, visible columns, byte group, recent

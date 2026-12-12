@@ -1,10 +1,14 @@
 //! Settings for the Win32 frontend, persisted as JSON in
-//! `hhd-win32.json` (separate from the egui frontend's `hhd.jsonc`,
-//! like `hhd-wayland`'s file): portable mode beside the exe when the
-//! file exists there or `HHD_PORTABLE` is set, else
-//! `%APPDATA%\HHD\hhd-win32.json`. Keys mirror the egui frontend's
-//! where they exist (fmt_*, inspector_*, export_*, font_*, theme,
-//! config_mode) so the two files stay conceptually aligned.
+//! `hhd.jsonc` (the shared config name for both frontends):
+//! portable mode beside the exe when `hhd.jsonc` (or the legacy
+//! `hhd-win32.json`) exists there or `HHD_PORTABLE` is set, else
+//! `%APPDATA%\HHD\hhd.jsonc`. On load, when both `hhd.jsonc`
+//! and the legacy per-frontend file exist, the newer one wins
+//! (a stale egui-era `hhd.jsonc` must not shadow current
+//! settings); saves always go to `hhd.jsonc`. Keys mirror the
+//! former egui frontend's where
+//! they exist (fmt_*, inspector_*, export_*, font_*, theme,
+//! config_mode) so portable configs stay usable across builds.
 
 use hhd_core::document::OffsetBase;
 use hhd_core::encoding::TextCharset;
@@ -190,11 +194,12 @@ impl Default for Settings {
 pub fn settings_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let portable = dir.join("hhd-win32.json");
+            let portable = dir.join("hhd.jsonc");
+            let legacy = dir.join("hhd-win32.json");
             let portable_env = std::env::var_os("HHD_PORTABLE")
                 .map(|v| v != "0")
                 .unwrap_or(false);
-            if portable.exists() || portable_env {
+            if portable.exists() || legacy.exists() || portable_env {
                 return portable;
             }
         }
@@ -202,18 +207,106 @@ pub fn settings_path() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("hhd"));
-    base.join("HHD").join("hhd-win32.json")
+    base.join("HHD").join("hhd.jsonc")
+}
+
+/// Legacy per-frontend config name, sibling of `path`.
+fn legacy_sibling(path: &Path) -> PathBuf {
+    path.with_file_name("hhd-win32.json")
 }
 
 pub fn load_settings(path: &Path) -> Settings {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Some(text) = read_config(path) else {
         return Settings::default();
     };
-    match serde_json::from_str::<serde_json::Value>(&text) {
+    match serde_json::from_str::<serde_json::Value>(&strip_jsonc(&text)) {
         Ok(v) => settings_from_json(&v),
         Err(_) => Settings::default(),
     }
 }
+
+/// Read the config at `path`, honouring the legacy sibling for
+/// the canonical hhd.jsonc name: whichever of the two exists
+/// newer (mtime) wins, so a stale egui-era hhd.jsonc does not
+/// shadow a newer hhd-win32.json (and vice versa).
+fn read_config(path: &Path) -> Option<String> {
+    if path.file_name() != Some(std::ffi::OsStr::new("hhd.jsonc")) {
+        return std::fs::read_to_string(path).ok();
+    }
+    let legacy = legacy_sibling(path);
+    let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let use_legacy = matches!((mtime(path), mtime(&legacy)), (Some(c), Some(l)) if l > c)
+        || (mtime(path).is_none() && mtime(&legacy).is_some());
+    let (first, second) = if use_legacy { (legacy.as_path(), path) } else { (path, legacy.as_path()) };
+    std::fs::read_to_string(first)
+        .or_else(|_| std::fs::read_to_string(second))
+        .ok()
+}
+
+/// Minimal JSONC tolerance for hand-edited configs: strip `//`
+/// and `/* */` comments and trailing commas (string-aware) so
+/// serde_json accepts hhd.jsonc files like the former egui
+/// frontend wrote (starting with a `// HHD settings` header).
+fn strip_jsonc(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            out.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_str = true;
+                out.push(b);
+                i += 1;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b'}' | b']' => {
+                // Drop a trailing comma before the closer.
+                let mut j = out.len();
+                while j > 0 && matches!(out[j - 1], b' ' | b'\t' | b'\r' | b'\n') {
+                    j -= 1;
+                }
+                if j > 0 && out[j - 1] == b',' {
+                    out.remove(j - 1);
+                }
+                out.push(b);
+                i += 1;
+            }
+            _ => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+
 
 /// Set/clear the readonly attribute (HxD "configuration readonly" modes).
 pub fn set_readonly(path: &Path, on: bool) {
@@ -313,7 +406,8 @@ pub fn save_settings_to(path: &Path, s: &Settings) -> std::io::Result<()> {
         "export_src_chars_per_line": s.export_src_chars,
         "export_src_bytes_per_line": s.export_src_bytes,
     });
-    std::fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default() + "\n")
+    let body = serde_json::to_string_pretty(&v).unwrap_or_default();
+    std::fs::write(path, format!("// HHD settings (JSONC: comments and trailing commas are OK)\n{body}\n"))
 }
 
 fn settings_from_json(v: &serde_json::Value) -> Settings {
@@ -457,7 +551,7 @@ mod tests {
     fn roundtrip() {
         let dir = std::env::temp_dir().join("hhd-win32-settings-test");
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("hhd-win32.json");
+        let path = dir.join("hhd.jsonc");
         let _ = std::fs::remove_file(&path);
         let mut s = Settings::default();
         s.ask_on_size_change = false;
@@ -482,6 +576,37 @@ mod tests {
         save_settings_to(&path, &s).unwrap();
         assert_eq!(load_settings(&path), s);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_file_migrates_to_jsonc() {
+        // Own temp dir: tests run in parallel and roundtrip()
+        // writes hhd.jsonc in the shared one.
+        let dir = std::env::temp_dir().join("hhd-win32-settings-test-legacy");
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("hhd-win32.json");
+        let canonical = dir.join("hhd.jsonc");
+        let _ = std::fs::remove_file(&legacy);
+        let _ = std::fs::remove_file(&canonical);
+        let mut s = Settings::default();
+        s.bytes_per_row = 24;
+        save_settings_to(&legacy, &s).unwrap();
+        // Canonical absent: legacy migrates in.
+        assert_eq!(load_settings(&canonical), s);
+        // Once hhd.jsonc is written (newer), it wins.
+        let mut newer = s.clone();
+        newer.bytes_per_row = 32;
+        save_settings_to(&canonical, &newer).unwrap();
+        assert_eq!(load_settings(&canonical), newer);
+        let _ = std::fs::remove_file(&legacy);
+        let _ = std::fs::remove_file(&canonical);
+    }
+
+    #[test]
+    fn jsonc_comments_and_trailing_commas() {
+        let good = strip_jsonc("// hi\n{\"a\": 1, /* x */ \"b\": \"//not a comment\",}\n");
+        let v: serde_json::Value = serde_json::from_str(&good).unwrap();
+        assert_eq!(v["b"], "//not a comment");
     }
 
     #[test]

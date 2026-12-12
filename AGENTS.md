@@ -26,8 +26,10 @@ crates/hhd-wayland/ FRONTEND (Linux-only): raw Wayland protocol + Cairo
                    hhd-win32 via a custom widget toolkit (ui.rs:
                    buttons/text fields/combos/menus/tabs/dialogs).
                    Binary `hhd`. Settings in
-                   ~/.config/hhd/hhd-wayland.json (separate from
-                   hhd-win32.json). Event loop wakes via prepare_read +
+                   ~/.config/hhd/hhd.jsonc (shared config name
+                   with hhd-win32; legacy hhd-wayland.json /
+                   hhd-win32.json still read as fallback).
+                   Event loop wakes via prepare_read +
                    poll timeout (caret blink; wl_surface.frame is NOT
                    delivered periodically on KWin). Printing via CUPS
                    `lp` (needs lp on PATH; -d falls back to first
@@ -41,7 +43,7 @@ crates/hhd-win32/  FRONTEND (Windows-only): pure Win32 API via
                    Special editors inspector, bottom Results pane,
                    segmented status bar). Per-monitor DPI aware v2
                    (HxD itself is DPI-unaware/blurry at 200%). Binary
-                   `hhd`. Settings in %APPDATA%\HHD\hhd-win32.json.
+                   `hhd`. Settings in %APPDATA%\HHD\hhd.jsonc.
                    Non-Windows builds stub out.
 ```
 
@@ -112,10 +114,18 @@ Pinned deps (do not casually upgrade): `rfd` 0.15, `iced-x86` 1.21+,
 
 ## Settings persistence (per frontend)
 
-- Windows frontend (`hhd-win32`): `%APPDATA%\HHD\hhd-win32.json`; portable
-  beside the exe if `hhd-win32.json` exists there or `HHD_PORTABLE` set.
-- Linux frontend (`hhd-wayland`): `$XDG_CONFIG_HOME/hhd/hhd-wayland.json`
+- Windows frontend (`hhd-win32`): `%APPDATA%\HHD\hhd.jsonc`; portable
+  beside the exe if `hhd.jsonc` (or legacy `hhd-win32.json`) exists
+  there or `HHD_PORTABLE` set.
+- Linux frontend (`hhd-wayland`): `$XDG_CONFIG_HOME/hhd/hhd.jsonc`
   (or `~/.config/hhd/`).
+- Both loaders pick the newer (mtime) of `hhd.jsonc` and the
+  legacy per-frontend file (`hhd-win32.json` /
+  `hhd-wayland.json`) — a stale egui-era `hhd.jsonc` must not
+  shadow current settings; saves always write `hhd.jsonc`
+  (first save migrates). Content is JSONC: loaders tolerate
+  `//`/`/* */` comments and trailing commas, saves write a
+  `// HHD settings` header line.
 - Keys mirror each other where they exist (`ask_on_size_change`, `offset_base`,
   `bytes_per_row`, `charset` (by label), `show_inspector`, `adapt_width`,
   `visible_columns`, `byte_group`, `recent_files`, …). Saved when "Do not
@@ -214,7 +224,7 @@ full DOS/Mac/EBCDIC charset tables, data comparison (Ctrl+K, F6),
 printing (Ctrl+P, Win32 PrintDlg+GDI), and the Options dialog
 (Extras > Options, Ctrl+Alt+O: General/View/Format/Data-inspector/
 Export pages editing a draft Settings copy, persisted per frontend
-(hhd-win32.json / hhd-wayland.json)).
+(hhd.jsonc)).
 Remaining known gap vs HxD: disk/RAM editors (out of scope).
 
 **Linux frontend (`hhd-wayland`, verified live 2026-12-11 on Fedora 45,
@@ -223,7 +233,7 @@ KDE Wayland; brought to parity with `hhd-win32` 2026-12-12):**
 `FileSource::open` is Windows-gated). The frontend speaks raw Wayland
 protocol + Cairo SHM painting (no toolkit), app_id `hhd` (matches
 `packaging/hhd.desktop` + icon), settings in
-`$XDG_CONFIG_HOME/hhd/hhd-wayland.json`. Clipboard via `wl_data_device`;
+`$XDG_CONFIG_HOME/hhd/hhd.jsonc`. Clipboard via `wl_data_device`;
 `rfd` dialogs verified through the xdg portal (native KDE Open dialog).
 Deliverables: `build.sh` (release parity with `build.bat`),
 `strip = true` in the release profile, `packaging/hhd.desktop` +

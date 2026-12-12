@@ -49,7 +49,8 @@ array), save selection, file tools (Split / Concatenate /
 Shredder), data comparison (diff cycling with F6/Shift+F6),
 printing (PrintDlg + GDI hex dump), bookmarks (Ctrl+0-9),
 context menus (editor + inspector). Settings persist to
-`%APPDATA%\HHD\hhd-win32.json` (separate from `hhd.jsonc`).
+`%APPDATA%\HHD\hhd.jsonc` (shared config name with the Wayland
+frontend; a legacy `hhd-win32.json` is still read as fallback).
 
 Not yet: dual-pane comparison view (F6 cycling only), disk/RAM
 editors (out of scope, menu items show an explanation), tiled

@@ -220,24 +220,105 @@ impl Default for WSettings {
     }
 }
 
+/// Read the config honouring the legacy sibling: whichever of
+/// hhd.jsonc / hhd-wayland.json exists newer (mtime) wins, so a
+/// stale egui-era hhd.jsonc does not shadow current settings.
+fn read_config_text() -> Option<String> {
+    let canonical = settings_path();
+    let legacy = canonical.with_file_name("hhd-wayland.json");
+    let mtime = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let use_legacy = matches!((mtime(&canonical), mtime(&legacy)), (Some(c), Some(l)) if l > c)
+        || (mtime(&canonical).is_none() && mtime(&legacy).is_some());
+    let (first, second) = if use_legacy { (&legacy, &canonical) } else { (&canonical, &legacy) };
+    std::fs::read_to_string(first)
+        .or_else(|_| std::fs::read_to_string(second))
+        .ok()
+}
+
+/// Minimal JSONC tolerance for hand-edited configs: strip `//`
+/// and `/* */` comments and trailing commas (string-aware) so
+/// serde_json accepts hhd.jsonc files like the former egui
+/// frontend wrote (starting with a `// HHD settings` header).
+fn strip_jsonc(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            out.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_str = true;
+                out.push(b);
+                i += 1;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b'}' | b']' => {
+                // Drop a trailing comma before the closer.
+                let mut j = out.len();
+                while j > 0 && matches!(out[j - 1], b' ' | b'\t' | b'\r' | b'\n') {
+                    j -= 1;
+                }
+                if j > 0 && out[j - 1] == b',' {
+                    out.remove(j - 1);
+                }
+                out.push(b);
+                i += 1;
+            }
+            _ => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn settings_path() -> PathBuf {
+    // Canonical config name shared with the Win32 frontend;
+    // load_settings picks the newer of hhd.jsonc and the legacy
+    // hhd-wayland.json sibling, saves always write hhd.jsonc.
     if let Some(x) = std::env::var_os("XDG_CONFIG_HOME") {
         if !x.is_empty() {
-            return PathBuf::from(x).join("hhd/hhd-wayland.json");
+            return PathBuf::from(x).join("hhd/hhd.jsonc");
         }
     }
     if let Some(h) = std::env::var_os("HOME") {
-        return PathBuf::from(h).join(".config/hhd/hhd-wayland.json");
+        return PathBuf::from(h).join(".config/hhd/hhd.jsonc");
     }
-    std::env::temp_dir().join("hhd-wayland.json")
+    std::env::temp_dir().join("hhd.jsonc")
 }
 
 fn load_settings() -> WSettings {
     let mut s = WSettings::default();
-    let Ok(text) = std::fs::read_to_string(settings_path()) else {
+    let Some(text) = read_config_text() else {
         return s;
     };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&strip_jsonc(&text)) else {
         return s;
     };
     let get = |k: &str| v.get(k);
@@ -580,7 +661,8 @@ fn save_settings(s: &WSettings) {
         "export_src_chars_per_line": s.export_src_chars,
         "export_src_bytes_per_line": s.export_src_bytes,
     });
-    let _ = std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap_or_default());
+    let body = serde_json::to_string_pretty(&v).unwrap_or_default();
+    let _ = std::fs::write(&path, format!("// HHD settings (JSONC: comments and trailing commas are OK)\n{body}"));
     if s.config_mode == "preserve_readonly" {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444));
@@ -8764,6 +8846,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jsonc_comments_and_trailing_commas() {
+        let good = strip_jsonc("// hi\n{\"a\": 1, /* x */ \"b\": \"//not a comment\",}\n");
+        let v: serde_json::Value = serde_json::from_str(&good).unwrap();
+        assert_eq!(v["b"], "//not a comment");
+        assert_eq!(v["a"], 1);
+    }
 
     #[test]
     fn goto_begin_absolute() {

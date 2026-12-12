@@ -76,8 +76,9 @@ bar with submenus, tabs, modal dialogs, splitters, scroll regions):
   selection, page range) spooling the Editor-view dump to the
   default destination (else first queue), mirroring the Windows
   build's limits and status/error texts. Requires `lp` on PATH.
-- Settings (`~/.config/hhd/hhd-wayland.json`, separate from
-  hhd-win32.json): size-change prompt, offset base,
+- Settings (`~/.config/hhd/hhd.jsonc`, shared config name with
+  the Win32 frontend; a legacy `hhd-wayland.json` is still read
+  as fallback and migrated on first save): size-change prompt, offset base,
   bytes-per-row, charset, inspector, adapt-width, visible
   columns, byte group, hex case, backups (.bak on save),
   open-maximized, parallel-instances (stored), config reset
