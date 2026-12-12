@@ -259,6 +259,16 @@ impl Builder {
                 SendMessageW(hwnd, TCM_INSERTITEMW, i, &mut tc as *mut _ as isize);
             }
             SendMessageW(hwnd, TCM_SETCURSEL, 0, 0);
+            // Shrink to the tab row: the created height leaves a
+            // white strip below the tabs (tab client area).
+            // TCM_GETITEMRECT = 0x130A.
+            let mut ir = std::mem::zeroed::<RECT>();
+            if SendMessageW(hwnd, 0x130A, 0, &mut ir as *mut _ as isize) != 0 && ir.bottom > 0 {
+                let mut wr = std::mem::zeroed::<RECT>();
+                GetWindowRect(hwnd, &mut wr);
+                let h = ir.bottom + scale(2, self.dpi);
+                SetWindowPos(hwnd, 0 as HWND, 0, 0, wr.right - wr.left, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
         }
         hwnd
     }
@@ -2053,7 +2063,7 @@ pub fn options_dialog(parent: HWND, draft: &crate::settings::Settings) -> Option
         b.edit(OPT_FONT_PATH, &font_path_text, 110, 410, 330, 22);
         b.button(OPT_FONT_PATH_BTN, "...", 448, 410, 36, 22);
         // ---- View ----
-        b.groupbox_id(350, "Layout", 12, 48, 536, 176);
+        b.groupbox_id(350, "Layout", 12, 48, 536, 208);
         b.checkbox(OPT_ADAPT, "Fit to window width", 24, 68, 220, 20, d.adapt_width);
         b.checkbox(OPT_SHOWINSP, "Show Data inspector", 260, 68, 200, 20, d.show_inspector);
         b.checkbox(OPT_SHOWRES, "Show Results pane", 24, 92, 220, 20, d.show_results);
@@ -2061,22 +2071,22 @@ pub fn options_dialog(parent: HWND, draft: &crate::settings::Settings) -> Option
         b.combo_edit(OPT_BPR, &bpr_text, 24, 142, 180, 24);
         b.label_id(352, "Visible columns:", 230, 122, 140, 18);
         b.combo(OPT_VISCOL, &["Hex and text", "Hex only", "Text only"], vis_sel, 230, 142, 180, 24);
-        b.groupbox_id(353, "Byte group size", 424, 84, 124, 126);
+        b.groupbox_id(353, "Byte group size", 424, 104, 124, 140);
         for i in 0..5 {
             let vals = ["1 byte", "2 bytes", "4 bytes", "8 bytes", "16 bytes"];
-            b.radio(OPT_GROUP0 + i as i32, vals[i], 438, 106 + i as i32 * 22, 100, 20, i == 0, group_sel == i);
+            b.radio(OPT_GROUP0 + i as i32, vals[i], 438, 126 + i as i32 * 22, 100, 20, i == 0, group_sel == i);
         }
-        b.groupbox_id(354, "Text encoding", 12, 236, 264, 118);
+        b.groupbox_id(354, "Text encoding", 12, 268, 264, 118);
         for i in 0..4 {
-            b.radio(OPT_ENC0 + i as i32, cs_labels[i], 24, 258 + i as i32 * 22, 220, 20, i == 0, enc_sel == i as i32);
+            b.radio(OPT_ENC0 + i as i32, cs_labels[i], 24, 290 + i as i32 * 22, 220, 20, i == 0, enc_sel == i as i32);
         }
-        b.groupbox_id(355, "Offset base", 288, 236, 260, 118);
+        b.groupbox_id(355, "Offset base", 288, 268, 260, 118);
         for (i, lab) in ["hexadecimal (16)", "decimal (10)", "octal (8)"].iter().enumerate() {
-            b.radio(OPT_BASE0 + i as i32, lab, 300, 258 + i as i32 * 22, 220, 20, i == 0, base_sel == i);
+            b.radio(OPT_BASE0 + i as i32, lab, 300, 290 + i as i32 * 22, 220, 20, i == 0, base_sel == i);
         }
-        b.groupbox_id(356, "Hexadecimal numbers capitalization", 12, 366, 536, 64);
-        b.radio(OPT_CASE0, "Upper case (ABCDEF)", 24, 388, 240, 20, true, d.hex_upper);
-        b.radio(OPT_CASE0 + 1, "Lower case (abcdef)", 290, 388, 240, 20, false, !d.hex_upper);
+        b.groupbox_id(356, "Hexadecimal numbers capitalization", 12, 398, 536, 88);
+        b.radio(OPT_CASE0, "Upper case (ABCDEF)", 24, 420, 240, 20, true, d.hex_upper);
+        b.radio(OPT_CASE0 + 1, "Lower case (abcdef)", 24, 442, 240, 20, false, !d.hex_upper);
         // ---- Data inspector ----
         b.groupbox_id(410, "Available data types", 12, 48, 536, 340);
         let lv = b.listview(OPT_INSP_LIST, 24, 68, 440, 260);
