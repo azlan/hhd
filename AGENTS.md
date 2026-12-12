@@ -227,6 +227,84 @@ cairo-devel` (pkg-config modules wayland-client, xkbcommon, cairo).
 GUI automation on Linux: `wdotool` (KDE libei portal, cached token) for
 key/click/window ops + Pillow `ImageGrab` screenshots — see GUI testing
 lessons.
+
+## Wayland parity backlog (hhd-wayland vs hhd-win32)
+
+`hhd-win32` is the reference frontend (features land there first and are
+live-verified against HxD). `hhd-wayland` (`crates/hhd-wayland/src/main.rs`
++ `ui.rs`) lags it. Work top-to-bottom; verify each item live on KDE
+Wayland (wdotool + Pillow screenshots, assert on saved bytes + wl-paste)
+and keep settings JSON keys identical to the win32 names in
+`hhd-win32/src/settings.rs` so the two files stay interchangeable.
+
+1. **Settings + Options (biggest gap).** `WSettings` (main.rs ~54) has 11
+   fields vs ~70 in win32 `Settings`. Port the missing fields/JSON keys:
+   `create_backup`, `endian`, `hex_basis`, `inspector_w`, `results_h`,
+   `show_results`, find-state (`find_text/replace_text/find_tab/
+   find_case_insensitive/find_direction/find_utf16/find_int_text/
+   find_int_bits/find_endian/find_float_text/find_float_kind/
+   replace_prompt`), `font_family/font_size/font_path`, `fmt_*` (per-element
+   fg/bg/bold/italic/underline for offset/data/odd/modified/selection),
+   `inspector_hidden/inspector_order/inspector_renames`,
+   `export_src_bytes/export_src_chars/export_src_chars_mode`, `notify_*`,
+   `warn_disk_write`, `open_disks_readonly`, `config_mode`, `theme`
+   (win32 stores it but does not apply it either). Replace the single-page
+   Options dialog (main.rs ~3498) with the HxD 5-tab layout mirroring
+   win32 `dialogs.rs::options_dialog` — General/Format/View/Data
+   inspector/Export. Windows-only bits (Explorer verbs, config
+   readonly-file modes) can be stubbed out explicitly, not silently
+   half-ported. Format page: element list, fg/bg colour combos with
+   swatches (owner-drawn; verify row height ≥ font + descender room —
+   win32 needed an explicit item-height fix for clipped g/y), attributes,
+   live preview repaint, font choice (no GTK font dialog on Wayland:
+   use a fontconfig-discovered family combo + size, and document it).
+   Data-inspector page: hide checklist, up/down reorder, rename modal,
+   Reset (win32 `OPT_INSP_*` is the reference).
+2. **Paint wiring for fmt_*.** Hex paint (main.rs ~636) hardcodes colours
+   and `draw_str` (~693) hardcodes Monospace 14. Wire settings colours/
+   backgrounds/fonts like win32 `hexview.rs`: element resolution order
+   selection > modified > odd > data (undefined stays grey), per-element
+   bold/italic/underline (Cairo slant/weight; underline needs a manual
+   line or Cairo attr — decide and note it).
+3. **Results pane structure.** Win32/HxD have a bottom pane with
+   Checksum/Search-result tabs and toggle semantics (View entry hides
+   when already showing that tab; checkmarks reflect visible+tab).
+   Wayland has Checksums as a modal dialog and a separate
+   `search_results_open` bool. Either port the pane (recommended) or
+   document the deliberate divergence. Caution from a win32 bug
+   (d799492): hiding then re-showing must restore *visibility* of the tab
+   control and list, not just their rects.
+4. **Editor/input parity.** Caret blink (~530 ms, resets on movement;
+   ghost steady — win32 main.rs timer + hexview paint); Go-to centres
+   the target row (`scroll_row = row − visible/2` clamped — port
+   win32 `Tab::move_to_centered` to `goto_apply` ~4040, which currently
+   uses minimal `ensure_visible`); after-dialog focus must return to
+   the editor with the caret blinking (win32 fixed this in e296f80 —
+   test goto → type immediately); mouse-drag selection extension with
+   HxD slot-0 snap semantics (see HxD behaviour model above); bookmarks
+   Ctrl(+Shift)+0–9; inspector inline value editing; dual-pane data
+   comparison (Ctrl+K/F6). Confirm-dialog tick box must not close the
+   dialog on click and must persist `ask_on_size_change=false` (win32
+   bug 2572130 — verify, don't assume).
+5. **Status bar.** Currently one text run (main.rs ~2893) with no
+   segments. If segmented: HxD semantics probed live — Ins key toggles
+   overwrite/insert; mode segment single-click = no-op, double-click =
+   toggle; Offset segment click → Go to; Block segment → Select block.
+6. **Persistence/window.** Wayland compositors own placement (clients
+   cannot set x/y) — window_x/y does not port. Doable: initial size +
+   maximized request via xdg_toplevel, persisted inspector width
+   (drag exists ~2850 but is not saved), results-pane height, `endian`/
+   `hex_basis` (exist in memory, reset each launch), find-dialog state,
+   `.bak` backup-on-save (`create_backup`, default on in win32),
+   `--readonly` launch flag with Save-As gate (win32 parity).
+7. **Cleanup.** Remove leftover `eprintln!` debug spam (keymap/loop
+   paths ~3098, 4124, 4332+, 4382, 4609) and fix the stale
+   "use the X11 (egui) build" fallback message (~4535).
+8. **Not applicable — skip deliberately:** Explorer shell verbs,
+   PrintDlg/GDI printing (CUPS deferrable; keep the unsupported stub),
+   per-monitor-DPI dialog centering (dialogs are embedded in the main
+   window already).
+
 Known approximations: adapt-width formula includes text column width
 (HxD appears to overflow text under the inspector at 44 cols);
 double-click word = identifier run in text column only (one HxD probe
@@ -238,18 +316,19 @@ byte-exact).
 ## Conventions
 
 - Comments concise (`//` why, not what). No emojis in code/UI text.
-- Verify with `cargo test --workspace` **and** a live PyAutoGUI pass for
-  any input/focus/rendering change. Logic areas that GUI automation
-  covers only flakily (selection model, find directions, replace
-  prompt, excerpt layout, save/close-all) have deterministic unit
-  tests in `app.rs`/`hhd-core` — prefer adding those over more
-  PyAutoGUI steps; keep one manual GUI smoke pass per release
-  (launch, click-caret placement, type+save byte assert, open
-  Find/Replace/Search-all). Rebuild `target\release` before
-  handing off a binary for the user to try (debug egui feels sluggish —
-  don't judge performance from it). Unit tests must isolate from machine
-  state: `App::new` loads `hhd.jsonc`, so tests reset
-  `confirm_size_suppress` (see `app_with` in app.rs tests).
+- Verify with `cargo test -p hhd-core -p hhd-cli -p hhd-win32` **and** a
+  live GUI pass for any input/focus/rendering change (Windows:
+  PyAutoGUI/pywinauto; Linux: wdotool/Pillow). Logic areas that GUI
+  automation covers only flakily (selection model, find directions,
+  replace prompt, excerpt layout, pane toggles) have deterministic unit
+  tests (`hhd-core`, `hhd-win32/src/tab.rs`, `settings.rs`) — prefer
+  adding those over more automation steps; keep one manual GUI smoke
+  pass per release (launch, click-caret placement, type+save byte
+  assert, open Find/Replace/Search-all, Options). Rebuild
+  `target\release` (after `taskkill /IM hhd.exe /F`) before handing off
+  a binary for the user to try (debug builds feel sluggish — don't
+  judge performance from them). Unit tests must isolate from machine
+  state: settings tests use temp-dir paths, never the real config dir.
 - Git: repo initialized 2026-12-11 (`851514a` initial commit on `main`,
   identity already configured). Commit proactively at sensible,
   verified checkpoints (tests green + live check for GUI changes);
