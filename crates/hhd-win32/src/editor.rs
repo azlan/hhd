@@ -258,7 +258,9 @@ pub unsafe extern "system" fn hex_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: i
                 app.invalidate_hex();
                 0
             }
-            WM_KEYDOWN => {
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                // SYSKEYDOWN: Alt+key combos (e.g. Alt+Ins) arrive here,
+                // not as WM_KEYDOWN.
                 let vk = wp as u16;
                 let ctrl = key_down(VK_CONTROL);
                 let shift = key_down(VK_SHIFT);
@@ -857,7 +859,7 @@ pub unsafe extern "system" fn splitter_wndproc(hwnd: HWND, msg: u32, wp: usize, 
 
 pub unsafe extern "system" fn status_subclass_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize, _id: usize, _data: usize) -> LRESULT {
     unsafe {
-        if msg == WM_LBUTTONDOWN {
+        if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK {
             let app_ptr = app_of(hwnd);
             if !app_ptr.is_null() {
                 let app = &mut *app_ptr;
@@ -876,11 +878,30 @@ pub unsafe extern "system" fn status_subclass_proc(hwnd: HWND, msg: u32, wp: usi
                                 }
                             }
                             4 => {
-                                if let Some(tab) = app.active_tab_mut() {
-                                    tab.insert_mode = !tab.insert_mode;
+                                // HxD: single click does nothing; double-click
+                                // toggles overwrite/insert (like the Ins key).
+                                // The status class may deliver the second
+                                // press as WM_LBUTTONDBLCLK instead of a
+                                // second WM_LBUTTONDOWN; accept either path
+                                // (exactly one toggle per double-click).
+                                let dbl = if msg == WM_LBUTTONDBLCLK {
+                                    app.mode_seg_last_click = None;
+                                    true
+                                } else {
+                                    let now = std::time::Instant::now();
+                                    let d = app
+                                        .mode_seg_last_click
+                                        .map_or(false, |t| now.duration_since(t) < std::time::Duration::from_millis(500));
+                                    app.mode_seg_last_click = if d { None } else { Some(now) };
+                                    d
+                                };
+                                if dbl {
+                                    if let Some(tab) = app.active_tab_mut() {
+                                        tab.insert_mode = !tab.insert_mode;
+                                    }
+                                    app.update_status();
+                                    app.invalidate_hex();
                                 }
-                                app.update_status();
-                                app.invalidate_hex();
                             }
                             _ => {}
                         }

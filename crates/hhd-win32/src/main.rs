@@ -198,6 +198,7 @@ pub struct App {
 
     pub caret_blink_on: bool,
     pub blink_last: Instant,
+    pub mode_seg_last_click: Option<Instant>,
 
     pub compare: Option<CompareState>,
 
@@ -366,6 +367,7 @@ impl App {
             inspector_caret: None,
             caret_blink_on: true,
             blink_last: Instant::now(),
+            mode_seg_last_click: None,
             compare: None,
             search_results: Vec::new(),
             search_row: None,
@@ -3537,15 +3539,15 @@ fn build_accelerators() -> HACCEL {
             a(0x47, 8, IDM_GOTO),
             a(0x45, 8, IDM_SELECT_BLOCK),
             a(0x50, 8, IDM_PRINT),
-            a(0x2D, 8, IDM_COPY),       // Ctrl+Insert
-            a(0x2D, 2, IDM_PASTE_INS),  // Shift+Insert
-            a(0x2D, 4, IDM_COPY_OFFSET), // Alt+Insert
+            // No Insert accelerators: FVIRTKEY matching swallows plain
+            // Ins (which must toggle overwrite/insert). All Ins combos
+            // are handled in hex_keydown instead.
             a(0x44, 8 | 4, IDM_INSP_TOGGLE), // Ctrl+Alt+D
             a(0x43, 8 | 4, IDM_CHECKSUM_PANE), // Ctrl+Alt+C
             a(0x53, 8 | 4, IDM_SEARCH_PANE), // Ctrl+Alt+S
             a(0x4F, 8 | 4, IDM_OPTIONS), // Ctrl+Alt+O
+            a(0x72, 2, IDM_FIND_PREV),  // Shift+F3 (before plain F3)
             a(0x72, 0, IDM_FIND_NEXT),  // F3
-            a(0x72, 2, IDM_FIND_PREV),  // Shift+F3
             a(0x74, 0, 0),              // placeholder removed below
             a(0x76, 0, IDM_REFRESH),    // F5
             a(0x75, 0, IDM_COMPARE_NEXT), // F6
