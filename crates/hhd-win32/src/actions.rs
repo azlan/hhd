@@ -1283,7 +1283,7 @@ impl App {
             Ok(off) => {
                 let bpr = self.effective_bpr_pub();
                 if let Some(tab) = self.active_tab_mut() {
-                    tab.move_to(off.min(len), bpr, false);
+                    tab.move_to_centered(off.min(len), bpr);
                 }
             }
             Err(e) => error_box(parent, &e),

@@ -147,6 +147,18 @@ impl Tab {
         self.apply_slot_move(offset, 0, extend, bpr);
     }
 
+    /// Move caret to `offset` and centre its row in the viewport
+    /// (Go-to behaviour), clamped to the document's scroll range.
+    pub fn move_to_centered(&mut self, offset: Offset, bpr: usize) {
+        self.move_to(offset, bpr, false);
+        let bpru = bpr.max(1) as u64;
+        let vis = self.visible_rows.max(1);
+        let row = self.caret / bpru;
+        let total = if self.doc.len() == 0 { 1 } else { self.doc.len().div_ceil(bpru) };
+        let max_scroll = total.saturating_sub(vis);
+        self.scroll_row = row.saturating_sub(vis / 2).min(max_scroll);
+    }
+
     pub fn plain_right(&mut self, bpr: usize, extend: bool) {
         self.apply_slot_move(self.caret + 1, 0, extend, bpr);
     }
@@ -231,6 +243,21 @@ mod tests {
         let mut t2 = Tab::new(HexDocument::from_memory(b"Hello".to_vec()));
         t2.plain_right(16, true);
         assert_eq!(t2.selection_range(), Some((0, 1)));
+    }
+
+    #[test]
+    fn move_to_centered_scrolls_target_mid_viewport() {
+        let mut t = Tab::new(HexDocument::from_memory(vec![0u8; 0x10000]));
+        t.visible_rows = 10;
+        t.move_to_centered(0x800, 16);
+        assert_eq!(t.caret, 0x800);
+        assert_eq!(t.scroll_row, 0x80 - 5);
+        // clamped at the start...
+        t.move_to_centered(0x10, 16);
+        assert_eq!(t.scroll_row, 0);
+        // ...and at EOF (total rows 0x1000, max scroll 0x1000-10)
+        t.move_to_centered(0x10000, 16);
+        assert_eq!(t.scroll_row, 0x1000 - 10);
     }
 
     #[test]
