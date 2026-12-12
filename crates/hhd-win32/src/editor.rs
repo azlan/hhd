@@ -287,17 +287,20 @@ pub unsafe extern "system" fn hex_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: i
                 0
             }
             WM_CONTEXTMENU => {
-                let x = (lp & 0xFFFF) as i32;
-                let y = ((lp >> 16) & 0xFFFF) as i32;
-                let pt = if x == -1 && y == -1 {
-                    // keyboard invocation (Shift+F10 / Menu key): caret pos
-                    caret_screen_point(app, hwnd)
+                // lp is already in SCREEN coordinates (signed 16-bit
+                // halves); -1/-1 means keyboard invocation (Shift+F10).
+                // TrackPopupMenu wants screen coords; the inside-
+                // selection hit test wants client coords.
+                let sx = lp as i16 as i32;
+                let sy = (lp >> 16) as i16 as i32;
+                let (pt, cx, cy) = if sx == -1 && sy == -1 {
+                    (caret_screen_point(app, hwnd), -1, -1)
                 } else {
-                    let mut p = POINT { x, y };
-                    ClientToScreen(hwnd, &mut p);
-                    p
+                    let mut cp = POINT { x: sx, y: sy };
+                    ScreenToClient(hwnd, &mut cp);
+                    (POINT { x: sx, y: sy }, cp.x, cp.y)
                 };
-                show_hex_context_menu(app, pt.x, pt.y, x, y);
+                show_hex_context_menu(app, pt.x, pt.y, cx, cy);
                 0
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -544,16 +547,18 @@ pub unsafe extern "system" fn inspector_wndproc(hwnd: HWND, msg: u32, wp: usize,
                 0
             }
             WM_CONTEXTMENU => {
-                let x = (lp & 0xFFFF) as i32;
-                let y = ((lp >> 16) & 0xFFFF) as i32;
-                let mut p = if x == -1 && y == -1 {
+                // lp is already in SCREEN coordinates (see hex view).
+                let sx = lp as i16 as i32;
+                let sy = (lp >> 16) as i16 as i32;
+                let p = if sx == -1 && sy == -1 {
                     let mut r = std::mem::zeroed::<RECT>();
                     GetClientRect(hwnd, &mut r);
-                    POINT { x: r.left + 10, y: r.top + 10 }
+                    let mut cp = POINT { x: r.left + 10, y: r.top + 10 };
+                    ClientToScreen(hwnd, &mut cp);
+                    cp
                 } else {
-                    POINT { x, y }
+                    POINT { x: sx, y: sy }
                 };
-                ClientToScreen(hwnd, &mut p);
                 let menu = CreatePopupMenu();
                 AppendMenuW(menu, MF_STRING, crate::IDM_OPTIONS as usize, wide("Options...").as_ptr());
                 let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN, p.x, p.y, 0, app.main_hwnd, std::ptr::null());
