@@ -979,20 +979,37 @@ enum Dialog {
         scope_all: bool,
     },
     Split {
-        src: Option<PathBuf>,
-        part_size: String,
-        dest_dir: Option<PathBuf>,
-        status: String,
+        src: String,
+        base: String,
+        numbered: bool,
+        preset: usize,
+        custom: String,
+        unit: usize,
     },
     Concat {
-        inputs: Vec<PathBuf>,
-        output: Option<PathBuf>,
-        status: String,
+        files: Vec<PathBuf>,
+        selected: Option<usize>,
+        output: String,
+        scroll: f64,
     },
     Wipe {
-        target: Option<PathBuf>,
-        passes: usize,
-        status: String,
+        files: Vec<PathBuf>,
+        passes: Vec<WipePass>,
+        selected: Option<usize>,
+        random: bool,
+        hex: String,
+        lo: String,
+        hi: String,
+        error: String,
+    },
+    ShredderConfirm {
+        files: Vec<PathBuf>,
+        passes: Vec<WipePass>,
+        selected: Option<usize>,
+        random: bool,
+        hex: String,
+        lo: String,
+        hi: String,
     },
 }
 
@@ -2521,26 +2538,48 @@ impl App {
                 self.dirty = true;
             }
             Action::SplitOpen => {
+                let src = self
+                    .editor()
+                    .doc
+                    .path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
                 self.dialog = Some(Dialog::Split {
-                    src: None,
-                    part_size: "1024".to_string(),
-                    dest_dir: None,
-                    status: String::new(),
+                    src,
+                    base: String::new(),
+                    numbered: true,
+                    preset: 0,
+                    custom: "1".to_string(),
+                    unit: 1,
                 });
             }
             Action::ConcatOpen => {
                 self.dialog = Some(Dialog::Concat {
-                    inputs: Vec::new(),
-                    output: None,
-                    status: String::new(),
+                    files: Vec::new(),
+                    selected: None,
+                    output: String::new(),
+                    scroll: 0.0,
                 });
             }
             Action::ShredderOpen => {
-                self.dialog = Some(Dialog::Wipe {
-                    target: None,
-                    passes: 3,
-                    status: String::new(),
-                });
+                // HxD flow: pick the files first, then configure passes.
+                if let Some(picked) = rfd::FileDialog::new()
+                    .set_title("Delete files (IRREVOCABLY)")
+                    .pick_files()
+                {
+                    if !picked.is_empty() {
+                        self.dialog = Some(Dialog::Wipe {
+                            files: picked,
+                            passes: vec![WipePass::Hex(vec![0])],
+                            selected: Some(0),
+                            random: false,
+                            hex: "00".to_string(),
+                            lo: "0".to_string(),
+                            hi: "255".to_string(),
+                            error: String::new(),
+                        });
+                    }
+                }
             }
             Action::Options => {
                 self.dialog = Some(Dialog::Options {
@@ -3196,6 +3235,19 @@ fn parse_base_value(text: &str, base: OffsetBase) -> Result<u64, String> {
     }
     u64::from_str_radix(digits, radix).map_err(|_| format!("invalid number: {text}"))
 }
+
+/// Split-dialog size presets (HxD labels/values).
+const SPLIT_PRESETS: [(&str, u64); 6] = [
+    ("5¼-Floppy disk (1200 KiB)", 1200 * 1024),
+    ("3½-Floppy disk (1440 KiB)", 1440 * 1024),
+    ("Zip 100 disk (100 MiB)", 100 * 1024 * 1024),
+    ("Zip 200 disk (200 MiB)", 200 * 1024 * 1024),
+    ("CD-ROM (650 MiB)", 650 * 1024 * 1024),
+    ("CD-ROM (700 MiB)", 700 * 1024 * 1024),
+];
+
+/// Split-dialog size units.
+const SPLIT_UNITS: [(&str, u64); 4] = [("Bytes", 1), ("KiB", 1024), ("MiB", 1 << 20), ("GiB", 1 << 30)];
 
 /// Preset Fill pass lists (HxD): Zerobytes = one 00 pass;
 /// DoD Sanitizing = 00, FF, random.
@@ -4468,9 +4520,15 @@ impl App {
                 }
                 return;
             }
-            "wipe_passes" => {
-                if let Some(Dialog::Wipe { passes, .. }) = self.dialog.as_mut() {
-                    *passes = [1, 3, 7][idx];
+            "split_preset" => {
+                if let Some(Dialog::Split { preset, .. }) = self.dialog.as_mut() {
+                    *preset = idx;
+                }
+                return;
+            }
+            "split_unit" => {
+                if let Some(Dialog::Split { unit, .. }) = self.dialog.as_mut() {
+                    *unit = idx;
                 }
                 return;
             }
@@ -4483,6 +4541,7 @@ impl App {
         match self.dialog.as_mut() {
             Some(Dialog::Checksums { scroll, .. })
             | Some(Dialog::Statistics { scroll, .. })
+            | Some(Dialog::Concat { scroll, .. })
             | Some(Dialog::SearchResults { scroll, .. }) => {
                 *scroll = (*scroll - steps as f64 * 36.0).max(0.0);
                 self.dirty = true;
@@ -5336,61 +5395,352 @@ impl App {
                     close = true;
                 }
             }
-            Dialog::Split { src, part_size, dest_dir, status } => {
-                let (content, x_clicked) = ui.dialog(win, "Split file", 480.0, 260.0);
+            Dialog::Split { src, base, numbered, preset, custom, unit } => {
+                let (content, x_clicked) = ui.dialog(win, "Split file", 520.0, 340.0);
                 close = x_clicked;
                 let mut y = content.y;
-                let line = |ui: &mut Ui, y: &mut f64, label: &str, val: &str| {
-                    ui.text(content.x, *y, label, FontKind::Sans, 13.0, ui::C_TEXT);
-                    *y += 20.0;
-                    ui.text(content.x, *y, val, FontKind::Mono, 12.0, ui::C_TEXT_DIM);
-                    *y += 30.0;
-                };
-                line(ui, &mut y, "Source file:", &src.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "(none)".into()));
-                if ui.button("split_src", Rect::new(content.x, y, 110.0, 26.0), "Choose...", true) {
+                ui.text(content.x, y + 3.0, "File to split:", FontKind::Sans, 13.0, ui::C_TEXT);
+                let o1 = ui.text_field("split_src", Rect::new(content.x + 92.0, y, 320.0, 24.0), src, true);
+                if ui.button("split_src_pick", Rect::new(content.x + 416.0, y, 34.0, 24.0), "...", true) {
                     if let Some(p) = rfd::FileDialog::new().set_title("File to split").pick_file() {
-                        *src = Some(p);
+                        *src = p.display().to_string();
                     }
                 }
-                y += 36.0;
-                ui.text(content.x, y, "Part size (bytes):", FontKind::Sans, 13.0, ui::C_TEXT);
+                y += 34.0;
+                ui.text(content.x, y, "Base name for partial files (incl. path):", FontKind::Sans, 13.0, ui::C_TEXT);
                 y += 22.0;
-                ui.text_field("split_size", Rect::new(content.x, y, 140.0, 24.0), part_size, true);
-                y += 32.0;
-                line(ui, &mut y, "Destination folder:", &dest_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "(source folder)".into()));
-                if ui.button("split_dir", Rect::new(content.x, y, 110.0, 26.0), "Choose...", true) {
-                    if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                        *dest_dir = Some(p);
+                let o2 = ui.text_field("split_base", Rect::new(content.x, y, 320.0, 24.0), base, true);
+                if ui.button("split_base_pick", Rect::new(content.x + 324.0, y, 34.0, 24.0), "...", true) {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .set_title("Base name for partial files")
+                        .set_file_name("part")
+                        .save_file()
+                    {
+                        *base = p.display().to_string();
                     }
                 }
-                y += 36.0;
-                if !status.is_empty() {
-                    ui.text(content.x, y, status, FontKind::Sans, 13.0, ui::C_TEXT_DIM);
-                    y += 20.0;
+                y += 38.0;
+                ui.stroke(Rect::new(content.x - 4.0, y - 4.0, content.w + 8.0, 74.0), ui::C_BORDER, 1.0);
+                ui.text(content.x, y, "Naming pattern for partial files", FontKind::Sans, 13.0, ui::C_TEXT);
+                y += 20.0;
+                if ui.radio("split_num", Rect::new(content.x, y, 220.0, 22.0), "Number consecutively", *numbered) {
+                    *numbered = true;
                 }
-                let bx = content.right() - 160.0;
-                if ui.button("dlg_ok", Rect::new(bx, y, 70.0, 26.0), "Split", src.is_some()) {
-                    let size: u64 = part_size.trim().parse().unwrap_or(0);
-                    if size == 0 {
-                        *status = "Part size must be a positive number of bytes".to_string();
-                    } else if let Some(srcp) = src.clone() {
-                        let dir = dest_dir.clone().unwrap_or_else(|| {
-                            srcp.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."))
+                y += 24.0;
+                if ui.radio("split_prompt", Rect::new(content.x, y, 220.0, 22.0), "Prompt for name", !*numbered) {
+                    *numbered = false;
+                }
+                y += 38.0;
+                ui.stroke(Rect::new(content.x - 4.0, y - 4.0, content.w + 8.0, 86.0), ui::C_BORDER, 1.0);
+                ui.text(content.x, y, "Size of partial files", FontKind::Sans, 13.0, ui::C_TEXT);
+                y += 22.0;
+                let preset_labels: Vec<String> = std::iter::once("Custom".to_string())
+                    .chain(SPLIT_PRESETS.iter().map(|(l, _)| l.to_string()))
+                    .collect();
+                let preset_cur = if *preset == 0 {
+                    "Custom".to_string()
+                } else {
+                    SPLIT_PRESETS[*preset - 1].0.to_string()
+                };
+                ui.combo("split_preset", Rect::new(content.x, y, 260.0, 24.0), &preset_cur, &preset_labels);
+                y += 32.0;
+                let o3 = ui.text_field("split_custom", Rect::new(content.x, y, 120.0, 24.0), custom, *preset == 0);
+                let unit_labels: Vec<String> = SPLIT_UNITS.iter().map(|(l, _)| l.to_string()).collect();
+                ui.combo(
+                    "split_unit",
+                    Rect::new(content.x + 126.0, y, 90.0, 24.0),
+                    SPLIT_UNITS[*unit].0,
+                    &unit_labels,
+                );
+                y += 40.0;
+                let do_ok = ui.button("dlg_ok", Rect::new(content.x, y, 70.0, 26.0), "OK", true);
+                if ui.button("dlg_cancel", Rect::new(content.x + 78.0, y, 70.0, 26.0), "Cancel", true) {
+                    close = true;
+                }
+                if matches!(o1, FieldOutcome::Cancelled)
+                    || matches!(o2, FieldOutcome::Cancelled)
+                    || matches!(o3, FieldOutcome::Cancelled)
+                {
+                    close = true;
+                }
+                if do_ok {
+                    let part_size = if *preset == 0 {
+                        let v: u64 = custom.trim().parse().unwrap_or(0);
+                        v.saturating_mul(SPLIT_UNITS[*unit].1)
+                    } else {
+                        SPLIT_PRESETS[*preset - 1].1
+                    };
+                    let srcp = PathBuf::from(src.trim());
+                    let len = std::fs::metadata(&srcp).map(|m| m.len()).unwrap_or(0);
+                    if part_size == 0 || len == 0 {
+                        self.dialog = Some(Dialog::Error {
+                            text: "Enter a file and a part size greater than zero.".to_string(),
                         });
-                        let count = hhd_core::filetools::split_part_count(
-                            std::fs::metadata(&srcp).map(|m| m.len()).unwrap_or(0),
-                            size,
-                        );
-                        let base = dir.join(srcp.file_name().unwrap_or_default());
-                        let names = hhd_core::filetools::split_part_names(&base, count);
-                        match hhd_core::filetools::split_file(&srcp, size, &names) {
-                            Ok(parts) => {
-                                *status = format!("Wrote {} part(s)", parts.len());
+                    } else {
+                        let count = hhd_core::filetools::split_part_count(len, part_size);
+                        let guessed = hhd_core::filetools::split_part_names(Path::new(base.trim()), count);
+                        let mut names: Vec<PathBuf> = Vec::new();
+                        let mut cancelled = false;
+                        if *numbered {
+                            names = guessed;
+                        } else {
+                            for g in &guessed {
+                                let fname = g
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                let mut dlg = rfd::FileDialog::new()
+                                    .set_title("Name for partial file")
+                                    .set_file_name(&fname);
+                                if let Some(parent) = g.parent() {
+                                    dlg = dlg.set_directory(parent.to_path_buf());
+                                }
+                                match dlg.save_file() {
+                                    Some(p) => names.push(p),
+                                    None => {
+                                        cancelled = true;
+                                        break;
+                                    }
+                                }
                             }
-                            Err(e) => *status = e,
+                        }
+                        if cancelled {
+                            self.status_msg = Some("Split cancelled".to_string());
+                            self.dirty = true;
+                        } else {
+                            match hhd_core::filetools::split_file(&srcp, part_size, &names) {
+                                Ok(written) => {
+                                    self.status_msg =
+                                        Some(format!("Split into {} part(s)", written.len()));
+                                    close = true;
+                                    self.dirty = true;
+                                }
+                                Err(e) => {
+                                    self.dialog = Some(Dialog::Error {
+                                        text: format!("Split failed:\n{e}"),
+                                    });
+                                }
+                            }
                         }
                     }
-                    self.dirty = true;
+                }
+                if ui.take_key(ui::keys::ESCAPE) {
+                    close = true;
+                }
+            }
+            Dialog::Concat { files, selected, output, scroll } => {
+                let (content, x_clicked) = ui.dialog(win, "Concatenate files", 520.0, 360.0);
+                close = x_clicked;
+                let mut y = content.y;
+                ui.text(content.x, y, "File list (in order of concatenation)", FontKind::Sans, 13.0, ui::C_TEXT);
+                y += 22.0;
+                let list_h = 140.0;
+                let row_h = 20.0;
+                let skip = (*scroll / row_h) as usize;
+                let visible = (list_h / row_h) as usize;
+                ui.stroke(Rect::new(content.x, y, 300.0, list_h), ui::C_BORDER, 1.0);
+                for (vi, i) in (skip..files.len()).take(visible).enumerate() {
+                    let r = Rect::new(content.x + 2.0, y + 2.0 + vi as f64 * row_h, 296.0, row_h - 2.0);
+                    if *selected == Some(i) {
+                        ui.fill(r, ui::C_BUTTON_HOVER);
+                    }
+                    let mut lbl = files[i].display().to_string();
+                    while ui.measure(&lbl, FontKind::Mono, 12.0) > 290.0 && lbl.len() > 4 {
+                        lbl.pop();
+                    }
+                    ui.text(r.x + 4.0, r.y + 2.0, &lbl, FontKind::Mono, 12.0, ui::C_TEXT);
+                    if ui.clickable(&format!("concat_row_{i}"), r) {
+                        *selected = Some(i);
+                    }
+                }
+                let bx = content.x + 308.0;
+                let can_up = selected.is_some_and(|i| i > 0);
+                let can_down = selected.is_some_and(|i| i + 1 < files.len());
+                if ui.button("concat_up", Rect::new(bx, y, 70.0, 26.0), "Up", can_up) {
+                    if let Some(i) = *selected {
+                        files.swap(i - 1, i);
+                        *selected = Some(i - 1);
+                    }
+                }
+                if ui.button("concat_down", Rect::new(bx, y + 32.0, 70.0, 26.0), "Down", can_down) {
+                    if let Some(i) = *selected {
+                        files.swap(i, i + 1);
+                        *selected = Some(i + 1);
+                    }
+                }
+                y += list_h + 10.0;
+                if ui.button("concat_add", Rect::new(content.x, y, 80.0, 26.0), "Add...", true) {
+                    if let Some(picked) = rfd::FileDialog::new().set_title("Add files").pick_files() {
+                        files.extend(picked);
+                    }
+                }
+                if ui.button("concat_del", Rect::new(content.x + 86.0, y, 80.0, 26.0), "Delete", selected.is_some()) {
+                    if let Some(i) = selected.take() {
+                        if i < files.len() {
+                            files.remove(i);
+                        }
+                    }
+                }
+                if ui.button("concat_clear", Rect::new(content.x + 172.0, y, 80.0, 26.0), "Clear", true) {
+                    files.clear();
+                    *selected = None;
+                }
+                y += 36.0;
+                ui.text(content.x, y + 3.0, "Output file name:", FontKind::Sans, 13.0, ui::C_TEXT);
+                let ow = ui.measure("Output file name:", FontKind::Sans, 13.0) + 8.0;
+                let o_out = ui.text_field("concat_output", Rect::new(content.x + ow, y, 320.0, 24.0), output, true);
+                if ui.button("concat_out_pick", Rect::new(content.x + ow + 324.0, y, 34.0, 24.0), "...", true) {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .set_title("Output file name")
+                        .set_file_name("concatenated.bin")
+                        .save_file()
+                    {
+                        *output = p.display().to_string();
+                    }
+                }
+                y += 36.0;
+                if ui.button("dlg_ok", Rect::new(content.x, y, 70.0, 26.0), "OK", true) {
+                    match hhd_core::filetools::concatenate_files(files, Path::new(output.trim())) {
+                        Ok(n) => {
+                            self.status_msg =
+                                Some(format!("Concatenated into {output} ({n} bytes)"));
+                            close = true;
+                            self.dirty = true;
+                        }
+                        Err(e) => {
+                            self.dialog = Some(Dialog::Error {
+                                text: format!("Concatenate failed:\n{e}"),
+                            });
+                        }
+                    }
+                }
+                if ui.button("dlg_cancel", Rect::new(content.x + 78.0, y, 70.0, 26.0), "Cancel", true) {
+                    close = true;
+                }
+                if matches!(o_out, FieldOutcome::Cancelled) {
+                    close = true;
+                }
+                if ui.take_key(ui::keys::ESCAPE) {
+                    close = true;
+                }
+            }
+            Dialog::Wipe { files, passes, selected, random, hex, lo, hi, error } => {
+                let (content, x_clicked) = ui.dialog(win, "Wipe securely (Shredder)", 540.0, 330.0);
+                close = x_clicked;
+                let mut y = content.y;
+                let list_w = 210.0;
+                ui.text(content.x, y, "Passes", FontKind::Sans, 13.0, ui::C_TEXT);
+                y += 20.0;
+                let list_y = y;
+                let row_h = 22.0;
+                let max_rows = 6usize;
+                for i in 0..passes.len().min(max_rows) {
+                    let label = match &passes[i] {
+                        WipePass::Hex(bytes) => bytes
+                            .iter()
+                            .map(|b| format!("{b:02X}"))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        WipePass::Random(l, h) => format!("Random bytes ({l}-{h})"),
+                    };
+                    let r = Rect::new(content.x, list_y + i as f64 * row_h, list_w, row_h);
+                    if *selected == Some(i) {
+                        ui.fill(r, ui::C_BUTTON_HOVER);
+                    }
+                    ui.text(r.x + 6.0, r.y + 3.0, &label, FontKind::Sans, 13.0, ui::C_TEXT);
+                    if ui.clickable(&format!("wipe_pass_{i}"), r) {
+                        *selected = Some(i);
+                        load_fill_fields(&passes[i].clone(), random, hex, lo, hi);
+                    }
+                }
+                y = list_y + (passes.len().min(max_rows) as f64) * row_h + 4.0;
+                if ui.button("wipe_add", Rect::new(content.x, y, 60.0, 24.0), "Add", true) {
+                    let parsed = if *random {
+                        let lo_v: u8 = lo.trim().parse().unwrap_or(0);
+                        let hi_v: u8 = hi.trim().parse().unwrap_or(255);
+                        if lo_v <= hi_v {
+                            Ok(WipePass::Random(lo_v, hi_v))
+                        } else {
+                            Err("random range minimum must not exceed maximum".to_string())
+                        }
+                    } else {
+                        parse_hex_pattern(hex.trim()).map(WipePass::Hex)
+                    };
+                    match parsed {
+                        Ok(pass) => {
+                            passes.push(pass);
+                            *selected = Some(passes.len() - 1);
+                            *error = String::new();
+                        }
+                        Err(e) => {
+                            *error = format!("Invalid pass pattern:\n{e}");
+                        }
+                    }
+                }
+                if ui.button("wipe_del", Rect::new(content.x + 66.0, y, 70.0, 24.0), "Delete", selected.is_some()) {
+                    if let Some(i) = selected.take() {
+                        if i < passes.len() {
+                            passes.remove(i);
+                        }
+                    }
+                }
+
+                let gx = content.x + list_w + 16.0;
+                let gw = content.w - list_w - 16.0;
+                let mut gy = content.y;
+                ui.stroke(Rect::new(gx - 6.0, gy - 4.0, gw + 12.0, 118.0), ui::C_BORDER, 1.0);
+                ui.text(gx, gy, "Fill pattern of pass", FontKind::Sans, 13.0, ui::C_TEXT);
+                gy += 24.0;
+                if ui.radio("wipe_rhex", Rect::new(gx, gy, 140.0, 22.0), "Hex-values:", !*random) {
+                    *random = false;
+                }
+                gy += 24.0;
+                let _ = ui.text_field("wipe_hex", Rect::new(gx + 20.0, gy, 160.0, 24.0), hex, !*random);
+                gy += 30.0;
+                if ui.radio("wipe_rrnd", Rect::new(gx, gy, 150.0, 22.0), "Random bytes:", *random) {
+                    *random = true;
+                }
+                gy += 24.0;
+                ui.text(gx + 20.0, gy + 3.0, "Range (decimal):", FontKind::Sans, 13.0, ui::C_TEXT);
+                let range_x = gx + 20.0 + ui.measure("Range (decimal):", FontKind::Sans, 13.0) + 6.0;
+                let _ = ui.text_field("wipe_lo", Rect::new(range_x, gy, 50.0, 24.0), lo, *random);
+                ui.text(range_x + 54.0, gy + 3.0, "-", FontKind::Sans, 13.0, ui::C_TEXT);
+                let _ = ui.text_field("wipe_hi", Rect::new(range_x + 66.0, gy, 50.0, 24.0), hi, *random);
+
+                let py = content.y + 150.0;
+                ui.text(content.x, py, "Preset deletion methods", FontKind::Sans, 13.0, ui::C_TEXT);
+                if ui.button("wipe_preset_zero", Rect::new(content.x, py + 20.0, 100.0, 24.0), "Zerobytes", true) {
+                    *passes = vec![WipePass::Hex(vec![0x00])];
+                    *selected = Some(0);
+                }
+                if ui.button("wipe_preset_dod", Rect::new(content.x + 108.0, py + 20.0, 140.0, 24.0), "DoD Sanitizing", true) {
+                    *passes = fill_preset_passes(true);
+                    *selected = Some(0);
+                }
+
+                y = py + 56.0;
+                if !error.is_empty() {
+                    for line in error.lines() {
+                        ui.text(content.x, y, line, FontKind::Sans, 13.0, (0.8, 0.0, 0.0));
+                        y += 18.0;
+                    }
+                }
+                let bx = content.right() - 160.0;
+                if ui.button("dlg_ok", Rect::new(bx, y, 70.0, 26.0), "OK", true) {
+                    if passes.is_empty() {
+                        *error = "No passes configured.".to_string();
+                    } else {
+                        self.dialog = Some(Dialog::ShredderConfirm {
+                            files: files.clone(),
+                            passes: passes.clone(),
+                            selected: *selected,
+                            random: *random,
+                            hex: hex.clone(),
+                            lo: lo.clone(),
+                            hi: hi.clone(),
+                        });
+                        close = true;
+                    }
                 }
                 if ui.button("dlg_cancel", Rect::new(bx + 78.0, y, 70.0, 26.0), "Cancel", true) {
                     close = true;
@@ -5399,119 +5749,65 @@ impl App {
                     close = true;
                 }
             }
-            Dialog::Concat { inputs, output, status } => {
-                let (content, x_clicked) = ui.dialog(win, "Concatenate files", 520.0, 340.0);
+            Dialog::ShredderConfirm { files, passes, selected, random, hex, lo, hi } => {
+                let (content, x_clicked) = ui.dialog(win, "Delete files (IRREVOCABLY)", 460.0, 170.0);
                 close = x_clicked;
                 let mut y = content.y;
-                ui.text(content.x, y, "Input files:", FontKind::Sans, 13.0, ui::C_TEXT);
-                y += 22.0;
-                for p in inputs.iter().take(6) {
-                    ui.text(content.x + 6.0, y, &p.display().to_string(), FontKind::Mono, 12.0, ui::C_TEXT);
-                    y += 18.0;
-                }
-                if inputs.len() > 6 {
-                    ui.text(content.x + 6.0, y, &format!("... ({} more)", inputs.len() - 6), FontKind::Sans, 13.0, ui::C_TEXT_DIM);
-                    y += 18.0;
-                }
-                if ui.button("concat_add", Rect::new(content.x, y, 110.0, 26.0), "Add files...", true) {
-                    if let Some(picked) = rfd::FileDialog::new().set_title("Add files").pick_files() {
-                        inputs.extend(picked);
-                    }
-                }
-                if ui.button("concat_clear", Rect::new(content.x + 118.0, y, 80.0, 26.0), "Clear", true) {
-                    inputs.clear();
-                }
-                y += 36.0;
-                ui.text(content.x, y, "Output file:", FontKind::Sans, 13.0, ui::C_TEXT);
-                y += 20.0;
-                ui.text(content.x, y, &output.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "(none)".into()), FontKind::Mono, 12.0, ui::C_TEXT_DIM);
-                y += 24.0;
-                if ui.button("concat_out", Rect::new(content.x, y, 110.0, 26.0), "Choose...", true) {
-                    if let Some(p) = rfd::FileDialog::new().set_title("Output file").save_file() {
-                        *output = Some(p);
-                    }
-                }
-                y += 36.0;
-                if !status.is_empty() {
-                    ui.text(content.x, y, status, FontKind::Sans, 13.0, ui::C_TEXT_DIM);
-                    y += 20.0;
-                }
-                let bx = content.right() - 180.0;
-                if ui.button("dlg_ok", Rect::new(bx, y, 110.0, 26.0), "Concatenate", true) {
-                    match (&*inputs, &*output) {
-                        (ins, Some(out)) if !ins.is_empty() => {
-                            match hhd_core::filetools::concatenate_files(ins, out) {
-                                Ok(n) => *status = format!("Wrote {n} bytes"),
-                                Err(e) => *status = e,
-                            }
-                        }
-                        _ => *status = "Select at least one input and an output".to_string(),
-                    }
-                    self.dirty = true;
-                }
-                if ui.button("dlg_cancel", Rect::new(bx + 118.0, y, 70.0, 26.0), "Cancel", true) {
-                    close = true;
-                }
-                if ui.take_key(ui::keys::ESCAPE) {
-                    close = true;
-                }
-            }
-            Dialog::Wipe { target, passes, status } => {
-                let (content, x_clicked) = ui.dialog(win, "Wipe securely (Shredder)", 480.0, 280.0);
-                close = x_clicked;
-                let mut y = content.y;
-                ui.text(content.x, y, "File to wipe:", FontKind::Sans, 13.0, ui::C_TEXT);
-                y += 20.0;
-                ui.text(content.x, y, &target.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "(none)".into()), FontKind::Mono, 12.0, ui::C_TEXT_DIM);
-                y += 26.0;
-                if ui.button("wipe_pick", Rect::new(content.x, y, 110.0, 26.0), "Choose...", true) {
-                    if let Some(p) = rfd::FileDialog::new().set_title("1. Data source").pick_file() {
-                        *target = Some(p);
-                    }
-                }
+                ui.text(
+                    content.x,
+                    y,
+                    &format!(
+                        "Delete {} file(s) irrevocably, overwriting them with {} pass(es) first?",
+                        files.len(),
+                        passes.len()
+                    ),
+                    FontKind::Sans,
+                    13.0,
+                    ui::C_TEXT,
+                );
                 y += 40.0;
-                ui.text(content.x, y, "Passes:", FontKind::Sans, 13.0, ui::C_TEXT);
-                y += 22.0;
-                let opts = ["1 (zero)", "3 (zero/one/random)", "7 (alternating)"];
-                let cur = opts[match *passes { 1 => 0, 7 => 2, _ => 1 }];
-                ui.combo("wipe_passes", Rect::new(content.x, y, 220.0, 24.0), cur, &opts.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-                y += 36.0;
-                if !status.is_empty() {
-                    ui.text(content.x, y, status, FontKind::Sans, 13.0, ui::C_TEXT_DIM);
-                    y += 20.0;
-                }
-                let bx = content.right() - 180.0;
-                if ui.button("dlg_ok", Rect::new(bx, y, 110.0, 26.0), "Wipe file", target.is_some()) {
-                    use hhd_core::filetools::WipePass;
-                    let passes_v: Vec<WipePass> = match *passes {
-                        1 => vec![WipePass::Hex(vec![0x00])],
-                        7 => vec![
-                            WipePass::Hex(vec![0x00]),
-                            WipePass::Hex(vec![0xFF]),
-                            WipePass::Random(0, 255),
-                            WipePass::Hex(vec![0x00]),
-                            WipePass::Hex(vec![0xFF]),
-                            WipePass::Random(0, 255),
-                            WipePass::Hex(vec![0x00]),
-                        ],
-                        _ => vec![
-                            WipePass::Hex(vec![0x00]),
-                            WipePass::Hex(vec![0xFF]),
-                            WipePass::Random(0, 255),
-                        ],
-                    };
-                    if let Some(t) = target.clone() {
-                        match hhd_core::filetools::wipe_file(&t, &passes_v) {
-                            Ok(()) => *status = "File wiped and deleted".to_string(),
-                            Err(e) => *status = e,
+                if ui.button("dlg_delete", Rect::new(content.x, y, 80.0, 26.0), "Delete", true) {
+                    let mut errs = Vec::new();
+                    for f in files.iter() {
+                        if let Err(e) = hhd_core::filetools::wipe_file(f, passes) {
+                            errs.push(format!("{}: {e}", f.display()));
                         }
                     }
-                    self.dirty = true;
+                    close = true;
+                    if errs.is_empty() {
+                        self.status_msg = Some("Files wiped securely".to_string());
+                        self.dirty = true;
+                    } else {
+                        self.dialog = Some(Dialog::Error {
+                            text: errs.join("\n"),
+                        });
+                    }
                 }
-                if ui.button("dlg_cancel", Rect::new(bx + 118.0, y, 70.0, 26.0), "Cancel", true) {
+                if ui.button("dlg_cancel", Rect::new(content.x + 88.0, y, 80.0, 26.0), "Cancel", true) {
+                    // Back to the passes configuration (HxD flow).
+                    self.dialog = Some(Dialog::Wipe {
+                        files: files.clone(),
+                        passes: passes.clone(),
+                        selected: *selected,
+                        random: *random,
+                        hex: hex.clone(),
+                        lo: lo.clone(),
+                        hi: hi.clone(),
+                        error: String::new(),
+                    });
                     close = true;
                 }
                 if ui.take_key(ui::keys::ESCAPE) {
+                    self.dialog = Some(Dialog::Wipe {
+                        files: files.clone(),
+                        passes: passes.clone(),
+                        selected: *selected,
+                        random: *random,
+                        hex: hex.clone(),
+                        lo: lo.clone(),
+                        hi: hi.clone(),
+                        error: String::new(),
+                    });
                     close = true;
                 }
             }
