@@ -824,6 +824,17 @@ impl<'a> Ui<'a> {
         outcome
     }
 
+    /// Width a combo header needs to fit its longest option
+    /// (text + left pad + dropdown-arrow zone), so the
+    /// current value never clips.
+    pub fn combo_fit_width(&self, options: &[String]) -> f64 {
+        options
+            .iter()
+            .map(|o| self.measure(o, FontKind::Sans, 13.0))
+            .fold(0.0f64, f64::max)
+            + 28.0
+    }
+
     /// Dropdown combo header. When open, registers an overlay
     /// list drawn later by `combo_overlay` (topmost layer);
     /// selection is reported by `combo_overlay` as (id, index).

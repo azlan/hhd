@@ -5568,19 +5568,22 @@ impl App {
         ui.text(tx, y + 8.0, "Bytes/row:", FontKind::Sans, 13.0, ui.st.palette.text);
         tx += ui.measure("Bytes/row:", FontKind::Sans, 13.0) + 4.0;
         let bpr_opts: Vec<String> = [8usize, 16, 32, 48, 64, 128].iter().map(|v| v.to_string()).collect();
-        ui.combo("tb_bpr", Rect::new(tx, y + 3.0, 52.0, 24.0), &self.settings.bytes_per_row.to_string(), &bpr_opts);
-        tx += 56.0;
+        let bpr_w = ui.combo_fit_width(&bpr_opts);
+        ui.combo("tb_bpr", Rect::new(tx, y + 3.0, bpr_w, 24.0), &self.settings.bytes_per_row.to_string(), &bpr_opts);
+        tx += bpr_w + 4.0;
         let cs_opts: Vec<String> = TextCharset::ALL.iter().map(|c| c.label().to_string()).collect();
-        ui.combo("tb_charset", Rect::new(tx, y + 3.0, 130.0, 24.0), self.settings.charset.label(), &cs_opts);
-        tx += 134.0;
+        let cs_w = ui.combo_fit_width(&cs_opts);
+        ui.combo("tb_charset", Rect::new(tx, y + 3.0, cs_w, 24.0), self.settings.charset.label(), &cs_opts);
+        tx += cs_w + 4.0;
         let ob_opts = ["hex".to_string(), "dec".to_string(), "oct".to_string()];
         let ob_cur = match self.settings.offset_base {
             OffsetBase::Hex => "hex",
             OffsetBase::Decimal => "dec",
             OffsetBase::Octal => "oct",
         };
-        ui.combo("tb_offbase", Rect::new(tx, y + 3.0, 52.0, 24.0), ob_cur, &ob_opts);
-        tx += 56.0;
+        let ob_w = ui.combo_fit_width(&ob_opts);
+        ui.combo("tb_offbase", Rect::new(tx, y + 3.0, ob_w, 24.0), ob_cur, &ob_opts);
+        tx += ob_w + 4.0;
         if btn(&mut ui, &mut tx, y, "tb_find", "Find", true) { self.actions.push(Action::FindOpen); }
         if btn(&mut ui, &mut tx, y, "tb_goto", "Go to", true) { self.actions.push(Action::Goto); }
         let mut show_insp = self.settings.show_inspector;
