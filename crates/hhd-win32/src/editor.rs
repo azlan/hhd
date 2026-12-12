@@ -120,7 +120,9 @@ pub unsafe extern "system" fn hex_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: i
                         tab.nibble_pos = nib;
                     }
                     app.drag_anchor = new_drag;
+                    app.mouse_dragging = false;
                     app.reset_blink();
+                    app.update_status();
                     SetCapture(hwnd);
                     app.invalidate_all();
                 }
@@ -160,7 +162,9 @@ pub unsafe extern "system" fn hex_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: i
                         tab.nibble_pos = _nib;
                     }
                     app.drag_anchor = Some(off);
+                    app.mouse_dragging = false;
                     app.reset_blink();
+                    app.update_status();
                     SetCapture(hwnd);
                     app.invalidate_all();
                 }
@@ -174,18 +178,29 @@ pub unsafe extern "system" fn hex_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: i
                     let hit = app
                         .active_tab()
                         .and_then(|t| pos_to_offset(app, t, x, y, bpr, app.hex_client_w));
-                    if let Some((off, nib, column)) = hit {
+                    if let Some((off, _nib, column)) = hit {
                         let da = app.drag_anchor;
                         if let Some(tab) = app.active_tab_mut() {
                             if tab.anchor.is_none() {
+                                // Drag anchor snaps to byte slot 0 (HxD:
+                                // probed live - a drag that starts on the
+                                // second digit of a byte still anchors at
+                                // that byte's slot 0).
                                 tab.anchor = da;
                                 tab.anchor_nibble = 0;
                             }
                             tab.caret = off;
                             tab.column = column;
-                            tab.nibble_pos = nib;
+                            // HxD mouse drag: the moving end also snaps
+                            // to byte slot 0 - the caret bar sits at the
+                            // start of the byte under the pointer, never
+                            // between its nibbles, wherever in the byte
+                            // the pointer is.
+                            tab.nibble_pos = 0;
                         }
+                        app.mouse_dragging = true;
                         app.reset_blink();
+                        app.update_status();
                         app.invalidate_all();
                     }
                 }
@@ -195,6 +210,8 @@ pub unsafe extern "system" fn hex_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: i
                 if GetCapture() == hwnd {
                     ReleaseCapture();
                 }
+                app.mouse_dragging = false;
+                app.update_status();
                 0
             }
             WM_MOUSEWHEEL => {

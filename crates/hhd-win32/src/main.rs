@@ -258,6 +258,7 @@ pub struct App {
     pub results_h: i32,
 
     pub drag_anchor: Option<u64>,
+    pub mouse_dragging: bool,
     pub split_drag_x: i32,
     pub split_drag_w: i32,
 }
@@ -360,6 +361,7 @@ impl App {
             inspector_w: saved.inspector_w,
             results_h: saved.results_h,
             drag_anchor: None,
+            mouse_dragging: false,
             split_drag_x: 0,
             split_drag_w: 0,
         };
@@ -682,7 +684,14 @@ impl App {
         // SB_SETPARTS edges are set in layout_all (width-dependent)
         match self.active_tab() {
             Some(tab) => {
-                set(0, &format!("Offset({}): {}", self.offset_letter(), self.fmt_offset_h(tab.caret)));
+                // HxD shows the block start in Offset while a mouse
+                // drag is in progress; the caret byte otherwise.
+                let caret_display = if self.mouse_dragging {
+                    tab.selection_range().map(|(s, _)| s).unwrap_or(tab.caret)
+                } else {
+                    tab.caret
+                };
+                set(0, &format!("Offset({}): {}", self.offset_letter(), self.fmt_offset_h(caret_display)));
                 match tab.selection_range() {
                     Some((s, e)) => {
                         set(1, &format!("Block({}): {}-{}", self.offset_letter(), self.fmt_offset_h(s), self.fmt_offset_h(e - 1)));
