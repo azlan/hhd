@@ -973,7 +973,10 @@ impl<'a> Ui<'a> {
             .iter()
             .map(|i| if matches!(i, MenuItem::Separator) { 9.0 } else { ITEM_H })
             .sum();
-        let rect = Rect::new(x, y, width, height);
+        // Start 1px above `y` so the top edge sits on (and
+        // covers) the menu-bar underline: a single normal
+        // top line instead of a doubled one.
+        let rect = Rect::new(x, y - 1.0, width, height + 1.0);
         self.block_press(rect);
         self.fill(rect, self.st.palette.surface);
         self.stroke(rect, self.st.palette.border_strong, 1.2);
