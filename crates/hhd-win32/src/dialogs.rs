@@ -463,17 +463,23 @@ where
         let font = make_font(dpi, false);
         let pw = scale(w, dpi);
         let ph = scale(h, dpi);
-        let (mut x, mut y) = (100, 100);
+        // Clamp to the whole virtual screen (not the primary), so a
+        // dialog centred on a parent on a secondary monitor stays there.
+        let (vx, vy) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
+        let (vw, vh) = (GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1), GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1));
+        let clamp_vs = |v: i32, size: i32, lo: i32, span: i32| {
+            let hi = lo + span - size;
+            if lo <= hi { v.clamp(lo, hi) } else { lo }
+        };
+        let (mut x, mut y) = (vx + (vw - pw) / 2, vy + (vh - ph) / 2);
         if !parent.is_null() {
             let mut pr = std::mem::zeroed::<RECT>();
             GetWindowRect(parent, &mut pr);
             x = pr.left + ((pr.right - pr.left) - pw) / 2;
             y = pr.top + ((pr.bottom - pr.top) - ph) / 2;
         }
-        let scr_w = GetSystemMetrics(SM_CXSCREEN);
-        let scr_h = GetSystemMetrics(SM_CYSCREEN);
-        x = x.clamp(0, (scr_w - pw).max(0));
-        y = y.clamp(0, (scr_h - ph).max(0));
+        x = clamp_vs(x, pw, vx, vw);
+        y = clamp_vs(y, ph, vy, vh);
         // pw/ph are desired CLIENT sizes; grow to the outer window
         // size so the caption does not clip bottom controls.
         let (win_w, win_h) = {
@@ -481,8 +487,8 @@ where
             AdjustWindowRectEx(&mut wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 0, WS_EX_DLGMODALFRAME);
             (wr.right - wr.left, wr.bottom - wr.top)
         };
-        x = x.clamp(0, (scr_w - win_w).max(0));
-        y = y.clamp(0, (scr_h - win_h).max(0));
+        x = clamp_vs(x, win_w, vx, vw);
+        y = clamp_vs(y, win_h, vy, vh);
         let t = wide(title);
         let hwnd = CreateWindowExW(
             WS_EX_DLGMODALFRAME,
@@ -608,6 +614,115 @@ pub fn info_box(parent: HWND, title: &str, text: &str) {
         b.label(&text_owned, 16, 14, 348, 64);
         b.def_button(IDOK, "OK", 288, 92, 76, 26);
     });
+}
+
+// -- message box (parent-centred replacement for MessageBoxW) -----------------
+
+const IDYES_: i32 = 6;
+const IDNO_: i32 = 7;
+
+struct MsgBoxState;
+
+impl DialogHandler for MsgBoxState {
+    fn command(&mut self, _b: &Builder, id: i32, _code: u32) -> Option<i32> {
+        match id {
+            IDYES_ | IDNO_ | IDOK | IDCANCEL => Some(id),
+            _ => None,
+        }
+    }
+}
+
+/// Paints the MessageBox "?" glyph (blue circle, white ?) — the
+/// stock IDI_QUESTION via STM_SETICON did not render reliably here.
+unsafe extern "system" fn qicon_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_PAINT => {
+                let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut rc = std::mem::zeroed::<RECT>();
+                GetClientRect(hwnd, &mut rc);
+                let bg = GetSysColorBrush(COLOR_BTNFACE);
+                let mut brc = rc;
+                FillRect(hdc, &mut brc, bg);
+                let pen = CreatePen(PS_SOLID, 1, crate::hexview::rgb(0, 84, 153));
+                let open = SelectObject(hdc, pen as HGDIOBJ);
+                let brush = CreateSolidBrush(crate::hexview::rgb(0, 120, 215));
+                let ob = SelectObject(hdc, brush as HGDIOBJ);
+                Ellipse(hdc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1);
+                SelectObject(hdc, ob);
+                DeleteObject(brush as HGDIOBJ);
+                SelectObject(hdc, open);
+                DeleteObject(pen as HGDIOBJ);
+                let fh = ((rc.bottom - rc.top) * 62 / 100).max(8);
+                let face = wide("Tahoma");
+                let font = CreateFontW(
+                    -fh, 0, 0, 0, FW_BOLD as i32, 0, 0, 0,
+                    DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32,
+                    CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, face.as_ptr(),
+                );
+                let of = SelectObject(hdc, font as HGDIOBJ);
+                SetBkMode(hdc, TRANSPARENT as i32);
+                SetTextColor(hdc, 0xFFFFFF);
+                let q = wide("?");
+                let mut trc = rc;
+                DrawTextW(hdc, q.as_ptr(), 1, &mut trc, 0x00000001 | 0x00000004 | 0x00000020);
+                // DT_CENTER | DT_VCENTER | DT_SINGLELINE
+                SelectObject(hdc, of);
+                DeleteObject(font as HGDIOBJ);
+                EndPaint(hwnd, &mut ps);
+                0
+            }
+            WM_ERASEBKGND => 1,
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+fn ensure_qicon_class() {
+    unsafe {
+        let wc = WNDCLASSW {
+            style: 0x0003,
+            lpfnWndProc: Some(qicon_wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: GetModuleHandleW(std::ptr::null()),
+            hIcon: 0 as HICON,
+            hCursor: 0 as HCURSOR,
+            hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: pcw("HHDQIcon"),
+        };
+        RegisterClassW(&wc);
+    }
+}
+
+/// Parent-centred MessageBox look-alike (system MessageBoxW centres
+/// on the primary screen, which strands it on multi-monitor setups).
+/// Returns IDYES_/IDNO_/IDOK/IDCANCEL.
+pub fn msg_box_custom(parent: HWND, text: &str, title: &str, yes_no_cancel: bool, question_icon: bool) -> i32 {
+    if question_icon {
+        ensure_qicon_class();
+    }
+    let (w, h) = if yes_no_cancel { (400, 140) } else { (400, 125) };
+    let text_owned = text.to_string();
+    let (_st, res) = run(parent, title, w, h, MsgBoxState, move |b: &Builder, _s: &mut MsgBoxState| {
+        if question_icon {
+            b.create("HHDQIcon", "", 0, 16, 16, 32, 32, -1);
+            b.label(&text_owned, 60, 16, 324, 56);
+        } else {
+            b.label(&text_owned, 16, 14, 368, 64);
+        }
+        let by = h - 48;
+        if yes_no_cancel {
+            b.def_button(IDYES_, "Yes", w - 256, by, 76, 26);
+            b.button(IDNO_, "No", w - 172, by, 76, 26);
+            b.button(IDCANCEL, "Cancel", w - 88, by, 76, 26);
+        } else {
+            b.def_button(IDOK, "OK", w - 88, by, 76, 26);
+        }
+    });
+    res
 }
 
 // Size-change confirmation ---------------------------------------------------

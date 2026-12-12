@@ -44,8 +44,6 @@ extern "system" {
 }
 
 const MB_YESNOCANCEL: u32 = 0x0003;
-const MB_ICONQUESTION: u32 = 0x0020;
-const MB_OK: u32 = 0x0000;
 const IDYES: i32 = 6;
 const IDNO: i32 = 7;
 const IDCANCEL_: i32 = 2;
@@ -54,20 +52,13 @@ const CF_TEXT: u32 = 1;
 const GMEM_MOVEABLE: u32 = 0x0002;
 
 pub fn msg_box(parent: HWND, text: &str, title: &str, kind: u32) -> i32 {
-    unsafe {
-        let t = wide(text);
-        let c = wide(title);
-        let style = MB_ICONQUESTION | kind;
-        MessageBoxW(parent, t.as_ptr(), c.as_ptr(), style) as i32
-    }
+    // Custom parent-centred dialog (MessageBoxW centres on the
+    // primary screen, stranding it away from the app window).
+    crate::dialogs::msg_box_custom(parent, text, title, kind == MB_YESNOCANCEL, true)
 }
 
 pub fn error_box(parent: HWND, text: &str) {
-    unsafe {
-        let t = wide(text);
-        let c = wide("HHD Hex Editor");
-        MessageBoxW(parent, t.as_ptr(), c.as_ptr(), MB_OK);
-    }
+    let _ = crate::dialogs::msg_box_custom(parent, text, "HHD Hex Editor", false, false);
 }
 
 pub fn wide_path(p: &Path) -> Vec<u16> {
