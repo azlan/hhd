@@ -1061,7 +1061,7 @@ pub fn fill_dialog(parent: HWND, passes: &[WipePass]) -> Option<Vec<WipePass>> {
         lo: "0".into(),
         hi: "255".into(),
     };
-    let (st, res) = run(parent, "Fill selection", 520, 300, st, |b: &Builder, _s: &mut FillState| {
+    let (st, res) = run(parent, "Fill selection", 520, 308, st, |b: &Builder, _s: &mut FillState| {
         b.label("Passes", 12, 8, 170, 18);
         b.listbox(FL_LIST, 12, 28, 170, 130);
         b.button(FL_ADD, "Add", 12, 164, 80, 24);
@@ -1077,7 +1077,7 @@ pub fn fill_dialog(parent: HWND, passes: &[WipePass]) -> Option<Vec<WipePass>> {
         b.groupbox("Preset deletion methods", 12, 196, 496, 50);
         b.button(FL_ZERO, "Zerobytes", 24, 214, 110, 24);
         b.button(FL_DOD, "DoD Sanitizing", 142, 214, 140, 24);
-        let err = b.label("", 12, 252, 380, 18);
+        let err = b.label("", 12, 248, 380, 18);
         unsafe { SendMessageW(err, WM_SETFONT, 0, 0) };
         // FL_ERR label shares id via direct assignment below in on_init
         // is not possible; instead recreate semantics: label id -1,
@@ -1085,8 +1085,8 @@ pub fn fill_dialog(parent: HWND, passes: &[WipePass]) -> Option<Vec<WipePass>> {
         // the label above (last static) is addressed by scanning
         // children in set_error via GetDlgItem(FL_ERR) — so set its id:
         unsafe { SetWindowLongPtrW(err, GWLP_ID, FL_ERR as isize); }
-        b.def_button(IDOK, "OK", 352, 276, 76, 24);
-        b.button(IDCANCEL, "Cancel", 436, 276, 76, 24);
+        b.def_button(IDOK, "OK", 352, 270, 76, 24);
+        b.button(IDCANCEL, "Cancel", 436, 270, 76, 24);
     });
     if res != IDOK {
         return None;
