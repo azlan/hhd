@@ -14,12 +14,13 @@ use std::io::{Read, Seek};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsFd;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use hhd_core::document::{HexDocument, Offset, OffsetBase};
 use hhd_core::encoding::{decode_char, encode_char, TextCharset};
-use hhd_core::inspector::{inspect, Endian};
+use hhd_core::inspector::{encode_value, inspect, Endian};
 use hhd_core::search::{find_all_from, parse_hex_dump, parse_hex_pattern};
 use ui::{FieldOutcome, FontKind, MenuDef, MenuItem, Rect, Rgb, Ui, UiState, C_WHITE};
 use wayland_client::{
@@ -565,6 +566,7 @@ impl Editor {
         opts: &ViewOpts,
         show_caret: bool,
         blink_on: bool,
+        highlight: Option<(u64, u64)>,
     ) {
         ctx.set_font_size(14.0);
         ctx.select_font_face("Monospace", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
@@ -711,6 +713,37 @@ impl Editor {
             }
         }
 
+        // Inspector byte-range highlight: blue outline around the
+        // selected row's bytes, segmented per row (both columns).
+        if let Some((hstart, hlen)) = highlight {
+            let hend = hstart + hlen;
+            ctx.set_source_rgb(30.0 / 255.0, 100.0 / 255.0, 200.0 / 255.0);
+            ctx.set_line_width(1.5);
+            for r in 0..rows {
+                let row_idx = self.scroll_row + r;
+                let row_start = row_idx * bpr;
+                let row_end = row_start + bpr;
+                if row_end <= hstart || row_start >= hend {
+                    continue;
+                }
+                let y_top = area.y + header_h + r as f64 * row_h;
+                let first = hstart.max(row_start) - row_start;
+                let last = hend.min(row_end) - row_start;
+                if opts.show_hex {
+                    let x0 = self.byte_hex_x(first) - 1.0;
+                    let x1 = self.byte_hex_x(last - 1) + 2.0 * cw + 1.0;
+                    ctx.rectangle(x0, y_top + 2.0, x1 - x0, row_h - 4.0);
+                    let _ = ctx.stroke();
+                }
+                if opts.show_text {
+                    let x0 = self.byte_text_x(first) - 1.0;
+                    let x1 = self.byte_text_x(last - 1) + cw + 1.0;
+                    ctx.rectangle(x0, y_top + 2.0, x1 - x0, row_h - 4.0);
+                    let _ = ctx.stroke();
+                }
+            }
+        }
+
         // caret (blinking bar; steady dashed ghost in the inactive
         // column). Hidden entirely while a dialog/text field owns
         // the keyboard (show_caret = false from the App).
@@ -768,6 +801,11 @@ enum PendingOp {
         ci: bool,
     },
     ReplaceOne {
+        off: u64,
+        old_len: u64,
+        replacement: Vec<u8>,
+    },
+    InspectorReplace {
         off: u64,
         old_len: u64,
         replacement: Vec<u8>,
@@ -1125,6 +1163,10 @@ struct App {
     last_click: Option<(Instant, (f64, f64))>,
     // right-click context menu
     ctx_menu: Option<CtxMenu>,
+    // inspector inline-edit buffers, keyed "{label}@{caret}"
+    inspector_texts: HashMap<String, String>,
+    inspector_last_caret: u64,
+    inspector_focus_id: Option<String>,
 }
 
 impl App {
@@ -1337,6 +1379,12 @@ impl App {
                 ed.caret = (off + replacement.len() as u64).min(ed.len());
                 ed.slot = 0;
                 ed.anchor = None;
+            }
+            PendingOp::InspectorReplace { off, old_len, replacement } => {
+                ed.doc.set_edit_hint(off, 0);
+                let _ = ed.doc.replace(off, old_len, &replacement);
+                ed.caret = off;
+                ed.slot = 0;
             }
             PendingOp::TypeOverSelection { start, end, hex_digit, text_byte } => {
                 ed.doc.set_edit_hint(start, 1);
@@ -3660,8 +3708,25 @@ impl App {
             // keyboard (no dialog, no focused text field).
             let show_caret = self.dialog.is_none() && ui.st.focus.is_none();
             let blink_on = self.blink_visible;
+            let highlight = if self.settings.show_inspector {
+                self.inspector.selected.and_then(|sel| {
+                    let ed = &self.tabs[self.active];
+                    let caret = ed.caret.min(ed.len());
+                    let rows = inspect(
+                        &ed.doc,
+                        caret,
+                        self.inspector.endian,
+                        self.inspector.hex_basis,
+                    );
+                    rows.get(sel)
+                        .filter(|r| r.byte_len > 1)
+                        .map(|r| (caret, r.byte_len as u64))
+                })
+            } else {
+                None
+            };
             let ed = &mut self.tabs[self.active];
-            ed.draw(ctx, editor_rect, &opts, show_caret, blink_on);
+            ed.draw(ctx, editor_rect, &opts, show_caret, blink_on, highlight);
         }
         if self.settings.show_inspector {
             let split_x = editor_w;
@@ -4012,40 +4077,129 @@ impl App {
         }
     }
 
+    /// Commit one inspector inline edit (lost-focus / Enter).
+    /// Mirrors the Windows build: encode errors go to the error
+    /// dialog (buffers kept); same-length encodes overwrite in
+    /// place; length-changing encodes go through the size gate.
+    fn commit_inspector_field(
+        &mut self,
+        label: &str,
+        rows: &[hhd_core::inspector::InspectorRow],
+    ) {
+        let caret = {
+            let ed = self.editor();
+            ed.caret.min(ed.len())
+        };
+        let key = format!("{label}@{caret}");
+        let Some(text) = self.inspector_texts.get(&key).cloned() else {
+            return;
+        };
+        let Some(row) = rows.iter().find(|r| r.label == label) else {
+            return;
+        };
+        let (kind, byte_len) = (row.kind, row.byte_len);
+        let bytes = match encode_value(
+            kind,
+            &text,
+            self.inspector.endian,
+            self.inspector.hex_basis,
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                self.dialog = Some(Dialog::Error { text: e });
+                self.dirty = true;
+                return;
+            }
+        };
+        if bytes.len() == byte_len {
+            let ed = &mut self.tabs[self.active];
+            ed.doc.set_edit_hint(caret, 0);
+            let _ = ed.doc.overwrite(caret, &bytes);
+            ed.caret = caret;
+            ed.slot = 0;
+        } else {
+            self.gate(PendingOp::InspectorReplace {
+                off: caret,
+                old_len: byte_len as u64,
+                replacement: bytes,
+            });
+        }
+        self.inspector_texts.clear();
+        self.dirty = true;
+    }
+
     fn draw_inspector(&mut self, ui: &mut Ui, rect: Rect) {
         ui.fill(rect, ui::C_PANEL);
         ui.register_scroll("inspector", rect);
         let ed = &self.tabs[self.active];
         let caret = ed.caret.min(ed.len());
+        let doc_len = ed.len();
+        // Edit buffers reseed when the caret moves (Windows build).
+        if caret != self.inspector_last_caret {
+            self.inspector_texts.clear();
+            self.inspector_last_caret = caret;
+        }
         let rows = inspect(&ed.doc, caret, self.inspector.endian, self.inspector.hex_basis);
+        if self
+            .inspector
+            .selected
+            .is_some_and(|s| s >= rows.len())
+        {
+            self.inspector.selected = None;
+        }
         let mut y = rect.y + 4.0;
         ui.text(rect.x + 8.0, y, "Data inspector", FontKind::SansBold, 13.0, ui::C_TEXT);
-        // endian + basis toggles at top-right of the header; both
-        // buttons always enabled, current one marked with a bar.
-        let le_r = Rect::new(rect.right() - 86.0, y - 2.0, 40.0, 20.0);
+        y += 22.0;
+        // Array navigation: |<  <  >  >| by the selected row's step.
+        let step: u64 = self
+            .inspector
+            .selected
+            .and_then(|s| rows.get(s))
+            .map(|r| (r.byte_len as u64).max(1))
+            .unwrap_or(1);
+        let nav = [
+            ("insp_nav_first", "|<", 0u64),
+            ("insp_nav_prev", "<", caret.saturating_sub(step)),
+            ("insp_nav_next", ">", (caret + step).min(doc_len)),
+            ("insp_nav_last", ">|", doc_len),
+        ];
+        let mut nx = rect.x + 8.0;
+        for (id, label, target) in nav {
+            if ui.button(id, Rect::new(nx, y, 44.0, 20.0), label, true) {
+                self.actions.push(Action::GotoOffset(target));
+            }
+            nx += 48.0;
+        }
+        y += 26.0;
+        ui.hline(rect.x, rect.right(), y - 4.0, ui::C_BORDER);
+        // Bottom controls (byte order + hex basis) like the
+        // Windows build; the row list scrolls above them.
+        let ctrl_y = rect.bottom() - 54.0;
+        ui.hline(rect.x, rect.right(), ctrl_y, ui::C_BORDER);
+        let le_r = Rect::new(rect.right() - 86.0, ctrl_y + 4.0, 40.0, 20.0);
         if ui.button("insp_le", le_r, "LE", true) {
             self.inspector.endian = Endian::Little;
             self.dirty = true;
         }
-        let be_r = Rect::new(rect.right() - 44.0, y - 2.0, 40.0, 20.0);
+        let be_r = Rect::new(rect.right() - 44.0, ctrl_y + 4.0, 40.0, 20.0);
         if ui.button("insp_be", be_r, "BE", true) {
             self.inspector.endian = Endian::Big;
             self.dirty = true;
         }
         let cur = if self.inspector.endian == Endian::Little { le_r } else { be_r };
         ui.fill(Rect::new(cur.x + 4.0, cur.bottom() - 4.0, cur.w - 8.0, 3.0), ui::C_ACCENT);
-        y += 22.0;
+        ui.text(rect.x + 8.0, ctrl_y + 6.0, "Byte order", FontKind::Sans, 12.0, ui::C_TEXT);
         let mut hex_on = self.inspector.hex_basis;
-        if ui.checkbox("insp_hexbasis", Rect::new(rect.x + 8.0, y, 170.0, 20.0), "Hex basis", &mut hex_on) {
+        if ui.checkbox("insp_hexbasis", Rect::new(rect.x + 8.0, ctrl_y + 28.0, 200.0, 20.0), "Hex basis", &mut hex_on) {
             self.inspector.hex_basis = hex_on;
             self.dirty = true;
         }
-        y += 26.0;
-        ui.hline(rect.x, rect.right(), y - 4.0, ui::C_BORDER);
+
         let row_h = 21.0;
-        let visible = ((rect.bottom() - y) / row_h).floor() as usize;
+        let visible = (((ctrl_y - 4.0) - y) / row_h).floor().max(1.0) as usize;
         let skip = (self.inspector.scroll / row_h) as usize;
         let label_w = (rect.w * 0.52).max(80.0);
+        let mut pending_commit: Option<String> = None;
         for (i, row) in rows.iter().enumerate().skip(skip).take(visible.max(1)) {
             let ry = y + (i - skip) as f64 * row_h;
             let rr = Rect::new(rect.x + 2.0, ry, rect.w - 4.0, row_h - 2.0);
@@ -4056,11 +4210,31 @@ impl App {
             let dim = row.display == "Invalid";
             let fg = if dim { ui::C_TEXT_DIM } else { ui::C_TEXT };
             ui.text(rr.x + 6.0, ry + 3.0, &row.label, FontKind::Sans, 12.0, fg);
-            let mut val = row.display.clone();
-            while ui.measure(&val, FontKind::Sans, 12.0) > rr.w - label_w - 12.0 && val.len() > 4 {
-                val.pop();
+            if row.editable {
+                let key = format!("{}@{caret}", row.label);
+                let fid = format!("insp_edit_{key}");
+                let buf = self
+                    .inspector_texts
+                    .entry(key)
+                    .or_insert_with(|| row.display.clone());
+                let out = ui.text_field(
+                    &fid,
+                    Rect::new(rr.x + label_w, ry + 1.0, rr.w - label_w - 6.0, row_h - 3.0),
+                    buf,
+                    true,
+                );
+                if matches!(out, FieldOutcome::Submitted) {
+                    ui.st.focus = None;
+                    self.inspector_focus_id = None;
+                    pending_commit = Some(row.label.clone());
+                }
+            } else {
+                let mut val = row.display.clone();
+                while ui.measure(&val, FontKind::Sans, 12.0) > rr.w - label_w - 12.0 && val.len() > 4 {
+                    val.pop();
+                }
+                ui.text(rr.x + label_w, ry + 3.0, &val, FontKind::Sans, 12.0, fg);
             }
-            ui.text(rr.x + label_w, ry + 3.0, &val, FontKind::Sans, 12.0, fg);
             // Go-to link claims before the whole-row clickable.
             if let Some(off) = row.goto_offset {
                 let gr = Rect::new(rr.x + label_w - 56.0, ry + 2.0, 52.0, row_h - 4.0);
@@ -4073,6 +4247,27 @@ impl App {
                 self.inspector.selected = Some(i);
                 self.dirty = true;
             }
+        }
+        // Commit on Enter, else on focus loss (click-away, Esc,
+        // focus moving to another field) — Windows-build rules.
+        if let Some(label) = pending_commit {
+            self.commit_inspector_field(&label, &rows);
+        } else {
+            let cur_focus = ui
+                .st
+                .focus
+                .clone()
+                .filter(|f| f.starts_with("insp_edit_"));
+            if self.inspector_focus_id.is_some() && self.inspector_focus_id != cur_focus {
+                if let Some(prev) = self.inspector_focus_id.take() {
+                    let key = &prev["insp_edit_".len()..];
+                    let label = key.rsplit_once('@').map(|(l, _)| l.to_string());
+                    if let Some(label) = label {
+                        self.commit_inspector_field(&label, &rows);
+                    }
+                }
+            }
+            self.inspector_focus_id = cur_focus;
         }
     }
 
@@ -5637,6 +5832,9 @@ fn main() {
         drag_anchor_g: 0,
         last_click: None,
         ctx_menu: None,
+        inspector_texts: HashMap::new(),
+        inspector_last_caret: u64::MAX,
+        inspector_focus_id: None,
     };
     state.qh_stored = Some(qh.clone());
     state.conn_stored = Some(conn.clone());
