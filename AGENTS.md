@@ -71,6 +71,35 @@ Pinned deps (do not casually upgrade): `rfd` 0.15, `iced-x86` 1.21+,
 `serde_json` 1 (settings only), digest crates; `windows-sys` 0.59
 (win32 frontend), `wayland-client` 0.31 / `cairo-rs` 0.22 (wayland frontend).
 
+### Releasing on GitHub (manual `gh` flow — no CI workflow)
+
+1. Check what exists first: `gh release list`,
+   `gh release view vX --json assets,body`, and
+   `git rev-parse vX^{commit} HEAD` (build the tagged commit; v0.1 was
+   published Windows-only, the Linux asset was added afterwards).
+2. Test + build both frontends from that commit:
+   `cargo test -p hhd-core -p hhd-cli -p hhd-win32` (Windows) /
+   `-p hhd-wayland` (Linux), then `build.bat` and `./build.sh`
+   (Windows: `taskkill /IM hhd.exe /F` before rebuilding).
+3. One archive per platform — `hhd-vX-windows-x64.zip` and
+   `hhd-vX-linux-x64.tar.gz` — each containing only the frontend
+   binary, `hhd-cli`, `README.md`, `LICENSE-MIT` and `LICENSE-APACHE`
+   (Linux tarball: files under a top-level `hhd-vX-linux-x64/` folder,
+   binaries mode 755 so exec bits survive). Do **not** also upload
+   `README.md`/`LICENSE-*` as standalone release assets — they are
+   already inside every archive (v0.1 cleanup).
+4. Upload/edit with `gh release upload vX <archives>` and
+   `gh release edit vX --notes-file <notes>`; notes get a section per
+   platform (contents, settings path, how to run). For Linux, state
+   the build distro and the binary's floor: check the max `GLIBC_*`
+   symbol (`objdump -T`) and `NEEDED` libs (`objdump -p`) — v0.1
+   (Fedora 45) needs glibc ≥ 2.39 + wayland-client/xkbcommon/cairo/
+   freetype at runtime.
+5. Verify before handing off: `gh release view vX --json assets`
+   (names/sizes/digests), re-download each asset with
+   `gh release download`, `sha256sum` must match the local archive,
+   list the archive contents, and smoke-run the extracted `hhd-cli`.
+
 ## HxD behaviour model (implemented — keep in sync when touching input)
 
 - **Caret** is a nibble slot `(byte, 0|1)` in both columns. Active caret =
