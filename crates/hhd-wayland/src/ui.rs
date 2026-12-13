@@ -1055,7 +1055,7 @@ impl<'a> Ui<'a> {
             }
             let fg = if hov { self.st.palette.on_accent } else { self.st.palette.text };
             if *opt == current {
-                self.draw_check(ir.x + 6.0, ir.y + ir.h / 2.0, fg);
+                self.draw_check(ir.x + 8.0, ir.y + ir.h / 2.0, fg);
             }
             self.text(ir.x + 16.0, self.line_top(ir, 13.0), opt, FontKind::Sans, 13.0, fg);
             if self.claim_press(&format!("{id}#{i}"), ir) {
@@ -1223,7 +1223,7 @@ impl<'a> Ui<'a> {
                     };
                     if let Some(on) = check {
                         if *on {
-                            self.draw_check(ix + 3.0, iy + ITEM_H / 2.0, fg);
+                            self.draw_check(ix + 12.0, iy + ITEM_H / 2.0, fg);
                         }
                     }
                     self.text(ix + 24.0, self.line_top(Rect::new(ix, iy, iw, ITEM_H), 13.0), label, FontKind::Sans, 13.0, fg);
