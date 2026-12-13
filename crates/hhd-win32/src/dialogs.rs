@@ -1775,9 +1775,12 @@ pub fn generate_checksums_dialog(
 
 const RAM_LIST: i32 = 96;
 const RAM_HIDE: i32 = 97;
+const RAM_FILTER: i32 = 98;
 
 pub struct RamOpenHandler {
     pub processes: Vec<(u32, String)>,
+    /// Indices into `processes` currently shown in the list.
+    pub filtered: Vec<usize>,
     pub sel: Option<usize>,
     pub hide_unreadable: bool,
 }
@@ -1785,8 +1788,44 @@ pub struct RamOpenHandler {
 impl RamOpenHandler {
     fn read_fields(&mut self, b: &Builder) {
         let sel = unsafe { SendMessageW(b.get(RAM_LIST), LB_GETCURSEL, 0, 0) };
-        self.sel = if sel >= 0 { Some(sel as usize) } else { None };
+        self.sel = if sel >= 0 {
+            self.filtered.get(sel as usize).copied()
+        } else {
+            None
+        };
         self.hide_unreadable = is_checked(b.get(RAM_HIDE));
+    }
+
+    fn refill(&mut self, b: &Builder) {
+        let q = text_of(b.get(RAM_FILTER)).to_lowercase();
+        self.filtered = self
+            .processes
+            .iter()
+            .enumerate()
+            .filter(|(_, (pid, name))| {
+                q.is_empty()
+                    || name.to_lowercase().contains(&q)
+                    || pid.to_string().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        unsafe {
+            let lb = b.get(RAM_LIST);
+            SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+            for &pi in &self.filtered {
+                let (pid, name) = &self.processes[pi];
+                let wbuf = wide(&format!("{name} ({pid})"));
+                SendMessageW(lb, LB_ADDSTRING, 0, wbuf.as_ptr() as isize);
+            }
+            if self.filtered.is_empty() {
+                self.sel = None;
+                b.enable(IDOK, false);
+            } else {
+                SendMessageW(lb, LB_SETCURSEL, 0, 0);
+                self.sel = Some(self.filtered[0]);
+                b.enable(IDOK, true);
+            }
+        }
     }
 }
 
@@ -1794,6 +1833,11 @@ impl DialogHandler for RamOpenHandler {
     fn command(&mut self, b: &Builder, id: i32, code: u32) -> Option<i32> {
         const BN_CLICKED: u32 = 0;
         match id {
+            RAM_FILTER if code == 0x0300 => {
+                // EN_CHANGE: refilter the list live.
+                self.refill(b);
+                None
+            }
             RAM_LIST if code == 1 || code == 2 => {
                 self.read_fields(b);
                 if self.sel.is_some() {
@@ -1834,14 +1878,18 @@ pub fn ram_open_dialog(
         .map(|(pid, name)| format!("{name} ({pid})"))
         .collect();
     let has_items = !processes.is_empty();
+    let all: Vec<usize> = (0..processes.len()).collect();
     let handler = RamOpenHandler {
         processes,
+        filtered: all,
         sel: if has_items { Some(0) } else { None },
         hide_unreadable: true,
     };
-    let (handler, res) = run(parent, "Open main memory", 380, 310, handler, move |b: &Builder, _s: &mut RamOpenHandler| {
-        b.label("Process name (Process ID)", 12, 10, 300, 18);
-        let lb = b.listbox(RAM_LIST, 12, 30, 356, 200);
+    let (handler, res) = run(parent, "Open main memory", 380, 338, handler, move |b: &Builder, _s: &mut RamOpenHandler| {
+        b.label("Filter:", 12, 12, 56, 18);
+        let fe = b.edit(RAM_FILTER, "", 72, 10, 296, 22);
+        b.label("Process name (Process ID)", 12, 38, 300, 18);
+        let lb = b.listbox(RAM_LIST, 12, 58, 356, 200);
         unsafe {
             for lab in &labels {
                 let wbuf = wide(lab);
@@ -1849,12 +1897,12 @@ pub fn ram_open_dialog(
             }
             if has_items {
                 SendMessageW(lb, LB_SETCURSEL, 0, 0);
-                SetFocus(lb);
+                SetFocus(fe);
             }
         }
-        b.checkbox(RAM_HIDE, "Hide unreadable memory regions", 12, 240, 300, 20, true);
-        let ok = b.def_button(IDOK, "OK", 208, 270, 76, 26);
-        b.button(IDCANCEL, "Cancel", 292, 270, 76, 26);
+        b.checkbox(RAM_HIDE, "Hide unreadable memory regions", 12, 266, 300, 20, true);
+        let ok = b.def_button(IDOK, "OK", 208, 298, 76, 26);
+        b.button(IDCANCEL, "Cancel", 292, 298, 76, 26);
         if !has_items {
             unsafe { EnableWindow(ok, 0) };
         }

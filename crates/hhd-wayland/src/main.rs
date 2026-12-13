@@ -2135,6 +2135,7 @@ enum Dialog {
         hide_unreadable: bool,
         scroll: f64,
         prefix: String,
+        filter: String,
     },
     CustomChecksum {
         result_bits: u32,
@@ -4388,6 +4389,7 @@ impl App {
                     hide_unreadable: true,
                     scroll: 0.0,
                     prefix: String::new(),
+                    filter: String::new(),
                 });
             }
             Action::BytesPerRowOpen => {
@@ -8747,7 +8749,7 @@ impl App {
                     close = true;
                 }
             }
-            Dialog::RamOpen { processes, selected, hide_unreadable, scroll, prefix } => {
+            Dialog::RamOpen { processes, selected, hide_unreadable, scroll, prefix, filter } => {
                 const KEY_DOWN: u32 = 0xff54;
                 const KEY_UP: u32 = 0xff52;
                 const KEY_HOME: u32 = 0xff50;
@@ -8755,15 +8757,43 @@ impl App {
                 const KEY_PRIOR: u32 = 0xff55;
                 const KEY_NEXT: u32 = 0xff56;
                 if ui.st.focus.is_none() {
-                    ui.st.focus = Some("ram_list".to_string());
+                    ui.st.focus = Some("ram_filter".to_string());
                 }
                 let (content, x_clicked) = ui.dialog(win, "Open main memory", 380.0, 340.0);
                 close = x_clicked;
-                let total = processes.len();
                 let mut y = content.y;
+                ui.text(content.x, y + 3.0, "Filter:", FontKind::Sans, 13.0, ui.st.palette.text);
+                let fout = ui.text_field(
+                    "ram_filter",
+                    Rect::new(content.x + 52.0, y, content.w - 52.0, 24.0),
+                    filter,
+                    true,
+                );
+                let filter_submitted = matches!(fout, FieldOutcome::Submitted);
+                if matches!(fout, FieldOutcome::Changed) {
+                    *selected = 0;
+                    *scroll = 0.0;
+                    prefix.clear();
+                }
+                if matches!(fout, FieldOutcome::Cancelled) {
+                    close = true;
+                }
+                y += 32.0;
                 ui.text(content.x, y + 3.0, "Process name (Process ID)", FontKind::Sans, 13.0, ui.st.palette.text);
                 y += 24.0;
-                let list_rect = Rect::new(content.x, y, content.w, 200.0);
+                let filter_lower = filter.to_lowercase();
+                let filtered: Vec<usize> = processes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (pid, name))| {
+                        filter_lower.is_empty()
+                            || name.to_lowercase().contains(&filter_lower)
+                            || pid.to_string().contains(&filter_lower)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                let total = filtered.len();
+                let list_rect = Rect::new(content.x, y, content.w, 160.0);
                 ui.fill_rrect(list_rect, 4.0, ui.st.palette.surface);
                 ui.stroke_rrect(list_rect, 4.0, ui.st.palette.border, 1.0);
                 let row_h = 24.0;
@@ -8807,9 +8837,14 @@ impl App {
                     if !typed.is_empty() && total > 0 {
                         prefix.push_str(&typed.to_lowercase());
                         let find = |p: &str| -> Option<usize> {
-                            (0..total)
-                                .map(|j| (*selected + 1 + j) % total)
-                                .find(|&j| processes[j].1.to_lowercase().starts_with(p))
+                            (0..total).find_map(|j| {
+                                let pos = (*selected + 1 + j) % total;
+                                processes[filtered[pos]]
+                                    .1
+                                    .to_lowercase()
+                                    .starts_with(p)
+                                    .then_some(pos)
+                            })
                         };
                         if let Some(idx) = find(prefix) {
                             *selected = idx;
@@ -8864,7 +8899,7 @@ impl App {
                         ui.fill_rrect(r, 3.0, ui.st.palette.sel_bg);
                     }
                     let fg = if is_sel { ui.st.palette.on_accent } else { ui.st.palette.text };
-                    let (pid, name) = &processes[i];
+                    let (pid, name) = &processes[filtered[i]];
                     ui.text(r.x + 6.0, ui.line_top(r, 13.0), &format!("{name} ({pid})"), FontKind::Sans, 13.0, fg);
                     if !sb_dragging && ui.clickable(&format!("ram_row_{i}"), r) {
                         *selected = i;
@@ -8898,7 +8933,7 @@ impl App {
                 let _ = y;
                 let by = content.bottom() - 34.0;
                 let bx = content.right() - 160.0;
-                let mut open_now = false;
+                let mut open_now = filter_submitted;
                 if ui.button("dlg_ok", Rect::new(bx, by, 70.0, 26.0), "OK", total > 0) {
                     open_now = true;
                 }
@@ -8912,7 +8947,7 @@ impl App {
                     close = true;
                 }
                 if open_now && total > 0 {
-                    let (pid, name) = processes[*selected].clone();
+                    let (pid, name) = processes[filtered[*selected]].clone();
                     match HexDocument::open_ram(pid, name) {
                         Ok(doc) => {
                             self.tabs.push(Editor::new(doc));
