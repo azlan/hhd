@@ -75,7 +75,6 @@ pub const IDM_IMP_ETL: i32 = 20012;
 pub const IDM_EXP_INTEL: i32 = 20013;
 pub const IDM_EXP_SREC: i32 = 20014;
 pub const IDM_EXP_C: i32 = 20015;
-pub const IDM_PRINT: i32 = 20016;
 pub const IDM_EXIT: i32 = 20017;
 pub const IDM_UNDO: i32 = 20100;
 pub const IDM_REDO: i32 = 20106;
@@ -2101,8 +2100,6 @@ fn build_menu() -> HMENU {
         mi(exp, "Motorola S-Record...", IDM_EXP_SREC);
         mi(exp, "C array...", IDM_EXP_C);
         mi_sep(file);
-        mi(file, "&Print...\tCtrl+P", IDM_PRINT);
-        mi_sep(file);
         let rec = mi_sub(file, "&Recent files");
         mi(rec, "(none)", 0);
         mi_sep(file);
@@ -3308,7 +3305,6 @@ impl App {
             IDM_EXP_INTEL => self.export_file(main, "intel"),
             IDM_EXP_SREC => self.export_file(main, "srecord"),
             IDM_EXP_C => self.export_file(main, "c"),
-            IDM_PRINT => self.do_print(main),
             IDM_EXIT => {
                 if self.try_quit(main) {
                     unsafe { DestroyWindow(main) };
@@ -3896,7 +3892,6 @@ impl App {
                     0x52 => self.handle_command_id(main, IDM_REPLACE),  // R
                     0x47 => self.handle_command_id(main, IDM_GOTO),     // G
                     0x45 => self.handle_command_id(main, IDM_SELECT_BLOCK), // E
-                    0x50 => self.handle_command_id(main, IDM_PRINT),    // P
                     _ => return false,
                 }
                 true
@@ -3966,7 +3961,6 @@ fn build_accelerators() -> HACCEL {
             a(0x52, 8, IDM_REPLACE),
             a(0x47, 8, IDM_GOTO),
             a(0x45, 8, IDM_SELECT_BLOCK),
-            a(0x50, 8, IDM_PRINT),
             // No Insert accelerators: FVIRTKEY matching swallows plain
             // Ins (which must toggle overwrite/insert). All Ins combos
             // are handled in hex_keydown instead.

@@ -5,7 +5,7 @@ no winit, no resource script. The same `hhd-core` backend
 (piece-table document, search, inspector, encodings, checksums,
 formats) drives it; platform code is hand-written Win32 hosted by
 the `windows-sys` bindings (window classes, GDI painting, native
-controls, comdlg32 file dialogs, clipboard, printing).
+controls, comdlg32 file dialogs, clipboard).
 
 The layout/glyphs replicate the real HxD 2.5 window (probed with
 live screenshots of `C:\Program Files\HxD\HxD.exe`): menu bar
@@ -52,7 +52,7 @@ Statistics dialog,
 Options dialog, import/export (Intel HEX / S-Record / ETL / C
 array), save selection, file tools (Split / Concatenate /
 Shredder), data comparison (diff cycling with F6/Shift+F6),
-printing (PrintDlg + GDI hex dump), bookmarks (Ctrl+0-9),
+bookmarks (Ctrl+0-9),
 context menus (editor + inspector). Settings persist to
 `%APPDATA%\HHD\hhd.jsonc` (shared config name with the Wayland
 frontend; a legacy `hhd-win32.json` is still read as fallback).

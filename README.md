@@ -2,7 +2,7 @@
 
 A clean-room Rust clone of the **HxD Hex Editor** workflow — tabs, nibble-caret
 hex/text editing, data inspector, find/replace, checksums, import/export,
-file tools, comparison and printing — built from observing the real HxD
+file tools and comparison — built from observing the real HxD
 (2.5.0.0) as a black box. Strict backend/frontend split: `hhd-core` is a
 platform-agnostic library with no GUI dependencies (piece-table document,
 search, inspector, formats, encodings), `hhd-win32` is the Windows frontend
@@ -50,8 +50,7 @@ serves as proof the backend needs no GUI.
   read-outs (Results Statistics tab), all computed on background threads;
   data comparison (Ctrl+K, F6/Shift+F6 diff navigation with highlighting,
   tiled synchronized panes); file tools (Split, Concatenate, secure
-  Wipe/Shredder); printing (Ctrl+P) via the system dialog on Windows and
-  CUPS `lp` on Linux.
+  Wipe/Shredder).
 
 - **Encodings:** full Windows-1252, DOS (CP437), MacRoman and EBCDIC (CP037)
   tables — cross-checked against HxD captures.
@@ -79,7 +78,7 @@ Options dialog (Extras > Options):
 Requirements: a stable Rust toolchain (`cargo`). The Windows frontend
 (`hhd-win32`) builds with `build.bat`; the Linux frontend
 (`hhd-wayland`, direct Wayland protocols + Cairo) builds with
-`build.sh` (printing works on Windows and reports unsupported on Linux).
+`build.sh`.
 On Fedora, the Linux build's system libraries come with e.g.:
 
 ```sh
@@ -106,7 +105,7 @@ cargo test -p hhd-core -p hhd-cli -p hhd-wayland
 
 The Linux frontend runs natively on Wayland: HiDPI via `wl_output`
 scale, clipboard via `wl_data_device`, file dialogs through the
-xdg-desktop-portal (rfd), printing via CUPS (`lp`), and its binary
+xdg-desktop-portal (rfd), and its binary
 is also named `hhd`. See `crates/hhd-wayland/README.md` for its scope.
 
 Running with no argument opens an empty editor; file paths open as tabs and
@@ -144,7 +143,6 @@ confirmation). `Ctrl+V` is paste-insert, `Ctrl+B` paste-write, as in HxD.
 | Ctrl+Alt+S | Toggle Search results dock (fill it via Find's “Search all”) |
 | Ctrl+G | Go to offset |
 | Ctrl+E | Select block |
-| Ctrl+P | Print… |
 | Ctrl+K, then F6 / Shift+F6 | Data comparison; next/previous difference |
 | Ctrl+Alt+D / Ctrl+Alt+C | Toggle inspector / checksums |
 | Ctrl+Alt+O | Options… |

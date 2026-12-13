@@ -31,9 +31,7 @@ crates/hhd-wayland/ FRONTEND (Linux-only): raw Wayland protocol + Cairo
                    hhd-win32.json still read as fallback).
                    Event loop wakes via prepare_read +
                    poll timeout (caret blink; wl_surface.frame is NOT
-                   delivered periodically on KWin). Printing via CUPS
-                   `lp` (needs lp on PATH; -d falls back to first
-                   queue). Known gaps: see "Wayland parity backlog
+                   delivered periodically on KWin). Known gaps: see "Wayland parity backlog
                    (remaining)" in Status/roadmap below.
 crates/hhd-win32/  FRONTEND (Windows-only): pure Win32 API via
                    windows-sys (no .rc resources), GDI
@@ -330,7 +328,7 @@ extending onto a fresh byte at nibble 0 excludes it).
 Also implemented since: separate Replace dialog (prompt-on-replace),
 File tools (Split/Concatenate/Shredder) + best-effort ETL import,
 full DOS/Mac/EBCDIC charset tables, data comparison (Ctrl+K, F6),
-printing (Ctrl+P, Win32 PrintDlg+GDI), and the Options dialog
+and the Options dialog
 (Extras > Options, Ctrl+Alt+O: General/View/Format/Data-inspector/
 Export pages editing a draft Settings copy, persisted per frontend
 (hhd.jsonc)).
@@ -347,10 +345,7 @@ protocol + Cairo SHM painting (no toolkit), app_id `hhd` (matches
 Deliverables: `build.sh` (release parity with `build.bat`),
 `strip = true` in the release profile, `packaging/hhd.desktop` +
 `packaging/install.sh` (user-local `~/.local` install: bin + hicolor
-256 icon + desktop entry). Printing via CUPS (`lp`): a Print dialog
-(copies/collate/selection/page range) spools the Editor-view dump to
-the default destination (else first queue), mirroring the Windows
-build's limits and status texts. System build deps (Fedora):
+256 icon + desktop entry). System build deps (Fedora):
 `gcc pkgconf-pkg-config wayland-devel libxkbcommon-devel
 cairo-devel freetype-devel` (pkg-config modules wayland-client,
 xkbcommon, cairo, freetype2; the frontend links libfreetype
@@ -376,8 +371,8 @@ centred Go-to, drag selection, bookmarks, double-click word select,
 context menus, inspector inline editing, dual-pane comparison,
 canon menu bar (labels/shortcuts/order, stub items, Bytes-per-row
 dialog, Alt+F7 tool-window cycling),
-status-bar segment semantics (mode double-click toggles), CUPS
-printing, size/maximized restore, scrollbar + horizontal scrolling,
+status-bar segment semantics (mode double-click toggles),
+size/maximized restore, scrollbar + horizontal scrolling,
 text-field click-to-position + Ctrl+C/X/V, file drag-and-drop,
 `--readonly` tabs, debug-print cleanup, and font_path loading
 (system FreeType + Cairo FT backend via direct FFI — no
@@ -388,10 +383,7 @@ Deliberate divergences: window position (compositor-owned; only
 size + maximized restore), Explorer shell verbs (stored-only
 prefs), per-monitor-DPI dialog centring (dialogs are embedded in
 the main window), native control chrome (custom toolkit draws its
-own widgets), print pagination fidelity (fixed 60 lines/page
-estimate vs the Windows printer-DC probe; printing deprioritised
-2026-12-12 — the existing CUPS `lp` path stays as-is, do not chase
-parity there).
+own widgets).
 
 Verify each item live on KDE Wayland (wdotool + Pillow screenshots,
 assert on saved bytes + wl-paste).

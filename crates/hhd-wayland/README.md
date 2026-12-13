@@ -76,10 +76,6 @@ bar with submenus, tabs, modal dialogs, splitters, scroll regions):
   vertical/horizontal, scope All/Selected) with tiled dual
   panes, scroll sync, pane-click activation, F6 cycling and a
   status-bar End-compare button.
-- Printing via CUPS (`lp`): Print dialog (copies, collate,
-  selection, page range) spooling the Editor-view dump to the
-  default destination (else first queue), mirroring the Windows
-  build's limits and status/error texts. Requires `lp` on PATH.
 - Settings (`~/.config/hhd/hhd.jsonc`, shared config name with
   the Win32 frontend; a legacy `hhd-wayland.json` is still read
   as fallback and migrated on first save): size-change prompt, offset base,

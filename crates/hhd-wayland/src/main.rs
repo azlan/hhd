@@ -2108,15 +2108,6 @@ enum Dialog {
         hi: String,
         error: String,
     },
-    Print {
-        copies: String,
-        collate: bool,
-        from_page: String,
-        to_page: String,
-        use_range: bool,
-        print_selection: bool,
-        has_selection: bool,
-    },
     ShredderConfirm {
         files: Vec<PathBuf>,
         passes: Vec<WipePass>,
@@ -2168,7 +2159,6 @@ enum Action {
     ExportIntel,
     ExportSRecord,
     ExportC,
-    Print,
     Quit,
     Undo,
     Redo,
@@ -4115,26 +4105,6 @@ impl App {
                     self.dialog = Some(Dialog::Error { text: e.to_string() });
                 }
             }
-            Action::Print => {
-                // Mirrors the Windows build's print_active gate.
-                let ed = self.editor();
-                let has_sel = ed.selection_bytes().is_some();
-                if ed.len() > 64 * 1024 * 1024 && !has_sel {
-                    self.dialog = Some(Dialog::Error {
-                        text: "Document too large to print (64 MiB limit for whole-document printing).".to_string(),
-                    });
-                } else {
-                    self.dialog = Some(Dialog::Print {
-                        copies: "1".to_string(),
-                        collate: true,
-                        from_page: String::new(),
-                        to_page: String::new(),
-                        use_range: false,
-                        print_selection: has_sel,
-                        has_selection: has_sel,
-                    });
-                }
-            }
             Action::Quit => self.request_quit(),
             Action::Undo => {
                 let ed = &mut self.tabs[self.active];
@@ -4880,7 +4850,6 @@ impl App {
                 s if s == KEY_h || s == KEY_r => self.actions.push(Action::ReplaceOpen),
                 s if s == KEY_g => self.actions.push(Action::Goto),
                 s if s == KEY_e => self.actions.push(Action::SelectBlock),
-                s if s == KEY_p => self.actions.push(Action::Print),
                 s if s == KEY_k => self.actions.push(Action::CompareOpen),
                 s if s == KEY_Insert => self.copy_selection(qh),
                 s if s == KEY_Home => {
@@ -5259,31 +5228,6 @@ impl App {
         };
         self.compare_select(target);
     }
-}
-
-/// Default CUPS destination: `lpstat -d`, else the first queue
-/// from `lpstat -p`. None when CUPS has no printers.
-fn cups_default_printer() -> Option<String> {
-    let run = |args: &[&str]| -> Option<String> {
-        let out = std::process::Command::new("lpstat").args(args).output().ok()?;
-        if out.status.success() {
-            Some(String::from_utf8_lossy(&out.stdout).into_owned())
-        } else {
-            None
-        }
-    };
-    if let Some(s) = run(&["-d"]) {
-        if let Some(name) = s.split_whitespace().last() {
-            if !name.is_empty() && name != "none" {
-                return Some(name.to_string());
-            }
-        }
-    }
-    let s = run(&["-p"])?;
-    // First line looks like: "printer L3250_Series is idle. ..."
-    let first = s.lines().next()?;
-    let name = first.split_whitespace().nth(1)?;
-    if name.is_empty() { None } else { Some(name.to_string()) }
 }
 
 /// Parse a text/uri-list payload into local file paths.
@@ -5906,8 +5850,6 @@ impl App {
                         MenuItem::action("C array...", ""),
                     ]),
                     MenuItem::sep(),
-                    MenuItem::action("Print...", "Ctrl+P"),
-                    MenuItem::sep(),
                     MenuItem::sub("Recent files", recent_items),
                     MenuItem::sep(),
                     MenuItem::action("Exit", ""),
@@ -6154,7 +6096,6 @@ impl App {
             ["File", "Export", "Intel HEX..."] => Some(Action::ExportIntel),
             ["File", "Export", "Motorola S-Record..."] => Some(Action::ExportSRecord),
             ["File", "Export", "C array..."] => Some(Action::ExportC),
-            ["File", "Print..."] => Some(Action::Print),
             ["File", "Exit"] => Some(Action::Quit),
             ["File", "Recent files", disp] => self
                 .settings
@@ -8715,132 +8656,6 @@ impl App {
                     close = true;
                 }
                 if ui.take_key(ui::keys::ESCAPE) {
-                    close = true;
-                }
-            }
-            Dialog::Print { copies, collate, from_page, to_page, use_range, print_selection, has_selection } => {
-                let (content, x_clicked) = ui.dialog(win, "Print", 380.0, 270.0);
-                close = x_clicked;
-                if x_clicked {
-                    self.status_msg = Some("Print cancelled".to_string());
-                }
-                let mut y = content.y;
-                ui.text(content.x, y + 3.0, "Copies:", FontKind::Sans, 13.0, ui.st.palette.text);
-                ui.text_field("print_copies", Rect::new(content.x + 70.0, y, 70.0, 24.0), copies, true);
-                y += 34.0;
-                if ui.checkbox("print_collate", Rect::new(content.x, y, 200.0, 22.0), "Collate copies", collate) { self.dirty = true; }
-                y += 28.0;
-                if ui.checkbox("print_sel", Rect::new(content.x, y, 220.0, 22.0), "Print selection", print_selection) { self.dirty = true; }
-                y += 28.0;
-                if ui.checkbox("print_range", Rect::new(content.x, y, 110.0, 22.0), "Pages:", use_range) { self.dirty = true; }
-                ui.text(content.x + 96.0, y + 3.0, "From:", FontKind::Sans, 13.0, ui.st.palette.text);
-                ui.text_field("print_from", Rect::new(content.x + 140.0, y, 60.0, 24.0), from_page, *use_range);
-                ui.text(content.x + 206.0, y + 3.0, "to:", FontKind::Sans, 13.0, ui.st.palette.text);
-                ui.text_field("print_to", Rect::new(content.x + 232.0, y, 60.0, 24.0), to_page, *use_range);
-                y += 34.0;
-                // Estimated page count for the current range (60 lines/page).
-                let (range_len, _title) = {
-                    let ed = self.editor();
-                    let l = if *print_selection && *has_selection {
-                        ed.selection_bytes().map(|(s, e)| e - s).unwrap_or(0)
-                    } else {
-                        ed.len()
-                    };
-                    (l, ed.title())
-                };
-                let est_lines = (range_len / self.settings.bytes_per_row.max(1) as u64) + 2;
-                let est_pages = ((est_lines + 59) / 60).max(1);
-                ui.text(content.x, y, &format!("Pages: {est_pages}"), FontKind::Sans, 12.0, ui.st.palette.text_dim);
-                let bx = content.right() - 160.0;
-                let by = content.bottom() - 34.0;
-                if ui.button("dlg_ok", Rect::new(bx, by, 70.0, 26.0), "Print", true) {
-                    // Build the Editor-view text (HxD layout).
-                    let prepared = {
-                        let ed = self.editor();
-                        let (s, e) = if *print_selection && *has_selection {
-                            ed.selection_bytes().unwrap_or((0, ed.len()))
-                        } else {
-                            (0, ed.len())
-                        };
-                        let data = ed.doc.read_range(s, e - s).unwrap_or_default();
-                        let text = hhd_core::copyas::format_copy_as(
-                            hhd_core::copyas::CopyAsFormat::EditorView,
-                            &data,
-                            s,
-                            "",
-                            "",
-                            self.settings.bytes_per_row,
-                            self.settings.charset,
-                        );
-                        let mut lines: Vec<String> =
-                            text.split("\r\n").map(String::from).collect();
-                        while lines.last().is_some_and(|l| l.is_empty()) {
-                            lines.pop();
-                        }
-                        (lines.join("\n") + "\n", lines.len())
-                    };
-                    let (body, nlines) = prepared;
-                    let total_pages = ((nlines + 59) / 60).max(1) as u64;
-                    let tmp = std::env::temp_dir()
-                        .join(format!("hhd-print-{}.txt", std::process::id()));
-                    match std::fs::write(&tmp, &body) {
-                        Err(e) => {
-                            self.dialog = Some(Dialog::Error {
-                                text: format!("Print failed:\n{e}"),
-                            });
-                        }
-                        Ok(()) => {
-                            let copies_v: u32 =
-                                copies.trim().parse::<u32>().unwrap_or(1).clamp(1, 999);
-                            let mut cmd = std::process::Command::new("lp");
-                            if let Some(printer) = cups_default_printer() {
-                                cmd.arg("-d").arg(printer);
-                            }
-                            cmd.arg("-n").arg(copies_v.to_string());
-                            if !*collate {
-                                cmd.arg("-o").arg("collate=false");
-                            }
-                            if *use_range {
-                                let from: u64 =
-                                    from_page.trim().parse().unwrap_or(1).clamp(1, total_pages);
-                                let to: u64 = to_page
-                                    .trim()
-                                    .parse()
-                                    .unwrap_or(total_pages)
-                                    .clamp(1, total_pages);
-                                if from <= to {
-                                    cmd.arg("-o").arg(format!("page-ranges={from}-{to}"));
-                                }
-                            }
-                            cmd.arg(&tmp);
-                            match cmd.output() {
-                                Ok(out) if out.status.success() => {
-                                    self.status_msg = Some("Printed".to_string());
-                                    self.dirty = true;
-                                    close = true;
-                                }
-                                Ok(out) => {
-                                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                                    self.dialog = Some(Dialog::Error {
-                                        text: format!("Print failed:\n{err}"),
-                                    });
-                                }
-                                Err(e) => {
-                                    self.dialog = Some(Dialog::Error {
-                                        text: format!("Print failed:\n{e}"),
-                                    });
-                                }
-                            }
-                            let _ = std::fs::remove_file(&tmp);
-                        }
-                    }
-                }
-                if ui.button("dlg_cancel", Rect::new(bx + 78.0, by, 70.0, 26.0), "Cancel", true) {
-                    self.status_msg = Some("Print cancelled".to_string());
-                    close = true;
-                }
-                if ui.take_key(ui::keys::ESCAPE) {
-                    self.status_msg = Some("Print cancelled".to_string());
                     close = true;
                 }
             }

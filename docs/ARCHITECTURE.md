@@ -29,7 +29,7 @@ folder. Observable layout that this clone reproduces:
   CRC-32C, SHA-1/256/384/512, MD5…), statistics view, import/export of
   Intel HEX & Motorola S-Records **with undefined gaps**, source-code and
   formatted exports, split/join, shredder, file compare, disk editor,
-  RAM editor, bookmarks (Ctrl+Shift+digit / Ctrl+digit), printing,
+  RAM editor, bookmarks (Ctrl+Shift+digit / Ctrl+digit),
   converter plugins. Items beyond the core file editor are roadmap here.
 
 ## 2. Frontend choice: why not raw Wayland + Cairo?

@@ -2,7 +2,7 @@
 //! (nibble typing, size-change confirmation,
 //! paste modes), find/replace, clipboard, native file dialogs,
 //! checksums/statistics worker threads, import/export, file tools,
-//! data comparison and printing. Everything byte-related goes
+//! data comparison. Everything byte-related goes
 //! through `hhd_core`.
 
 #![allow(non_snake_case)]
@@ -13,7 +13,7 @@ use crate::{App, ChecksumRow};
 use hhd_core::checksum::{byte_frequencies, compute, entropy, ChecksumAlgo};
 use hhd_core::copyas::{format_copy_as, CopyAsFormat};
 use hhd_core::document::{HexDocument, Offset, OffsetBase};
-use hhd_core::encoding::{display_char, encode_char};
+use hhd_core::encoding::encode_char;
 use hhd_core::filetools::{concatenate_files, split_file, split_part_count, split_part_names, wipe_file, WipePass};
 use hhd_core::formats::{export_c_array, export_intel_hex, export_srecord, import_etl, import_intel_hex, import_srecord};
 use hhd_core::inspector::{encode_value, Endian, ValueKind};
@@ -23,11 +23,9 @@ use hhd_core::search::{
 };
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
-use windows_sys::Win32::Storage::Xps::{DOCINFOW, EndDoc, EndPage, StartDocW, StartPage};
 use windows_sys::Win32::System::DataExchange::*;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::Controls::{TCIF_TEXT, TCITEMW, TCM_SETITEMW, TCM_SETCURSEL};
 use windows_sys::Win32::UI::Controls::NMHDR;
@@ -2029,99 +2027,6 @@ impl App {
         self.invalidate_hex();
     }
 
-    // -- print --------------------------------------------------------------------------------
-
-    pub fn do_print(&mut self, parent: HWND) {
-        let Some(tab) = self.active_tab() else { return };
-        let doc_len = tab.doc.len();
-        let charset = self.charset;
-        let bpr = self.bytes_per_row.max(1);
-        unsafe {
-            let mut pd = PRINTDLGW {
-                lStructSize: std::mem::size_of::<PRINTDLGW>() as u32,
-                hwndOwner: parent,
-                hDevMode: 0 as HANDLE,
-                hDevNames: 0 as HANDLE,
-                hDC: 0 as HDC,
-                Flags: PD_ALLPAGES | PD_USEDEVMODECOPIESANDCOLLATE,
-                nFromPage: 0,
-                nToPage: 0,
-                nMinPage: 0,
-                nMaxPage: 0,
-                nCopies: 1,
-                hInstance: 0 as HINSTANCE,
-                lCustData: 0,
-                lpfnPrintHook: None,
-                lpfnSetupHook: None,
-                lpPrintTemplateName: std::ptr::null(),
-                lpSetupTemplateName: std::ptr::null(),
-                hPrintTemplate: 0 as HANDLE,
-                hSetupTemplate: 0 as HANDLE,
-            };
-            if PrintDlgW(&mut pd) == 0 {
-                return;
-            }
-            let hdc = pd.hDC;
-            if hdc.is_null() {
-                return;
-            }
-            let doc_name = wide("HHD Hex Editor");
-            let di = DOCINFOW {
-                cbSize: std::mem::size_of::<DOCINFOW>() as i32,
-                lpszDocName: doc_name.as_ptr(),
-                lpszOutput: std::ptr::null(),
-                lpszDatatype: std::ptr::null(),
-                fwType: 0,
-            };
-            if StartDocW(hdc, &di) <= 0 {
-                DeleteDC(hdc);
-                return;
-            }
-            let dpi_x = GetDeviceCaps(hdc, 88).max(96); // LOGPIXELSX
-            let font_h = ((10 * dpi_x) / 72).max(10);
-            let face = wide("Consolas");
-            let font = CreateFontW(-font_h, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, face.as_ptr());
-            let old = SelectObject(hdc, font as HGDIOBJ);
-            SetBkMode(hdc, TRANSPARENT as i32);
-            let margin_x = dpi_x / 2;
-            let mut y = dpi_x / 2;
-            let line_h = font_h + dpi_x / 36;
-            let page_h = GetDeviceCaps(hdc, 10); // VERTRES
-            let mut off: Offset = 0;
-            let mut first_page = true;
-            while off < doc_len || first_page {
-                first_page = false;
-                if StartPage(hdc) <= 0 {
-                    break;
-                }
-                y = dpi_x / 2;
-                let title = format!("Hex dump  ({} bytes, {} per row)", doc_len, bpr);
-                let tw: Vec<u16> = title.encode_utf16().collect();
-                TextOutW(hdc, margin_x, y, tw.as_ptr(), tw.len() as i32);
-                y += line_h * 2;
-                while off < doc_len && y + line_h < page_h - dpi_x / 2 {
-                    let take = (bpr as u64).min(doc_len - off);
-                    let data = tab.doc.read_range(off, take).unwrap_or_default();
-                    let hex_part: Vec<String> = data.iter().map(|b| format!("{b:02X}")).collect();
-                    let txt: String = data.iter().map(|&b| display_char(b, charset)).collect();
-                    let line = format!("{:08X}  {}  {:?}", off, hex_part.join(" "), txt);
-                    let lw: Vec<u16> = line.encode_utf16().collect();
-                    TextOutW(hdc, margin_x, y, lw.as_ptr(), lw.len() as i32);
-                    y += line_h;
-                    off += take;
-                }
-                EndPage(hdc);
-                if off >= doc_len {
-                    break;
-                }
-            }
-            SelectObject(hdc, old);
-            DeleteObject(font as HGDIOBJ);
-            EndDoc(hdc);
-            DeleteDC(hdc);
-            self.status_message = "Printed".into();
-        }
-    }
 }
 
 // -- helpers -----------------------------------------------------------------------------------
