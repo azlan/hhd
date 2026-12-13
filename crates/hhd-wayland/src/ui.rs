@@ -739,6 +739,10 @@ impl<'a> Ui<'a> {
     /// Single-line text field. Keyboard edits are applied when the
     /// field has focus (focus set by clicking it). Returns outcome.
     pub fn text_field(&mut self, id: &str, r: Rect, value: &mut String, enabled: bool) -> FieldOutcome {
+        self.text_field_impl(id, r, value, enabled, true)
+    }
+
+    fn text_field_impl(&mut self, id: &str, r: Rect, value: &mut String, enabled: bool, chrome: bool) -> FieldOutcome {
         use xkbcommon::xkb::keysyms::*;
         self.st.text_rects.push(r);
         if enabled {
@@ -777,12 +781,16 @@ impl<'a> Ui<'a> {
         let focused = enabled && self.st.focus.as_deref() == Some(id);
         let bg = if enabled { self.st.palette.field_bg } else { self.st.palette.field_disabled };
         // Breeze field: rounded, accent border + soft glow when focused.
-        if focused {
-            let a = self.st.palette.accent;
-            self.stroke_rrect_rgba(r.inset(-1.5), 5.5, (a.0, a.1, a.2, 0.35), 1.5);
+        // (Skipped for chrome=false: the caller draws its own shell,
+        // e.g. combo_edit's combo border.)
+        if chrome {
+            if focused {
+                let a = self.st.palette.accent;
+                self.stroke_rrect_rgba(r.inset(-1.5), 5.5, (a.0, a.1, a.2, 0.35), 1.5);
+            }
+            self.fill_rrect(r, 4.0, bg);
+            self.stroke_rrect(r, 4.0, if focused { self.st.palette.accent } else { self.st.palette.border }, if focused { 1.6 } else { 1.0 });
         }
-        self.fill_rrect(r, 4.0, bg);
-        self.stroke_rrect(r, 4.0, if focused { self.st.palette.accent } else { self.st.palette.border }, if focused { 1.6 } else { 1.0 });
 
         let mut outcome = FieldOutcome::None;
         if focused {
@@ -1042,6 +1050,53 @@ impl<'a> Ui<'a> {
                 current.to_string(),
             ));
         }
+    }
+
+    /// Editable combo (Win32 parity: type a value or pick from
+    /// the dropdown). The text portion behaves like a text field
+    /// (Changed on every edit, Submitted on Enter, Cancelled on
+    /// Esc); the arrow button toggles the dropdown overlay.
+    pub fn combo_edit(&mut self, id: &str, r: Rect, value: &mut String, options: &[String]) -> FieldOutcome {
+        let arrow_w = 24.0;
+        let field_r = Rect::new(r.x, r.y, r.w - arrow_w, r.h);
+        let btn_r = Rect::new(r.right() - arrow_w, r.y, arrow_w, r.h);
+        let is_open = self.st.open_combo.as_deref() == Some(id);
+        let focused = self.st.focus.as_deref() == Some(id);
+        // Combo chrome around field + button.
+        let hovered = self.hovered(r);
+        self.fill_rrect(r, 4.0, if hovered || is_open { self.st.palette.button_hover } else { self.st.palette.button });
+        self.stroke_rrect(
+            r,
+            4.0,
+            if focused || is_open { self.st.palette.accent } else if hovered { self.st.palette.border_strong } else { self.st.palette.border },
+            if focused { 1.6 } else { 1.0 },
+        );
+        let outcome = self.text_field_impl(id, field_r, value, true, false);
+        // Separator + arrow in the button zone.
+        self.fill(Rect::new(btn_r.x, btn_r.y + 3.0, 1.0, btn_r.h - 6.0), self.st.palette.border);
+        let ax = btn_r.x + btn_r.w / 2.0;
+        let ay = btn_r.y + btn_r.h / 2.0;
+        self.ctx.set_source_rgb(self.st.palette.text_dim.0, self.st.palette.text_dim.1, self.st.palette.text_dim.2);
+        self.ctx.move_to(ax - 4.0, ay - 3.0);
+        self.ctx.line_to(ax + 4.0, ay - 3.0);
+        self.ctx.line_to(ax, ay + 3.0);
+        self.ctx.close_path();
+        let _ = self.ctx.fill();
+        let arrow_id = format!("{id}_arrow");
+        let _ = self.claim_press(&arrow_id, btn_r);
+        if self.released_inside(&arrow_id, btn_r) {
+            self.st.active = None;
+            self.st.open_combo = if is_open { None } else { Some(id.to_string()) };
+        }
+        if self.st.open_combo.as_deref() == Some(id) {
+            self.st.combo_overlay = Some((
+                id.to_string(),
+                r,
+                options.to_vec(),
+                value.clone(),
+            ));
+        }
+        outcome
     }
 
     /// Draw the registered combo dropdown (call after dialogs).

@@ -2639,6 +2639,9 @@ struct App {
     editor_rect: Rect,
     /// Tab-strip rects from the last draw (middle-click close).
     tab_rects: Vec<Rect>,
+    /// Editable toolbar bytes-per-row text buffer (synced from
+    /// settings whenever the field is not focused).
+    bpr_edit_text: String,
     inspector_rect: Rect,
     results_rect: Rect,
     tool_focus: ToolFocus,
@@ -6718,8 +6721,37 @@ impl App {
         ui.text(tx, ui.line_top(Rect::new(tx, y, 0.0, tb_h), 13.0), "Bytes/row:", FontKind::Sans, 13.0, ui.st.palette.text);
         tx += ui.measure("Bytes/row:", FontKind::Sans, 13.0) + 4.0;
         let bpr_opts: Vec<String> = [8usize, 16, 32, 48, 64, 128].iter().map(|v| v.to_string()).collect();
-        let bpr_w = ui.combo_fit_width(&bpr_opts);
-        ui.combo("tb_bpr", Rect::new(tx, y + 3.0, bpr_w, 24.0), &self.settings.bytes_per_row.to_string(), &bpr_opts);
+        // Editable combo: also fit the current typed text
+        // (field excludes the arrow zone, unlike dropdown-only).
+        let bpr_w = ui
+            .combo_fit_width(&bpr_opts)
+            .max(ui.measure(&self.bpr_edit_text, FontKind::Sans, 13.0) + 38.0);
+        // Editable like Win32: type a custom value or pick a preset.
+        // Applies live on each edit (Win32 CBN_EDITCHANGE parity).
+        if ui.st.focus.as_deref() != Some("tb_bpr") {
+            self.bpr_edit_text = self.settings.bytes_per_row.to_string();
+        }
+        let bpr_out = ui.combo_edit(
+            "tb_bpr",
+            Rect::new(tx, y + 3.0, bpr_w, 24.0),
+            &mut self.bpr_edit_text,
+            &bpr_opts,
+        );
+        match bpr_out {
+            FieldOutcome::Changed | FieldOutcome::Submitted => {
+                if let Ok(n) = self.bpr_edit_text.trim().parse::<usize>() {
+                    if (1..=4096).contains(&n) && n != self.settings.bytes_per_row {
+                        self.settings.bytes_per_row = n;
+                        save_settings(&self.settings);
+                        self.dirty = true;
+                    }
+                }
+            }
+            FieldOutcome::Cancelled => {
+                self.bpr_edit_text = self.settings.bytes_per_row.to_string();
+            }
+            FieldOutcome::None => {}
+        }
         tx += bpr_w + 4.0;
         let cs_opts: Vec<String> = TextCharset::ALL.iter().map(|c| c.label().to_string()).collect();
         let cs_w = ui.combo_fit_width(&cs_opts);
@@ -7280,6 +7312,7 @@ impl App {
             "tb_bpr" => {
                 self.settings.bytes_per_row = [8usize, 16, 32, 48, 64, 128][idx];
                 save_settings(&self.settings);
+                self.bpr_edit_text = self.settings.bytes_per_row.to_string();
             }
             "tb_charset" => {
                 self.settings.charset = TextCharset::ALL[idx];
@@ -11119,11 +11152,13 @@ fn main() {
             xorout: settings.checksum_crc_xorout,
         },
     };
+    let bpr_edit_text = settings.bytes_per_row.to_string();
     let mut state = App {
         running: true,
         tabs,
         active,
         settings,
+        bpr_edit_text,
         ui: UiState::new(),
         compositor: None,
         shm: None,
