@@ -270,6 +270,34 @@ Pinned deps (do not casually upgrade): `rfd` 0.15, `iced-x86` 1.21+,
   also maximizes). If mouse calibration stalls, cooperative clicks
   by the user at the VM console + keyboard driving by the agent
   (arrows/type/Enter in dialogs) is the proven fallback.
+- **Windows 10 VM testing (verified 2026-12-13):** a Windows 10
+  (1809) VMware guest on this host (NAT; IP via
+  `vmrun getGuestIPAddress`), dedicated guest admin account.
+  Workflow: build on the host (`cargo build --release -p hhd-win32
+  -p hhd-cli --locked`), `scp` the exes in, verify SHA256s match.
+  Guest automation stack is preinstalled (Python + pyautogui/
+  pywinauto/pillow). SSH server was enabled by serving a setup.ps1
+  over a host HTTP server and running it once in the guest admin
+  console (one cooperative paste; host-driven SendInput into a
+  *grabbed* VMware guest is filtered and never lands — don't debug
+  DPI/focus there, just use the console paste once). Key auth for
+  the admin account goes in
+  `C:\ProgramData\ssh\administrators_authorized_keys`, and that
+  file must NOT retain the default `Authenticated Users:(RX)` ACE
+  (`icacls ... /remove:g *S-1-5-11`) or sshd refuses the key.
+  ssh sessions land in session 0 (no desktop: screenshots fail,
+  GUI windows invisible), so run GUI automation via a Scheduled
+  Task with InteractiveToken pointing at a python script; trigger
+  with `schtasks /run`, pull logs/screenshots back with `scp`,
+  assert on saved file bytes. In-guest scripts must call
+  `SetProcessDPIAware()` before importing pyautogui or coordinates
+  virtualize at >100% scaling. Owned dialogs don't appear in
+  pywinauto's top-level `windows()` — close them via
+  pixel-measured button clicks from a screenshot. First launch
+  defaults to a 1920x1080 window, which overflows a 1920x1080
+  guest screen (maximize in scripts). Verified smoke pass:
+  launch/render, caret click (status Offset assert), hex-type +
+  Ctrl+S byte assert, Find + Options dialogs, `hhd-cli checksum`.
 - The user works on this machine concurrently; foreground can be stolen
   mid-test. Verify with ctypes AttachThreadInput + `GetForegroundWindow`
   before each step and retry; expect occasional flakes, re-run before
