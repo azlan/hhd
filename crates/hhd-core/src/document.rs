@@ -236,7 +236,14 @@ impl Clone for HexDocument {
 
 /// Piece layout for a RAM document: defined pieces for readable
 /// regions (adjacent ones merged), undefined everywhere else.
-fn ram_pieces(regions: &[crate::process::ProcessRegion], total: u64) -> Vec<Piece> {
+/// `keep` optionally restricts defined pieces to regions whose
+/// base is listed (section-selective mapping); excluded readable
+/// regions become undefined like gaps.
+fn ram_pieces(
+    regions: &[crate::process::ProcessRegion],
+    total: u64,
+    keep: Option<&[u64]>,
+) -> Vec<Piece> {
     fn undefined(start: u64, end: u64) -> Option<Piece> {
         if end > start {
             Some(Piece {
@@ -265,7 +272,7 @@ fn ram_pieces(regions: &[crate::process::ProcessRegion], total: u64) -> Vec<Piec
             continue;
         }
         let start = cursor.max(base);
-        if r.readable {
+        if r.readable && keep.map_or(true, |k| k.contains(&r.base)) {
             let merged = matches!(pieces.last(), Some(last)
                 if last.buf == 0 && !last.undefined && last.start + last.len == start);
             if merged {
@@ -363,9 +370,23 @@ impl HexDocument {
     /// else (gaps, unreadable regions) is undefined. Fixed size:
     /// size-changing edits are refused (see `FixedSize`).
     pub fn open_ram(pid: u32, name: String) -> DocResult<Self> {
+        Self::open_ram_ex(pid, name, None)
+    }
+
+    /// RAM document restricted to the readable regions whose
+    /// bases are in `keep` (section-selective mapping; `None`
+    /// keeps every readable region, as `open_ram`).
+    pub fn open_ram_ex(pid: u32, name: String, keep: Option<Vec<u64>>) -> DocResult<Self> {
         let src = crate::process::ProcessSource::open(pid, name.clone())?;
         let regions = src.regions().to_vec();
-        let pieces = ram_pieces(&regions, crate::process::USER_VA_LEN);
+        let pieces = ram_pieces(&regions, crate::process::USER_VA_LEN, keep.as_deref());
+        // The stored region map holds only included (readable +
+        // kept) regions, so the Memory sections picker lists
+        // exactly what the document maps.
+        let regions: Vec<_> = regions
+            .into_iter()
+            .filter(|r| r.readable && keep.as_ref().map_or(true, |k| k.contains(&r.base)))
+            .collect();
         let mut doc = Self {
             buffers: vec![Buffer::Base(Arc::new(src))],
             pieces,
@@ -1362,7 +1383,7 @@ mod tests {
             ProcessRegion { base: 0x11000, end: 0x12000, readable: true, writable: false, committed: true },
             ProcessRegion { base: 0x20000, end: 0x21000, readable: false, writable: false, committed: true },
         ];
-        let pieces = ram_pieces(&regions, 0x30000);
+        let pieces = ram_pieces(&regions, 0x30000, None);
         // gap(0..0x10000 undef) + merged readable(0x10000..0x12000, buf0)
         // + gap(0x12000..0x20000 undef) + unreadable(0x20000..0x21000 undef)
         // + tail(0x21000..0x30000 undef)
@@ -1372,6 +1393,15 @@ mod tests {
         assert!(pieces[2].undefined && pieces[2].len == 0xE000);
         assert!(pieces[3].undefined && pieces[3].len == 0x1000);
         assert!(pieces[4].undefined && pieces[4].len == 0xF000);
+        assert_eq!(pieces.iter().map(|p| p.len).sum::<u64>(), 0x30000);
+        // Selective: keep only the second readable region; the
+        // first becomes its own undefined piece (no merging).
+        let pieces = ram_pieces(&regions, 0x30000, Some(&[0x11000]));
+        assert_eq!(pieces.len(), 6);
+        assert!(pieces[0].undefined && pieces[0].len == 0x10000);
+        assert!(pieces[1].undefined && pieces[1].len == 0x1000);
+        assert!(!pieces[2].undefined && pieces[2].buf == 0 && pieces[2].start == 0x11000 && pieces[2].len == 0x1000);
+        assert!(pieces[3].undefined && pieces[3].len == 0xE000);
         assert_eq!(pieces.iter().map(|p| p.len).sum::<u64>(), 0x30000);
     }
 

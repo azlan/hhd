@@ -2349,6 +2349,15 @@ enum Dialog {
         prefix: String,
         filter: String,
     },
+    /// Section-selective mapping step after the process picker.
+    RamSections {
+        pid: u32,
+        name: String,
+        regions: Vec<hhd_core::process::ProcessRegion>,
+        checked: Vec<bool>,
+        cursor: usize,
+        scroll: f64,
+    },
     MemorySections {
         regions: Vec<hhd_core::process::ProcessRegion>,
         selected: usize,
@@ -7379,6 +7388,10 @@ impl App {
                 prefix.clear();
                 self.dirty = true;
             }
+            Some(Dialog::RamSections { scroll, .. }) => {
+                *scroll = (*scroll + steps as f64 * 3.0).clamp(0.0, 1_000_000.0);
+                self.dirty = true;
+            }
             _ => {}
         }
     }
@@ -9419,12 +9432,216 @@ impl App {
                 }
                 if open_now && total > 0 {
                     let (pid, name) = processes[filtered[*selected]].clone();
-                    match HexDocument::open_ram(pid, name) {
+                    // Section-selective mapping step.
+                    match hhd_core::process::list_ram_sections(pid, &name) {
+                        Ok(regions) => {
+                            let n = regions.len();
+                            self.dialog = Some(Dialog::RamSections {
+                                pid,
+                                name,
+                                regions,
+                                checked: vec![true; n],
+                                cursor: 0,
+                                scroll: 0.0,
+                            });
+                        }
+                        Err(e) => {
+                            self.dialog = Some(Dialog::Error {
+                                text: format!("Cannot read memory sections:\n{e}"),
+                            });
+                        }
+                    }
+                    close = true;
+                    self.dirty = true;
+                }
+            }
+            Dialog::RamSections { pid, name, regions, checked, cursor, scroll } => {
+                const KEY_DOWN: u32 = 0xff54;
+                const KEY_UP: u32 = 0xff52;
+                const KEY_HOME: u32 = 0xff50;
+                const KEY_END: u32 = 0xff57;
+                const KEY_PRIOR: u32 = 0xff55;
+                const KEY_NEXT: u32 = 0xff56;
+                const KEY_SPACE: u32 = 0x20;
+                if ui.st.focus.is_none() {
+                    ui.st.focus = Some("secmap_list".to_string());
+                }
+                let (content, x_clicked) = ui.dialog(win, "Memory sections", 480.0, 420.0);
+                close = x_clicked;
+                let total = regions.len();
+                let fmt_size = |size: u64| -> String {
+                    if size < 1024 {
+                        format!("{size} B")
+                    } else if size < 1024 * 1024 {
+                        format!("{} KiB", size / 1024)
+                    } else if size < 1024 * 1024 * 1024 {
+                        format!("{} MiB", size / (1024 * 1024))
+                    } else {
+                        format!("{} GiB", size / (1024 * 1024 * 1024))
+                    }
+                };
+                let mut y = content.y;
+                ui.text(
+                    content.x,
+                    y + 3.0,
+                    &format!("Sections in {name} ({pid}) to map:"),
+                    FontKind::Sans,
+                    13.0,
+                    ui.st.palette.text,
+                );
+                y += 24.0;
+                let list_rect = Rect::new(content.x, y, content.w, 260.0);
+                ui.fill_rrect(list_rect, 4.0, ui.st.palette.surface);
+                ui.stroke_rrect(list_rect, 4.0, ui.st.palette.border, 1.0);
+                let row_h = 24.0;
+                let vis = (list_rect.h / row_h).floor().max(1.0) as usize;
+                let mut changed = false;
+                if total > 0 {
+                    if *cursor >= total {
+                        *cursor = total - 1;
+                    }
+                    let cur = *cursor;
+                    let mut n = cur;
+                    if ui.take_key(KEY_DOWN) { n = (cur + 1).min(total - 1); }
+                    if ui.take_key(KEY_UP) { n = cur.saturating_sub(1); }
+                    if ui.take_key(KEY_HOME) { n = 0; }
+                    if ui.take_key(KEY_END) { n = total - 1; }
+                    if ui.take_key(KEY_NEXT) { n = (cur + vis).min(total - 1); }
+                    if ui.take_key(KEY_PRIOR) { n = cur.saturating_sub(vis); }
+                    if n != cur {
+                        *cursor = n;
+                        changed = true;
+                    }
+                    if ui.take_key(KEY_SPACE) {
+                        if let Some(c) = checked.get_mut(*cursor) {
+                            *c = !*c;
+                        }
+                        self.dirty = true;
+                    }
+                }
+                let max_first = total.saturating_sub(vis);
+                *scroll = scroll.clamp(0.0, max_first as f64);
+                let mut sb_dragging = false;
+                if total > vis {
+                    let sb_rect = Rect::new(list_rect.right() - 16.0, list_rect.y, 16.0, list_rect.h);
+                    if let Some((px, py)) = ui.st.press {
+                        if sb_rect.contains(px, py) {
+                            let ratio = ((py - sb_rect.y) / sb_rect.h.max(1.0)).clamp(0.0, 1.0);
+                            *scroll = (ratio * total as f64).min(max_first as f64);
+                            ui.st.press_claimed = true;
+                            ui.st.active = Some("secmap_sb".to_string());
+                            sb_dragging = true;
+                            self.dirty = true;
+                        }
+                    }
+                    if let Some(py) = ui.h_splitter("secmap_sb", sb_rect) {
+                        sb_dragging = true;
+                        let ratio = ((py - sb_rect.y) / sb_rect.h.max(1.0)).clamp(0.0, 1.0);
+                        *scroll = (ratio * total as f64).min(max_first as f64);
+                        self.dirty = true;
+                    }
+                }
+                let first = *scroll as usize;
+                for vi in 0..vis {
+                    let i = first + vi;
+                    if i >= total {
+                        break;
+                    }
+                    let r = Rect::new(list_rect.x + 2.0, list_rect.y + 2.0 + vi as f64 * row_h, list_rect.w - 4.0, row_h - 2.0);
+                    let is_cursor = i == *cursor;
+                    if is_cursor {
+                        ui.fill_rrect(r, 3.0, ui.st.palette.sel_bg);
+                    }
+                    let fg = if is_cursor { ui.st.palette.on_accent } else { ui.st.palette.text };
+                    // Checkbox square.
+                    let cb = Rect::new(r.x + 6.0, r.y + (row_h - 16.0) / 2.0, 14.0, 14.0);
+                    ui.stroke_rrect(cb, 2.0, ui.st.palette.border, 1.0);
+                    if checked.get(i).copied().unwrap_or(false) {
+                        ui.fill_rrect(
+                            Rect::new(cb.x + 3.0, cb.y + 3.0, cb.w - 6.0, cb.h - 6.0),
+                            1.0,
+                            ui.st.palette.text,
+                        );
+                    }
+                    let reg = &regions[i];
+                    let prot = format!(
+                        "{}{}",
+                        if reg.readable { "R" } else { "-" },
+                        if reg.writable { "W" } else { "-" }
+                    );
+                    let label = format!(
+                        "{:012X} - {:012X}  {:>10}  {}",
+                        reg.base,
+                        reg.end.saturating_sub(1),
+                        fmt_size(reg.end - reg.base),
+                        prot
+                    );
+                    ui.text(r.x + 28.0, ui.line_top(r, 13.0), &label, FontKind::Mono, 12.0, fg);
+                    if !sb_dragging && ui.clickable(&format!("secmap_row_{i}"), r) {
+                        *cursor = i;
+                        if let Some(c) = checked.get_mut(i) {
+                            *c = !*c;
+                        }
+                        changed = true;
+                        ui.st.focus = Some("secmap_list".to_string());
+                        self.dirty = true;
+                    }
+                }
+                if total > vis {
+                    let th = (list_rect.h * vis as f64 / total as f64).max(12.0);
+                    let ty = list_rect.y + (list_rect.h - th) * (*scroll / max_first.max(1) as f64);
+                    ui.fill_rrect(Rect::new(list_rect.right() - 8.0, ty, 5.0, th), 2.0, ui.st.palette.border);
+                }
+                if changed && total > 0 {
+                    let s = *cursor;
+                    let first = *scroll as usize;
+                    if s < first {
+                        *scroll = s as f64;
+                    } else if s >= first + vis {
+                        *scroll = (s + 1 - vis) as f64;
+                    }
+                    *scroll = scroll.clamp(0.0, max_first as f64);
+                    self.dirty = true;
+                }
+                let any_checked = checked.iter().any(|c| *c);
+                let by = content.bottom() - 34.0;
+                let mut open_now = false;
+                if ui.button("secmap_all", Rect::new(content.x, by, 90.0, 26.0), "Select all", true) {
+                    for c in checked.iter_mut() {
+                        *c = true;
+                    }
+                    self.dirty = true;
+                }
+                if ui.button("secmap_none", Rect::new(content.x + 98.0, by, 96.0, 26.0), "Select none", true) {
+                    for c in checked.iter_mut() {
+                        *c = false;
+                    }
+                    self.dirty = true;
+                }
+                let bx = content.right() - 160.0;
+                if ui.button("dlg_ok", Rect::new(bx, by, 70.0, 26.0), "OK", any_checked) {
+                    open_now = true;
+                }
+                if ui.button("dlg_cancel", Rect::new(bx + 78.0, by, 70.0, 26.0), "Cancel", true) {
+                    close = true;
+                }
+                if any_checked && ui.take_key(ui::keys::RETURN) {
+                    open_now = true;
+                }
+                if ui.take_key(ui::keys::ESCAPE) {
+                    close = true;
+                }
+                if open_now && any_checked {
+                    let keep: Vec<u64> = regions
+                        .iter()
+                        .zip(checked.iter())
+                        .filter(|(_, c)| **c)
+                        .map(|(r, _)| r.base)
+                        .collect();
+                    match HexDocument::open_ram_ex(*pid, name.clone(), Some(keep)) {
                         Ok(doc) => {
                             self.tabs.push(Editor::new(doc));
                             self.active = self.tabs.len() - 1;
-                            // Open scrolled to the first readable region
-                            // (HxD folds the leading unreadable range).
                             let ed = &mut self.tabs[self.active];
                             if let Some(first) = ed.doc.first_defined_offset() {
                                 ed.caret = first;

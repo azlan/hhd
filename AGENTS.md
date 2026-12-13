@@ -163,6 +163,9 @@ Pinned deps (do not casually upgrade): `rfd` 0.15, `iced-x86` 1.21+,
   each with a header row carrying a boxed +/- fold button in
   the gap before the hex column (click it, or Enter with caret
   in the section) that collapses the section to its header.
+  Which sections get mapped is chosen at open time in a
+  sections step after the process picker (all selected by
+  default; unselected sections are absent from the document).
   Deliberate
   divergence: Save As on RAM docs is refused with an info dialog
   (HxD's creates an empty file then fails with System Error 87,

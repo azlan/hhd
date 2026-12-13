@@ -326,6 +326,18 @@ impl Builder {
         }
         hwnd
     }
+    /// Multi-select variant (click toggles items; used by the
+    /// RAM section-selective mapping dialog).
+    pub fn listbox_multi(&self, id: i32, x: i32, y: i32, w: i32, h: i32) -> HWND {
+        // 0x0008 = LBS_MULTIPLESEL
+        let hwnd = self.create("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32 | LBS_HASSTRINGS as u32 | 0x0008, x, y, w, h, id);
+        if !hwnd.is_null() {
+            unsafe {
+                SetWindowSubclass(hwnd, listbox_wheel_subclass_proc as *const () as isize, 1, 0);
+            }
+        }
+        hwnd
+    }
     pub fn tab_control(&self, id: i32, labels: &[&str], x: i32, y: i32, w: i32, h: i32) -> HWND {
         let hwnd = self.create("SysTabControl32", "", WS_TABSTOP, x, y, w, h, id);
         unsafe {
@@ -2031,6 +2043,120 @@ pub fn memory_sections_dialog(
     }
     let idx = _handler.sel?;
     _handler.regions.get(idx).map(|r| r.base)
+}
+
+// RAM section-selective mapping picker ---------------------------------------
+
+const SECSEL_LIST: i32 = 150;
+const SECSEL_ALL: i32 = 151;
+const SECSEL_NONE: i32 = 152;
+
+pub struct RamSectionsHandler {
+    pub regions: Vec<hhd_core::process::ProcessRegion>,
+    pub selected: Vec<usize>,
+}
+
+impl DialogHandler for RamSectionsHandler {
+    fn command(&mut self, b: &Builder, id: i32, _code: u32) -> Option<i32> {
+        match id {
+            SECSEL_ALL => {
+                unsafe { SendMessageW(b.get(SECSEL_LIST), LB_SETSEL, 1, -1) };
+                None
+            }
+            SECSEL_NONE => {
+                unsafe { SendMessageW(b.get(SECSEL_LIST), LB_SETSEL, 0, -1) };
+                None
+            }
+            IDOK => {
+                let lb = b.get(SECSEL_LIST);
+                let count = unsafe { SendMessageW(lb, LB_GETSELCOUNT, 0, 0) };
+                if count <= 0 {
+                    return None; // nothing mapped: keep the dialog open
+                }
+                // LB_GETSELITEMS (not LB_GETSEL, which is the
+                // single-select message): fills the buffer with
+                // selected indices, returns how many were copied.
+                let mut buf = vec![0i32; count as usize];
+                let got = unsafe {
+                    SendMessageW(lb, LB_GETSELITEMS, count as usize, buf.as_mut_ptr() as isize)
+                };
+                self.selected = buf[..got.max(0) as usize]
+                    .iter()
+                    .filter(|&&i| i >= 0)
+                    .map(|&i| i as usize)
+                    .collect();
+                if self.selected.is_empty() {
+                    return None;
+                }
+                Some(IDOK)
+            }
+            IDCANCEL => Some(IDCANCEL),
+            _ => None,
+        }
+    }
+}
+
+/// Section-selective mapping step after the process picker:
+/// choose which readable sections to map into the RAM document.
+/// Returns the kept section bases (all selected by default), or
+/// None when cancelled.
+pub fn ram_sections_dialog(
+    parent: HWND,
+    pid: u32,
+    name: &str,
+    regions: Vec<hhd_core::process::ProcessRegion>,
+) -> Option<Vec<u64>> {
+    let labels: Vec<String> = regions
+        .iter()
+        .map(|r| {
+            let prot = format!(
+                "{}{}",
+                if r.readable { "R" } else { "-" },
+                if r.writable { "W" } else { "-" }
+            );
+            format!(
+                "{:012X} - {:012X}  {:>10}  {}",
+                r.base,
+                r.end.saturating_sub(1),
+                fmt_section_size(r.end - r.base),
+                prot
+            )
+        })
+        .collect();
+    let handler = RamSectionsHandler {
+        regions,
+        selected: Vec::new(),
+    };
+    let (handler, res) = run(parent, "Memory sections", 460, 348, handler, move |b: &Builder, _s: &mut RamSectionsHandler| {
+        b.label(
+            &format!("Sections in {name} ({pid}) to map:"),
+            12, 10, 436, 18,
+        );
+        b.label("Base - End  Size  Protection:", 12, 28, 300, 18);
+        let lb = b.listbox_multi(SECSEL_LIST, 12, 48, 436, 240);
+        unsafe {
+            for lab in &labels {
+                let wbuf = wide(lab);
+                SendMessageW(lb, LB_ADDSTRING, 0, wbuf.as_ptr() as isize);
+            }
+            SendMessageW(lb, LB_SETSEL, 1, -1); // all selected by default
+            SetFocus(lb);
+        }
+        b.button(SECSEL_ALL, "Select all", 12, 298, 90, 26);
+        b.button(SECSEL_NONE, "Select none", 108, 298, 96, 26);
+        b.def_button(IDOK, "OK", 292, 298, 76, 26);
+        b.button(IDCANCEL, "Cancel", 376, 298, 76, 26);
+    });
+    if res != IDOK {
+        return None;
+    }
+    Some(
+        handler
+            .selected
+            .iter()
+            .filter_map(|&i| handler.regions.get(i).map(|r| r.base))
+            .collect(),
+    )
 }
 
 // Custom checksum sub-dialog -------------------------------------------------

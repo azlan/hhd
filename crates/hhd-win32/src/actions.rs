@@ -325,7 +325,19 @@ impl App {
         let Some((pid, name, _hide_unreadable)) = ram_open_dialog(parent, processes) else {
             return;
         };
-        match HexDocument::open_ram(pid, name.clone()) {
+        // Section-selective mapping step: choose which readable
+        // sections to map (all selected by default).
+        let sections = match hhd_core::process::list_ram_sections(pid, &name) {
+            Ok(s) => s,
+            Err(e) => {
+                error_box(parent, &format!("Cannot read memory sections:\n{e}"));
+                return;
+            }
+        };
+        let Some(keep) = ram_sections_dialog(parent, pid, &name, sections) else {
+            return;
+        };
+        match HexDocument::open_ram_ex(pid, name.clone(), Some(keep)) {
             Ok(doc) => {
                 let title = format!("{name} ({pid})");
                 self.new_tab(doc, Some(title));

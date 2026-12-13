@@ -33,6 +33,19 @@ pub fn list_processes() -> Vec<(u32, String)> {
     v
 }
 
+/// Readable regions of a process (the mappable sections offered
+/// by the section-selective RAM picker), in address order.
+/// Opens the process briefly (attach/detach on Linux) and drops it.
+pub fn list_ram_sections(pid: u32, name: &str) -> io::Result<Vec<ProcessRegion>> {
+    let src = ProcessSource::open(pid, name.to_string())?;
+    Ok(src
+        .regions()
+        .iter()
+        .filter(|r| r.readable)
+        .cloned()
+        .collect())
+}
+
 pub struct ProcessSource {
     pid: u32,
     name: String,
