@@ -110,9 +110,12 @@ Pinned deps (do not casually upgrade): `rfd` 0.15, `iced-x86` 1.21+,
   Inspector-range highlight (blue outline) only for types with `byte_len > 1`.
 - **Clicks** round to nearest nibble slot; offset-column clicks are no-ops;
   clicks clamp to EOF slot. Shift+click extends selection. Double-click
-  word-selects an identifier run ([A-Za-z0-9_]) in the TEXT column only
-  (re-probed: hex-column double-click just places the caret; caret ends
-  at the word start); on a non-word char it leaves just the caret.
+  word-selects a printable run (decoded char > space, != DEL) in the
+  TEXT column only — verified live 2026-12-13 including punctuation
+  ('.' selects ".qux."), DEL/NUL boundaries and high bytes
+  ("hi\x80\xe4" as one word); hex-column double-click just places
+  the caret; caret ends at the word start; on a non-word char it
+  leaves just the caret.
 - **Arrows:** plain ←/→ by byte (→ always next byte slot 0; ← from slot 1 →
   slot 0 same byte); **Ctrl+←/→ by nibble slot**; ↑/↓ and PgUp/PgDn preserve
   slot; Home = row start; **End = after the row's last byte**; Ctrl+Home/End
@@ -427,10 +430,11 @@ own widgets).
 Verify each item live on KDE Wayland (wdotool + Pillow screenshots,
 assert on saved bytes + wl-paste).
 
-Known approximations: adapt-width formula includes text column width
-(HxD appears to overflow text under the inspector at 44 cols);
-double-click word = identifier run in text column only (one HxD probe
-had a left boundary one byte later than the identifier rule predicts);
+Known approximations: adapt-width overhead is fitted to live HxD
+probes (2cw gutter + offset + 2cw gap + hex/text gap + 24px
+reproduces HxD's bpr at 7 window widths exactly; at maximized
+44 cols the text fits exactly to the inspector edge — the older
+"overflow under inspector" note did not reproduce);
 float search deliberately uses standard x87/TP encodings: HxD 2.5's
 Extended search emits the float64 pattern and its Real search emits an
 exp-first, implicit-bit-dropped pattern that decodes to wrong values

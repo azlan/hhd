@@ -1497,7 +1497,10 @@ impl Editor {
         let off_w = digits as f64 * cw;
         let gap = if opts.show_hex && opts.show_text { cw } else { 0.0 };
         let bpr: u64 = if opts.adapt {
-            let avail_chars = (area.w - cw - off_w - 2.0 * cw - gap - 14.0).max(per_byte * cw);
+            // Overhead fitted to live HxD probes (see Win32
+            // effective_bpr): 2cw gutter + offset + 2cw gap +
+            // hex/text gap + 24px scrollbar/margins.
+            let avail_chars = (area.w - 2.0 * cw - off_w - 2.0 * cw - gap - 24.0).max(per_byte * cw);
             ((avail_chars / (per_byte * cw)).floor() as usize).clamp(1, 4096) as u64
         } else {
             opts.bpr.max(1) as u64

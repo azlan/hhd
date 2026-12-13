@@ -834,7 +834,10 @@ impl App {
             + (if self.show_text() { 1.0 } else { 0.0 })
             + if self.show_hex() && group > 1 { 1.0 / group as f32 } else { 0.0 };
         let gap = if self.show_hex() && self.show_text() { cw } else { 0.0 };
-        let avail = (client_w as f32 - cw - off_w - cw * 2.0 - gap - 14.0).max(per_byte * cw);
+        // Overhead fitted to live HxD probes (bpr at 7 window
+        // widths): 2cw gutter + offset + 2cw gap + hex/text gap
+        // + 24px scrollbar/margins reproduces HxD exactly.
+        let avail = (client_w as f32 - cw * 2.0 - off_w - cw * 2.0 - gap - 24.0).max(per_byte * cw);
         let cols = (avail / (per_byte * cw)).floor() as usize;
         cols.clamp(1, 4096)
     }
