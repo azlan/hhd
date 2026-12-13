@@ -235,7 +235,7 @@ pub fn encode_int_patterns(
 
 /// Encode a decimal float search value into its byte pattern. (HxD's
 /// float search always encodes little-endian, ignoring its byte-order
-/// setting; frontends here pass the numeric-search byte order instead.)
+/// setting; frontends here pass the inspector byte order instead.)
 pub fn encode_float_pattern(
     kind: FloatKind,
     text: &str,

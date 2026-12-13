@@ -860,7 +860,9 @@ impl App {
                 encode_int_patterns(p.int_text.trim(), bits, endian)
             }
             _ => {
-                let endian = if p.endian_big { Endian::Big } else { Endian::Little };
+                // Float byte order follows the inspector (the float tab
+                // has no endian combo); integer search keeps its combo.
+                let endian = self.endian;
                 let kind = match p.float_kind {
                     1 => FloatKind::Real48,
                     2 => FloatKind::F64,
@@ -893,7 +895,7 @@ impl App {
                 Ok(pats.into_iter().next().unwrap_or_default())
             }
             3 => {
-                let endian = if p.endian_big { Endian::Big } else { Endian::Little };
+                let endian = self.endian;
                 let kind = match p.float_kind {
                     1 => FloatKind::Real48,
                     2 => FloatKind::F64,

@@ -3079,7 +3079,7 @@ impl App {
             FindTab::Float => hhd_core::search::encode_float_pattern(
                 st.float_kind,
                 st.replace_text.trim(),
-                st.endian,
+                self.inspector.endian,
             ),
         }
     }
@@ -3109,7 +3109,7 @@ impl App {
             FindTab::Float => Ok(vec![hhd_core::search::encode_float_pattern(
                 st.float_kind,
                 st.float_text.trim(),
-                st.endian,
+                self.inspector.endian,
             )?]),
         }
     }
@@ -9149,8 +9149,8 @@ impl App {
         let dirs = ["Forward", "Backward", "All"];
         let curd = match state.direction { FindDir::Forward => dirs[0], FindDir::Backward => dirs[1], FindDir::All => dirs[2] };
         ui.combo("find_dir", Rect::new(content.x, y, 140.0, 24.0), curd, &dirs.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        // endian for int/float
-        if matches!(state.tab, FindTab::Integer | FindTab::Float) {
+        // endian for int only (float follows inspector byte order)
+        if matches!(state.tab, FindTab::Integer) {
             let ex = content.x + 160.0;
             let ends = ["Little endian", "Big endian"];
             let cure = if state.endian == Endian::Little { ends[0] } else { ends[1] };
