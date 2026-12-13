@@ -329,6 +329,15 @@ impl App {
             Ok(doc) => {
                 let title = format!("{name} ({pid})");
                 self.new_tab(doc, Some(title));
+                // Open scrolled to the first readable region (HxD
+                // folds the leading unreadable range; we don't fold).
+                let bpr = self.effective_bpr(self.hex_client_w);
+                if let Some(tab) = self.active_tab_mut() {
+                    if let Some(first) = tab.doc.first_defined_offset() {
+                        tab.caret = first;
+                        tab.ensure_visible(bpr);
+                    }
+                }
                 self.refresh_tabs();
                 self.focus_hex(parent);
             }

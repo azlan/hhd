@@ -8952,6 +8952,13 @@ impl App {
                         Ok(doc) => {
                             self.tabs.push(Editor::new(doc));
                             self.active = self.tabs.len() - 1;
+                            // Open scrolled to the first readable region
+                            // (HxD folds the leading unreadable range).
+                            let ed = &mut self.tabs[self.active];
+                            if let Some(first) = ed.doc.first_defined_offset() {
+                                ed.caret = first;
+                                ed.ensure_visible();
+                            }
                         }
                         Err(e) => {
                             self.dialog = Some(Dialog::Error {

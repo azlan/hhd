@@ -582,6 +582,20 @@ impl HexDocument {
         Ok(out)
     }
 
+    /// Offset of the first defined (non-undefined) piece — the first
+    /// readable byte. RAM documents open scrolled here (HxD folds the
+    /// leading unreadable range away; we have no folding yet).
+    pub fn first_defined_offset(&self) -> Option<Offset> {
+        let mut cur: u64 = 0;
+        for p in &self.pieces {
+            if !p.undefined {
+                return Some(cur);
+            }
+            cur += p.len;
+        }
+        None
+    }
+
     pub fn is_undefined(&self, pos: Offset) -> bool {
         let mut cur = 0u64;
         for p in &self.pieces {
