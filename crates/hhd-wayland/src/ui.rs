@@ -421,7 +421,7 @@ impl<'a> Ui<'a> {
         self.ctx.line_to(x + rad, y + h);
         self.ctx.arc(x + rad, y + h - rad, rad, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
         self.ctx.line_to(x, y + rad);
-        self.ctx.arc(x + rad, y + rad, rad, std::f64::consts::PI, std::f64::consts::TAU);
+        self.ctx.arc(x + rad, y + rad, rad, std::f64::consts::PI, std::f64::consts::TAU * 0.75); // 3PI/2 = top point; TAU would sweep 180deg and chord a flap
         self.ctx.close_path();
     }
 

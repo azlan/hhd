@@ -1600,7 +1600,7 @@ fn rounded_path(ctx: &cairo::Context, r: Rect, radius: f64) {
     ctx.line_to(x + rad, y + h);
     ctx.arc(x + rad, y + h - rad, rad, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
     ctx.line_to(x, y + rad);
-    ctx.arc(x + rad, y + rad, rad, std::f64::consts::PI, std::f64::consts::TAU);
+    ctx.arc(x + rad, y + rad, rad, std::f64::consts::PI, std::f64::consts::TAU * 0.75); // 3PI/2 = top point (see ui.rs rrect_path)
     ctx.close_path();
 }
 
