@@ -725,6 +725,60 @@ pub fn msg_box_custom(parent: HWND, text: &str, title: &str, yes_no_cancel: bool
     res
 }
 
+// Replace prompt --------------------------------------------------------------
+
+/// HxD's per-occurrence replace confirmation ("Confirm" dialog).
+pub enum ReplacePrompt {
+    Yes,
+    No,
+    Cancel,
+    All,
+}
+
+struct ReplacePromptState;
+
+impl DialogHandler for ReplacePromptState {
+    fn command(&mut self, _b: &Builder, id: i32, _c: u32) -> Option<i32> {
+        match id {
+            9101 | 9102 | 9103 | IDCANCEL => Some(id),
+            _ => None,
+        }
+    }
+}
+
+pub fn replace_prompt_dialog(parent: HWND, search: &str, repl: &str) -> ReplacePrompt {
+    ensure_qicon_class();
+    let text = format!("Replace this occurrence of \"{search}\" by \"{repl}\"?");
+    let (_st, res) = run(parent, "Confirm", 400, 140, ReplacePromptState, move |b: &Builder, _s: &mut ReplacePromptState| {
+        b.create("HHDQIcon", "", 0, 16, 16, 32, 32, -1);
+        b.label(&text, 60, 16, 324, 56);
+        b.def_button(9101, "Yes", 36, 92, 76, 26);
+        b.button(9102, "No", 120, 92, 76, 26);
+        b.button(IDCANCEL, "Cancel", 204, 92, 76, 26);
+        b.button(9103, "All", 288, 92, 76, 26);
+    });
+    match res {
+        9101 => ReplacePrompt::Yes,
+        9102 => ReplacePrompt::No,
+        9103 => ReplacePrompt::All,
+        _ => ReplacePrompt::Cancel,
+    }
+}
+
+/// HxD's size-change confirmation for replace operations (no
+/// "do not ask again" checkbox, unlike the generic size prompt).
+pub fn confirm_replace_size_box(parent: HWND) -> bool {
+    ensure_qicon_class();
+    let st = ConfirmState { dont_ask: false };
+    let (_st, res) = run(parent, "Confirm", 400, 140, st, move |b: &Builder, _s: &mut ConfirmState| {
+        b.create("HHDQIcon", "", 0, 16, 16, 32, 32, -1);
+        b.label("This replace operation changes the file size. Do you want to proceed?", 60, 16, 324, 56);
+        b.button(IDCANCEL, "Cancel", 232, 92, 76, 26);
+        b.def_button(IDOK, "OK", 316, 92, 76, 26);
+    });
+    res == IDOK
+}
+
 // Size-change confirmation ---------------------------------------------------
 
 /// Returns (proceed, dont_ask). Text matches HxD's prompt.
@@ -1058,7 +1112,7 @@ pub fn find_dialog(parent: HWND, p: &FindParams, with_replace: bool) -> Option<(
             let oy = if with_replace { 106 } else { 76 };
             b.groupbox("Options", 12, oy, 290, 104);
             // text
-            let le = b.label("Text encoding:", 24, oy + 24, 110, 18);
+            let le = b.label("Text encoding:", 24, oy + 24, 96, 18);
             unsafe { SetWindowLongPtrW(le, GWLP_ID, F_L_ENC as isize) };
             b.combo(F_ENC, &["(Editor encoding)", "Unicode (UTF-16 little endian)"], if p.utf16 { 1 } else { 0 }, 120, oy + 22, 170, 22);
             b.checkbox(F_CASE, "Case sensitive", 24, oy + 52, 160, 20, case_sensitive);
@@ -2762,27 +2816,6 @@ impl DialogHandler for SimpleState {
             None
         }
     }
-}
-
-pub fn statistics_dialog(parent: HWND, scope: &str, summary: &str) {
-    let scope_o = scope.to_string();
-    let sum_o = summary.replace('\n', "\r\n");
-    let _ = run(parent, "Statistics", 480, 380, SimpleState, move |b: &Builder, _s: &mut SimpleState| {
-        b.label(&scope_o, 12, 8, 456, 18);
-        // multiline read-only edit with the summary + top bytes
-        let e = b.create(
-            "EDIT",
-            &sum_o,
-            WS_TABSTOP | ES_MULTILINE as u32 | ES_READONLY as u32 | WS_VSCROLL | ES_AUTOVSCROLL as u32,
-            12,
-            32,
-            456,
-            300,
-            10,
-        );
-        unsafe { SendMessageW(e, WM_SETFONT, 0, 0) };
-        b.def_button(IDOK, "OK", 392, 342, 76, 26);
-    });
 }
 
 pub fn about_dialog(parent: HWND) {

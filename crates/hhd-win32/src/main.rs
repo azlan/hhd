@@ -109,6 +109,7 @@ pub const IDM_PREV_TOOL: i32 = 20364;
 pub const IDM_REFRESH: i32 = 20365;
 pub const IDM_END_COMPARE: i32 = 20366;
 pub const IDM_CHECKSUM_SHOW: i32 = 20367; // Analysis > Checksums... (Generate dialog)
+pub const IDM_STATS_PANE: i32 = 20368;
 pub const IDM_STATS: i32 = 20400;
 pub const IDM_COMPARE: i32 = 20402;
 pub const IDM_STUB_MEM: i32 = 20500;
@@ -244,6 +245,12 @@ pub struct App {
     pub generate_state: dialogs::GenerateState,
     pub stats_calculating: bool,
     pub stats_wanted: bool,
+    pub stats_freq: Option<[u64; 256]>,
+    pub stats_hover: Option<usize>,
+    /// Histogram chart rect in main-window coords (set by layout).
+    pub res_stats_rect: (i32, i32, i32, i32),
+    /// Cached bar brushes (HGDIOBJ as usize), built lazily.
+    pub stats_brushes: Vec<usize>,
     pub stats_scope: String,
 
     pub fill_passes: Vec<hhd_core::filetools::WipePass>,
@@ -438,6 +445,10 @@ impl App {
             },
             stats_calculating: false,
             stats_wanted: false,
+            stats_freq: None,
+            stats_hover: None,
+            res_stats_rect: (0, 0, 0, 0),
+            stats_brushes: Vec::new(),
             stats_scope: String::new(),
             fill_passes: vec![hhd_core::filetools::WipePass::Hex(vec![0])],
             pattern_text: String::new(),
@@ -1531,6 +1542,63 @@ fn search_excerpt(
 
 #[cfg(windows)]
 impl App {
+    fn draw_stats_histogram(&mut self, hdc: HDC) {
+        let (x, y, w, h) = self.res_stats_rect;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        unsafe {
+            let old_font = SelectObject(hdc, self.ui_font as HGDIOBJ);
+            let label_h = self.s(20);
+            match &self.stats_freq {
+                Some(freq) => {
+                    let ent = hhd_core::checksum::entropy(freq);
+                    let label = wide(&format!("Shannon entropy: {ent:.4} bits/byte"));
+                    TextOutW(hdc, x, y, label.as_ptr(), label.len() as i32);
+                    let cy = y + label_h;
+                    let ch = (h - label_h).max(0);
+                    if self.stats_brushes.len() < 256 {
+                        self.stats_brushes.clear();
+                        for v in 0..256usize {
+                            let t = v as f64 / 255.0;
+                            let r = (191.0 * (1.0 - t)).round() as u8;
+                            let b = (255.0 - 127.0 * t).round() as u8;
+                            let color = (r as u32) | ((r as u32) << 8) | ((b as u32) << 16);
+                            self.stats_brushes.push(CreateSolidBrush(color) as usize);
+                        }
+                    }
+                    let maxf = freq.iter().copied().max().unwrap_or(0).max(1) as f64;
+                    let bw = w as f64 / 256.0;
+                    for v in 0..256usize {
+                        let c = freq[v];
+                        if c == 0 {
+                            continue;
+                        }
+                        let bh = ((c as f64 / maxf) * (ch - 2) as f64).round().max(1.0) as i32;
+                        let bx = x + (v as f64 * bw) as i32;
+                        let bw_px = (bw.ceil() as i32).max(1);
+                        let mut rect = RECT { left: bx, top: cy + ch - bh, right: (bx + bw_px).min(x + w), bottom: cy + ch };
+                        FillRect(hdc, &mut rect, self.stats_brushes[v] as HBRUSH);
+                    }
+                    if let Some(v) = self.stats_hover {
+                        let bx = x + (v as f64 * bw) as i32;
+                        let bw_px = (bw.ceil() as i32).max(1);
+                        let mut rect = RECT { left: bx, top: cy, right: (bx + bw_px).min(x + w), bottom: cy + ch };
+                        let black = CreateSolidBrush(0);
+                        FrameRect(hdc, &mut rect, black);
+                        DeleteObject(black as HGDIOBJ);
+                    }
+                }
+                None => {
+                    let msg = if self.stats_calculating { "Calculating..." } else { "No statistics yet" };
+                    let t = wide(msg);
+                    TextOutW(hdc, x, y, t.as_ptr(), t.len() as i32);
+                }
+            }
+            SelectObject(hdc, old_font);
+        }
+    }
+
     pub fn layout_all(&mut self, main: HWND) {
         unsafe {
             let mut rc = std::mem::zeroed::<RECT>();
@@ -1666,6 +1734,7 @@ impl App {
                 }
                 let row_y = ry + rt_h + s(3);
                 let is_check = self.results_tab == 0;
+                let is_stats = self.results_tab == 2;
                 let vis = |hwnd: HWND, on: bool| {
                     if !hwnd.is_null() {
                         ShowWindow(hwnd, if on { SW_SHOW } else { SW_HIDE });
@@ -1690,9 +1759,8 @@ impl App {
                 let list_y = row_y + s(28);
                 let exp_h = if exp_visible { s(24) } else { 0 };
                 mv(self.res_list, 0, list_y, w, (ry + results_h_px - list_y - exp_h).max(0));
-                if !self.res_list.is_null() {
-                    ShowWindow(self.res_list, SW_SHOW);
-                }
+                vis(self.res_list, !is_stats);
+                self.res_stats_rect = (s(8), list_y + s(22), (w - s(16)).max(0), (ry + results_h_px - list_y - s(30)).max(0));
                 if exp_visible {
                     let ey = ry + results_h_px - s(24) + s(2);
                     if !self.res_expected.is_null() {
@@ -1883,7 +1951,7 @@ fn build_children(app: &mut App, parent: HWND) {
         app.insp_hexbasis = create_child(app.insp_hwnd, "BUTTON", "Hexadecimal basis (for integral numbers)", 3 | WS_TABSTOP, s(8), s(258), s(260), s(20), IDC_HEXBASIS, 0, uif);
         // results pane controls
         app.res_tab_hwnd = create_child(parent, "SysTabControl32", "", WS_TABSTOP, 0, s(400), s(600), s(22), IDC_RES_TABS, 0, uif);
-        for (i, lab) in ["Checksum", "Search (0 hits)"].iter().enumerate() {
+        for (i, lab) in ["Checksum", "Search (0 hits)", "Statistics"].iter().enumerate() {
             let buf = wide(lab);
             let mut tc = TCITEMW { mask: TCIF_TEXT, dwState: 0, dwStateMask: 0, pszText: buf.as_ptr() as *mut u16, cchTextMax: 0, iImage: -1, lParam: 0 };
             SendMessageW(app.res_tab_hwnd, TCM_INSERTITEMW, i, &mut tc as *mut _ as isize);
@@ -2095,6 +2163,7 @@ fn build_menu() -> HMENU {
         mi(view, "&Data inspector\tCtrl+Alt+D", IDM_INSP_TOGGLE);
         mi(view, "&Checksums\tCtrl+Alt+C", IDM_CHECKSUM_PANE);
         mi(view, "&Search results\tCtrl+Alt+S", IDM_SEARCH_PANE);
+        mi(view, "Statistics pane", IDM_STATS_PANE);
         mi_sep(view);
         mi(view, "&Next tool window\tAlt+F7", IDM_NEXT_TOOL);
         mi(view, "&Prev tool window\tShift+Alt+F7", IDM_PREV_TOOL);
@@ -2517,7 +2586,42 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: isiz
                 let brush = CreateSolidBrush(GetSysColor(COLOR_BTNFACE));
                 FillRect(hdc, &mut rc, brush);
                 DeleteObject(brush as HGDIOBJ);
+                if app.show_results && app.results_tab == 2 {
+                    app.draw_stats_histogram(hdc);
+                }
                 EndPaint(hwnd, &mut ps);
+                0
+            }
+            WM_MOUSEMOVE => {
+                if app.show_results && app.results_tab == 2 {
+                    let mx = (lp as u32 & 0xFFFF) as i16 as i32;
+                    let my = ((lp as u32 >> 16) & 0xFFFF) as i16 as i32;
+                    let (x, y, w, h) = app.res_stats_rect;
+                    let cy = y + app.s(20);
+                    let ch = h - app.s(20);
+                    let mut hover: Option<usize> = None;
+                    if w > 0 && mx >= x && mx < x + w && my >= cy && my < cy + ch {
+                        hover = Some((((mx - x) as i64 * 256) / w as i64).clamp(0, 255) as usize);
+                    }
+                    if app.stats_hover != hover {
+                        app.stats_hover = hover;
+                        if let Some(v) = hover {
+                            if let Some(freq) = &app.stats_freq {
+                                let total: u64 = freq.iter().sum();
+                                let count = freq[v];
+                                let maxf = freq.iter().copied().max().unwrap_or(0);
+                                let pct = if total > 0 { count as f64 * 100.0 / total as f64 } else { 0.0 };
+                                let maxmark = if count > 0 && count == maxf { " (Maximum)" } else { "" };
+                                app.status_message = format!("Offset(h): {v:X}h  {pct:.2}%{maxmark}  Count: {count}");
+                            }
+                        } else {
+                            app.status_message = String::new();
+                        }
+                        app.update_status();
+                        let mut r = RECT { left: x, top: y, right: x + w, bottom: y + h };
+                        InvalidateRect(hwnd, &mut r, 0);
+                    }
+                }
                 0
             }
             WM_SIZE => {
@@ -2962,7 +3066,7 @@ impl App {
             }
             if hdr.idFrom == IDC_RES_TABS as usize && hdr.code == TCN_SELCHANGE {
                 let sel = SendMessageW(self.res_tab_hwnd, TCM_GETCURSEL, 0, 0) as usize;
-                self.results_tab = sel.min(1);
+                self.results_tab = sel;
                 // update tab labels (search hit count)
                 let lbl = format!("Search ({} hits)", self.search_results.len());
                 let buf = wide(&lbl);
@@ -3087,6 +3191,7 @@ impl App {
                     check(menu, IDM_INSP_TOGGLE, self.show_inspector);
                     check(menu, IDM_CHECKSUM_PANE, self.show_results && self.results_tab == 0);
                     check(menu, IDM_SEARCH_PANE, self.show_results && self.results_tab == 1);
+                    check(menu, IDM_STATS_PANE, self.show_results && self.results_tab == 2);
                     // submenus by index: Adapt0 Bpr1 sep2 Enc3 Base4 Vis5 Group6 sep7 Insp8 Check9 Search10 sep11 Next12 Prev13 sep14 Refresh15
                     let enc = GetSubMenu(menu, 3); if !enc.is_null() {
                         for (i, cs) in hhd_core::encoding::TextCharset::ALL.iter().enumerate() {
@@ -3364,10 +3469,10 @@ impl App {
                 // Analysis > Checksums... opens the Generate dialog.
                 self.generate_checksums(main);
             }
-            IDM_CHECKSUM_PANE | IDM_SEARCH_PANE => {
+            IDM_CHECKSUM_PANE | IDM_SEARCH_PANE | IDM_STATS_PANE => {
                 // View-menu entries toggle (clicking the already-visible
                 // pane hides it).
-                let tab = if id == IDM_SEARCH_PANE { 1 } else { 0 };
+                let tab = match id { IDM_SEARCH_PANE => 1, IDM_STATS_PANE => 2, _ => 0 };
                 if self.show_results && self.results_tab == tab {
                     self.show_results = false;
                     self.layout_all(main);
@@ -3380,6 +3485,11 @@ impl App {
                     }
                     self.layout_all(main);
                     self.refresh_results_list();
+                    if tab == 2 && self.stats_freq.is_none() && !self.stats_calculating {
+                        self.spawn_stats(main);
+                        self.status_message = "Calculating statistics...".into();
+                        self.update_status();
+                    }
                     if self.results_tab == 1 {
                         let lbl = format!("Search ({} hits)", self.search_results.len());
                         let buf = wide(&lbl);

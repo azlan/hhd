@@ -1114,28 +1114,27 @@ impl App {
         self.refresh_results_list();
     }
 
-    fn apply_replace_range(&mut self, parent: HWND, s: Offset, e: Offset, repl: Vec<u8>) {
-        let size_changes = repl.len() as u64 != e - s;
-        let repl_len = repl.len() as u64;
-        let repl_for_op = repl.clone();
-        let op: Box<dyn FnOnce(&mut Tab)> = Box::new(move |t: &mut Tab| {
-            t.close_nibble_group();
-            t.doc.set_edit_hint(s, 0);
-            let _ = t.doc.replace(s, e - s, &repl_for_op);
-            t.caret = (s + repl_len).min(t.doc.len());
-            t.anchor = None;
-            t.nibble_pos = 0;
-        });
-        if size_changes {
-            self.confirm_size(parent, op);
-        } else if let Some(tab) = self.active_tab_mut() {
+    fn apply_replace_range_now(&mut self, s: Offset, e: Offset, repl: &[u8]) {
+        if let Some(tab) = self.active_tab_mut() {
             tab.close_nibble_group();
             tab.doc.set_edit_hint(s, 0);
-            let _ = tab.doc.replace(s, e - s, &repl);
-            tab.caret = (s + repl_len).min(tab.doc.len());
+            let _ = tab.doc.replace(s, e - s, repl);
+            tab.caret = (s + repl.len() as u64).min(tab.doc.len());
             tab.anchor = None;
             tab.nibble_pos = 0;
         }
+    }
+
+    fn apply_replace_range(&mut self, parent: HWND, s: Offset, e: Offset, repl: Vec<u8>) {
+        let size_changes = repl.len() as u64 != e - s;
+        if size_changes && !self.confirm_size_suppress && !confirm_replace_size_box(parent) {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.close_nibble_group();
+                tab.doc.clear_edit_hint();
+            }
+            return;
+        }
+        self.apply_replace_range_now(s, e, &repl);
     }
 
     pub fn do_replace(&mut self, parent: HWND) -> bool {
@@ -1150,38 +1149,7 @@ impl App {
         let ci = self.find_params.case_insensitive && self.find_params.tab == 0;
         let dir = self.find_params.direction;
         if self.find_params.prompt {
-            // one prompted step (HxD prompts per occurrence)
-            let found = {
-                let Some(tab) = self.active_tab() else { return false };
-                self.search_hit(tab, &pats, ci, dir, true)
-            };
-            let Some((hit, len)) = found else {
-                self.finish_find(None);
-                let disp = self.find_display_text().to_string();
-                error_box(parent, &format!("Can't find \"{disp}\"."));
-                return false;
-            };
-            self.finish_find(Some((hit, len)));
-            match msg_box(parent, &format!("Replace the occurrence at offset 0x{hit:X}?"), "Replace?", MB_YESNOCANCEL) {
-                x if x == IDYES => {
-                    match self.replacement_bytes_for(len) {
-                        Ok(repl) => {
-                            self.apply_replace_range(parent, hit, hit + len as u64, repl);
-                            true
-                        }
-                        Err(e) => {
-                            error_box(parent, &e);
-                            false
-                        }
-                    }
-                }
-                x if x == IDNO => {
-                    // skip: move caret past the hit and find again silently
-                    self.do_find(true, false);
-                    true
-                }
-                _ => false,
-            }
+            return self.do_replace_prompted(parent, &pats, ci, dir);
         } else {
             // replace the currently selected occurrence if it matches,
             // otherwise find + replace
@@ -1213,6 +1181,171 @@ impl App {
                 }
             }
         }
+    }
+
+    fn replacement_display_text(&self) -> String {
+        self.find_params.replace_text.trim_end_matches(['\r', '\n']).trim().to_string()
+    }
+
+    /// Next hit after a prompted replacement, without wraparound.
+    /// Forward/dir-All: first hit at/after `from`. Backward: last hit
+    /// starting before `before`.
+    fn find_next_no_wrap(&self, tab: &Tab, pats: &[Vec<u8>], ci: bool, dir: usize, from: Offset, before: Offset) -> Option<(Offset, usize)> {
+        let doc = &tab.doc;
+        if dir == 2 {
+            pats.iter()
+                .filter_map(|p| {
+                    find_all_from(doc, p, 0, ci, None).ok().and_then(|all| {
+                        all.into_iter().rev().find(|&h| h < before).map(|h| (h, p.len()))
+                    })
+                })
+                .max_by_key(|&(h, _)| h)
+        } else {
+            pats.iter()
+                .filter_map(|p| find_all_from(doc, p, from, ci, Some(1)).ok().and_then(|mut h| h.pop()).map(|h| (h, p.len())))
+                .min_by_key(|&(h, _)| h)
+        }
+    }
+
+    /// Remaining hits for prompted Replace-All: the current hit plus
+    /// every later one in the search direction (no wraparound).
+    fn collect_remaining_hits(&self, tab: &Tab, pats: &[Vec<u8>], ci: bool, dir: usize, cur: Offset) -> Vec<(Offset, usize)> {
+        let doc = &tab.doc;
+        let mut hits: Vec<(Offset, usize)> = Vec::new();
+        if dir == 2 {
+            for p in pats {
+                if let Ok(all) = find_all_from(doc, p, 0, ci, None) {
+                    for h in all.into_iter().filter(|&h| h <= cur) {
+                        hits.push((h, p.len()));
+                    }
+                }
+            }
+        } else {
+            for p in pats {
+                if let Ok(all) = find_all_from(doc, p, cur, ci, None) {
+                    for h in all {
+                        hits.push((h, p.len()));
+                    }
+                }
+            }
+        }
+        hits.sort_by_key(|&(h, _)| h);
+        hits.dedup_by(|a, b| a.0 == b.0);
+        hits
+    }
+
+    /// HxD prompted replace loop: Yes replaces and re-prompts at the
+    /// next occurrence; No skips the current occurrence and ends the
+    /// session (caret past the match); All replaces the current and
+    /// all remaining occurrences without further prompts; Cancel
+    /// aborts (earlier replacements stand).
+    fn do_replace_prompted(&mut self, parent: HWND, pats: &[Vec<u8>], ci: bool, dir: usize) -> bool {
+        let bpr = self.effective_bpr_pub();
+        let first = {
+            let Some(tab) = self.active_tab() else { return false };
+            self.search_hit(tab, pats, ci, dir, true)
+        };
+        let Some((mut hit, mut len)) = first else {
+            self.finish_find(None);
+            let disp = self.find_display_text().to_string();
+            error_box(parent, &format!("Can't find \"{disp}\"."));
+            return false;
+        };
+        let search_disp = self.find_display_text().to_string();
+        let repl_disp = self.replacement_display_text();
+        let mut replaced = 0usize;
+        loop {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.select_range_caret_first(hit, hit + len as u64);
+                tab.ensure_visible(bpr);
+            }
+            let repl = match self.replacement_bytes_for(len) {
+                Ok(r) => r,
+                Err(e) => {
+                    error_box(parent, &e);
+                    break;
+                }
+            };
+            match replace_prompt_dialog(parent, &search_disp, &repl_disp) {
+                ReplacePrompt::Yes => {
+                    if repl.len() as u64 != len as u64 && !self.confirm_size_suppress && !confirm_replace_size_box(parent) {
+                        break;
+                    }
+                    let next_from = hit + repl.len() as u64;
+                    let prev_hit = hit;
+                    self.apply_replace_range_now(hit, hit + len as u64, &repl);
+                    replaced += 1;
+                    let next = {
+                        let Some(tab) = self.active_tab() else { break };
+                        if dir == 2 {
+                            self.find_next_no_wrap(tab, pats, ci, dir, 0, prev_hit)
+                        } else {
+                            self.find_next_no_wrap(tab, pats, ci, dir, next_from, 0)
+                        }
+                    };
+                    match next {
+                        Some((h, l)) => {
+                            hit = h;
+                            len = l;
+                        }
+                        None => break,
+                    }
+                }
+                ReplacePrompt::No => {
+                    if let Some(tab) = self.active_tab_mut() {
+                        tab.anchor = None;
+                        tab.caret = if dir == 2 { hit } else { hit + len as u64 }.min(tab.doc.len());
+                        tab.nibble_pos = 0;
+                        tab.ensure_visible(bpr);
+                    }
+                    break;
+                }
+                ReplacePrompt::All => {
+                    let batch = {
+                        let Some(tab) = self.active_tab() else { break };
+                        self.collect_remaining_hits(tab, pats, ci, dir, hit)
+                    };
+                    let mut repls: Vec<Vec<u8>> = Vec::new();
+                    let mut failed = false;
+                    for &(_, l) in &batch {
+                        match self.replacement_bytes_for(l) {
+                            Ok(r) => repls.push(r),
+                            Err(e) => {
+                                error_box(parent, &e);
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if failed {
+                        break;
+                    }
+                    let size_changes = batch.iter().zip(&repls).any(|(&(_, l), r)| r.len() != l);
+                    if size_changes && !self.confirm_size_suppress && !confirm_replace_size_box(parent) {
+                        break;
+                    }
+                    let count = batch.len();
+                    if let Some(tab) = self.active_tab_mut() {
+                        tab.close_nibble_group();
+                        tab.doc.begin_group();
+                        for ((off, l), r) in batch.iter().zip(repls.iter()).rev() {
+                            let _ = tab.doc.replace(*off, *l as u64, r);
+                        }
+                        tab.doc.end_group();
+                        tab.anchor = None;
+                    }
+                    replaced += count;
+                    break;
+                }
+                ReplacePrompt::Cancel => break,
+            }
+        }
+        if replaced > 0 {
+            self.find_status = format!("Replaced {replaced} occurrence(s)");
+        }
+        self.update_status();
+        self.invalidate_all();
+        true
     }
 
     pub fn do_replace_all(&mut self, parent: HWND) {
@@ -1266,8 +1399,8 @@ impl App {
             t.doc.end_group();
             t.anchor = None;
         });
-        if size_changes {
-            self.confirm_size(parent, op);
+        if size_changes && !self.confirm_size_suppress && !confirm_replace_size_box(parent) {
+            // aborted by user
         } else if let Some(tab) = self.active_tab_mut() {
             op(tab);
         }
@@ -1647,17 +1780,19 @@ impl App {
         }
         let boxed: Box<[u64; 256]> = unsafe { Box::from_raw(ptr as *mut _) };
         let freq = *boxed;
+        self.stats_freq = Some(freq);
         if self.stats_wanted {
             self.stats_wanted = false;
-            let ent = entropy(&freq);
-            let mut pairs: Vec<(usize, u64)> = freq.iter().enumerate().filter(|(_, &c)| c > 0).map(|(i, &c)| (i, c)).collect();
-            pairs.sort_by_key(|&(_, c)| std::cmp::Reverse(c));
-            let mut summary = format!("Shannon entropy: {ent:.4} bits/byte\n\nMost frequent bytes:\n");
-            for (b, c) in pairs.iter().take(20) {
-                let ch = display_char(*b as u8, self.charset);
-                summary.push_str(&format!("0x{b:02X} '{ch}'\t{c}\n"));
+            self.status_message = String::new();
+            self.show_results = true;
+            self.results_tab = 2;
+            if !self.res_tab_hwnd.is_null() {
+                unsafe {
+                    SendMessageW(self.res_tab_hwnd, TCM_SETCURSEL, 2, 0);
+                }
             }
-            statistics_dialog(parent, &self.stats_scope, &summary);
+            self.layout_all(parent);
+            self.invalidate_all();
         }
     }
 

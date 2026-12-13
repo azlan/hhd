@@ -1836,6 +1836,15 @@ enum ConfirmKind {
         replacement: Vec<u8>,
         find: Box<FindState>,
     },
+    PromptReplaceSize {
+        off: u64,
+        old_len: u64,
+        replacement: Vec<u8>,
+        find: Box<FindState>,
+    },
+    PromptReplaceAllSize {
+        batch: Vec<(u64, u64, Vec<u8>)>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2397,6 +2406,7 @@ struct App {
     checksum_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     generate_state: GenerateState,
     stats_freq: Option<[u64; 256]>,
+    stats_hover: Option<usize>,
     stats_scope: String,
     stats_rx: Option<std::sync::mpsc::Receiver<[u64; 256]>>,
     compare: Option<CompareState>,
@@ -3710,6 +3720,12 @@ impl App {
             }
         };
         if prompt {
+            let search_disp = Self::find_display_text(&self.find).to_string();
+            let repl_disp = match self.find.tab {
+                FindTab::Integer => self.find.int_text.trim().to_string(),
+                FindTab::Float => self.find.float_text.trim().to_string(),
+                _ => self.find.replace_text.trim().to_string(),
+            };
             let find = Box::new(self.find.clone());
             self.confirm_kind = Some(ConfirmKind::PromptReplace {
                 off,
@@ -3718,8 +3734,8 @@ impl App {
                 find,
             });
             self.dialog = Some(Dialog::Confirm {
-                message: format!("Replace the occurrence at offset 0x{off:X}?"),
-                buttons: vec!["Replace".into(), "Skip".into(), "Cancel".into()],
+                message: format!("Replace this occurrence of \"{search_disp}\" by \"{repl_disp}\"?"),
+                buttons: vec!["Yes".into(), "No".into(), "Cancel".into(), "All".into()],
                 dont_ask: false,
             });
         } else if repl.len() as u64 == len as u64 {
@@ -3735,6 +3751,71 @@ impl App {
                 replacement: repl,
             });
         }
+    }
+
+    fn apply_prompt_batch(&mut self, batch: Vec<(u64, u64, Vec<u8>)>) {
+        let count = batch.len();
+        let ed = &mut self.tabs[self.active];
+        ed.doc.begin_group();
+        for (off, len, repl) in batch.iter().rev() {
+            let _ = ed.doc.replace(*off, *len, repl);
+        }
+        ed.doc.end_group();
+        self.status_msg = Some(format!("Replaced {count} occurrence(s)"));
+        self.dirty = true;
+    }
+
+    /// Prompted Replace-All: the current occurrence (at `off`) plus
+    /// every later occurrence, without further prompts. One size
+    /// confirmation for the whole batch when any replacement changes
+    /// the file size.
+    fn prompt_replace_all(&mut self, off: u64, cur_repl: Vec<u8>) {
+        let ci = self.find_ci();
+        let pats = match self.build_find_patterns(&self.find.clone()) {
+            Ok(p) => p,
+            Err(e) => {
+                self.status_msg = Some(e);
+                return;
+            }
+        };
+        let mut batch: Vec<(u64, u64, Vec<u8>)> = Vec::new();
+        if self.find.tab == FindTab::Integer {
+            let ed = &self.tabs[self.active];
+            for pat in &pats {
+                let bits = (pat.len() * 8) as u32;
+                let repl = hhd_core::search::encode_int_patterns(self.find.replace_text.trim(), Some(bits), self.find.endian)
+                    .ok()
+                    .and_then(|mut v| if v.is_empty() { None } else { Some(v.remove(0)) })
+                    .unwrap_or_default();
+                if let Ok(found) = find_all_from(&ed.doc, pat, off, ci, None) {
+                    for h in found {
+                        batch.push((h, pat.len() as u64, repl.clone()));
+                    }
+                }
+            }
+        } else {
+            let ed = &self.tabs[self.active];
+            for pat in &pats {
+                if let Ok(found) = find_all_from(&ed.doc, pat, off, ci, None) {
+                    for h in found {
+                        batch.push((h, pat.len() as u64, cur_repl.clone()));
+                    }
+                }
+            }
+        }
+        batch.sort_by_key(|&(h, _, _)| h);
+        batch.dedup_by(|a, b| a.0 == b.0);
+        let size_changes = batch.iter().any(|&(_, l, ref r)| r.len() as u64 != l);
+        if size_changes && self.settings.ask_on_size_change {
+            self.confirm_kind = Some(ConfirmKind::PromptReplaceAllSize { batch });
+            self.dialog = Some(Dialog::Confirm {
+                message: "This replace operation changes the file size. Do you want to proceed?".into(),
+                buttons: vec!["OK".into(), "Cancel".into()],
+                dont_ask: false,
+            });
+            return;
+        }
+        self.apply_prompt_batch(batch);
     }
 
     fn do_replace_all(&mut self) {
@@ -4199,7 +4280,7 @@ impl App {
                 if self.stats_freq.is_none() && self.stats_rx.is_none() {
                     self.spawn_stats();
                 }
-                self.dialog = Some(Dialog::Statistics { scroll: 0.0 });
+                self.toggle_results_pane(2, true);
             }
             Action::SearchHitJump(off, len) => {
                 self.select_range_caret_first(off, len as u64);
@@ -4359,28 +4440,66 @@ impl App {
                     Some(ConfirmKind::PromptReplace { off, old_len, replacement, find }) => {
                         match choice {
                             0 => {
+                                // Yes: replace this occurrence, then keep
+                                // prompting at the next hit (HxD model).
+                                // Size-changing replacements first get the
+                                // replace-specific size confirm.
                                 self.find = (*find).clone();
                                 let same = replacement.len() as u64 == old_len;
-                                let op = PendingOp::ReplaceOne {
-                                    off,
-                                    old_len,
-                                    replacement,
-                                };
-                                if same {
+                                if same || !self.settings.ask_on_size_change {
+                                    let op = PendingOp::ReplaceOne {
+                                        off,
+                                        old_len,
+                                        replacement,
+                                    };
                                     self.apply_pending(op);
-                                    // continue prompting at the next hit
                                     self.do_replace_next(prompt_continue(&self.find));
                                 } else {
-                                    // gate() installed the size confirm;
-                                    // do not prompt further this round.
-                                    self.gate(op);
+                                    self.confirm_kind = Some(ConfirmKind::PromptReplaceSize {
+                                        off,
+                                        old_len,
+                                        replacement,
+                                        find,
+                                    });
+                                    self.dialog = Some(Dialog::Confirm {
+                                        message: "This replace operation changes the file size. Do you want to proceed?".into(),
+                                        buttons: vec!["OK".into(), "Cancel".into()],
+                                        dont_ask: false,
+                                    });
                                 }
                             }
                             1 => {
+                                // No: skip this occurrence and end the
+                                // prompted session (HxD: caret past match).
                                 self.find = (*find).clone();
-                                self.do_replace_next(true);
+                                let ed = &mut self.tabs[self.active];
+                                ed.anchor = None;
+                                ed.caret = (off + old_len).min(ed.len());
+                                ed.slot = 0;
+                                ed.ensure_visible();
+                            }
+                            3 => {
+                                // All: replace current + all remaining.
+                                self.find = (*find).clone();
+                                self.prompt_replace_all(off, replacement);
                             }
                             _ => {}
+                        }
+                    }
+                    Some(ConfirmKind::PromptReplaceSize { off, old_len, replacement, find }) => {
+                        if choice == 0 {
+                            self.find = (*find).clone();
+                            self.apply_pending(PendingOp::ReplaceOne {
+                                off,
+                                old_len,
+                                replacement,
+                            });
+                            self.do_replace_next(prompt_continue(&self.find));
+                        }
+                    }
+                    Some(ConfirmKind::PromptReplaceAllSize { batch }) => {
+                        if choice == 0 {
+                            self.apply_prompt_batch(batch);
                         }
                     }
                     None => {}
@@ -6994,6 +7113,7 @@ impl App {
         let tab_labels = [
             "Checksum".to_string(),
             format!("Search ({} hits)", self.search_results.len()),
+            "Statistics".to_string(),
         ];
         for (i, label) in tab_labels.iter().enumerate() {
             let tw = ui.measure(label, FontKind::Sans, 13.0) + 16.0;
@@ -7070,7 +7190,7 @@ impl App {
                 ui.stroke_rrect(field_rect, 4.0, ui.st.palette.border, 1.0);
                 ui.text(field_rect.x + 6.0, ui.line_top(field_rect, 13.0), &exp_text, FontKind::Sans, 13.0, ui.st.palette.text);
             }
-        } else {
+        } else if self.search_dock_tab == 1 {
             // Search tab.
             let charset = self.settings.charset;
             let results = self.search_results.clone();
@@ -7148,6 +7268,52 @@ impl App {
                     }
                     self.dirty = true;
                 }
+            }
+        } else {
+            // Statistics tab: byte-frequency heatmap (HxD model).
+            let mut y = by + 2.0;
+            if self.stats_rx.is_some() {
+                ui.text(rect.x + 8.0, y, "Calculating...", FontKind::Sans, 13.0, ui.st.palette.text);
+            } else if let Some(freq) = self.stats_freq {
+                let ent = hhd_core::checksum::entropy(&freq);
+                ui.text(rect.x + 8.0, y, &format!("Shannon entropy: {ent:.4} bits/byte"), FontKind::Sans, 13.0, ui.st.palette.text);
+                y += 22.0;
+                let chart = Rect::new(rect.x + 8.0, y, (rect.w - 16.0).max(0.0), (rect.bottom() - y - 8.0).max(20.0));
+                ui.fill_rrect(chart, 4.0, ui.st.palette.surface);
+                ui.stroke_rrect(chart, 4.0, ui.st.palette.border, 1.0);
+                let maxf = freq.iter().copied().max().unwrap_or(0).max(1) as f64;
+                let bw = chart.w / 256.0;
+                for v in 0..256 {
+                    if freq[v] == 0 {
+                        continue;
+                    }
+                    let bh = (freq[v] as f64 / maxf) * (chart.h - 4.0);
+                    let t = v as f64 / 255.0;
+                    let r = 191.0 * (1.0 - t) / 255.0;
+                    let b = (255.0 - 127.0 * t) / 255.0;
+                    ui.fill(Rect::new(chart.x + v as f64 * bw, chart.bottom() - 2.0 - bh, bw.max(1.0), bh), (r, r, b));
+                }
+                let (px, py) = ui.st.pointer;
+                let mut hover: Option<usize> = None;
+                if chart.w > 0.0 && px >= chart.x && px < chart.right() && py >= chart.y && py < chart.bottom() {
+                    hover = Some((((px - chart.x) * 256.0) / chart.w).floor().clamp(0.0, 255.0) as usize);
+                }
+                if hover != self.stats_hover {
+                    self.stats_hover = hover;
+                    if let Some(v) = hover {
+                        let total: u64 = freq.iter().sum();
+                        let count = freq[v];
+                        let maxf2 = freq.iter().copied().max().unwrap_or(0);
+                        let pct = if total > 0 { count as f64 * 100.0 / total as f64 } else { 0.0 };
+                        let maxmark = if count > 0 && count == maxf2 { " (Maximum)" } else { "" };
+                        self.status_msg = Some(format!("Offset(h): {v:X}h  {pct:.2}%{maxmark}  Count: {count}"));
+                    } else {
+                        self.status_msg = None;
+                    }
+                    self.dirty = true;
+                }
+            } else {
+                ui.text(rect.x + 8.0, y, "No statistics yet", FontKind::Sans, 13.0, ui.st.palette.text);
             }
         }
     }
@@ -10244,6 +10410,7 @@ fn main() {
         checksum_rx: None,
         generate_state: init_generate,
         stats_freq: None,
+        stats_hover: None,
         stats_scope: String::new(),
         stats_rx: None,
         compare: None,
@@ -10429,7 +10596,7 @@ mod tests {
     fn goto_decimal_base() {
         assert_eq!(
             goto_target(0, 1000, OffsetBase::Decimal, GotoRel::Begin, "255"),
-            Ok(255)
+            Ok(hhd_core::document::GotoOutcome::Target(255))
         );
         assert!(goto_target(0, 1000, OffsetBase::Decimal, GotoRel::Begin, "FF").is_err());
     }
