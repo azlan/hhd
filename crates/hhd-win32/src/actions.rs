@@ -1892,6 +1892,7 @@ impl App {
         if let Some(cmp) = &self.compare {
             self.status_message = format!("Data comparison: {} differing byte(s) (F6 next, Shift+F6 previous)", cmp.diffs.len());
         }
+        self.update_status();
         self.refresh_tabs();
         self.focus_hex(parent);
     }
@@ -1900,6 +1901,7 @@ impl App {
         let Some(cmp) = &mut self.compare else { return };
         if cmp.diffs.is_empty() {
             self.status_message = "Data comparison: no differences".into();
+            self.update_status();
             return;
         }
         if forward {
@@ -1917,6 +1919,8 @@ impl App {
             tab.move_to(off, bpr, false);
         }
         self.status_message = format!("Diff at 0x{off:X} ({}/{total})", idx_now + 1);
+        self.update_status();
+        self.invalidate_hex();
     }
 
     // -- print --------------------------------------------------------------------------------
