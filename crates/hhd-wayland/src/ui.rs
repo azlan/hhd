@@ -1168,6 +1168,37 @@ impl<'a> Ui<'a> {
         self.stroke_rrect(rect, 6.0, self.st.palette.border, 1.0);
         let ix = x + pad;
         let iw = width;
+        // Submenu ids opened from this level start with this
+        // prefix; hovering a plain item/separator here closes
+        // them (otherwise the submenu and its highlight stick
+        // when the pointer moves on to another item).
+        let level_prefix = format!("{}/", path.join("/"));
+
+        // Pointer over a plain action/separator row at this
+        // level closes this level's open submenu *before* the
+        // loop draws it (clearing in-loop would leave a
+        // one-frame ghost, and hover alone may not schedule
+        // another redraw).
+        {
+            let mut ry = y - 1.0 + pad;
+            for item in items {
+                let rh = if matches!(item, MenuItem::Separator) { 9.0 } else { ITEM_H };
+                if !matches!(item, MenuItem::Submenu { .. })
+                    && Rect::new(ix, ry, iw, rh).contains(self.st.pointer.0, self.st.pointer.1)
+                {
+                    let stale = self
+                        .st
+                        .open_submenu
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with(&level_prefix));
+                    if stale {
+                        self.st.open_submenu = None;
+                    }
+                    break;
+                }
+                ry += rh;
+            }
+        }
 
         let mut hit = None;
         let mut iy = y - 1.0 + pad;
@@ -1179,7 +1210,7 @@ impl<'a> Ui<'a> {
                 }
                 MenuItem::Action { label, shortcut, enabled, check } => {
                     let r = Rect::new(ix, iy, iw, ITEM_H);
-                                let hov = *enabled && self.hovered(r);
+                    let hov = *enabled && self.hovered(r);
                     if hov {
                         self.fill_rrect(Rect::new(r.x, r.y + 1.0, r.w, r.h - 2.0), 4.0, self.st.palette.sel_bg);
                     }
