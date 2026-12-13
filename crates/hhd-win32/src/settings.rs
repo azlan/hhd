@@ -4,9 +4,9 @@
 //! `hhd-win32.json`) exists there or `HHD_PORTABLE` is set, else
 //! `%APPDATA%\HHD\hhd.jsonc`. On load, when both `hhd.jsonc`
 //! and the legacy per-frontend file exist, the newer one wins
-//! (a stale egui-era `hhd.jsonc` must not shadow current
+//! (a stale `hhd.jsonc` must not shadow current
 //! settings); saves always go to `hhd.jsonc`. Keys mirror the
-//! former egui frontend's where
+//! shared config keys where
 //! they exist (fmt_*, inspector_*, export_*, font_*, theme,
 //! config_mode) so portable configs stay usable across builds.
 
@@ -62,7 +62,7 @@ pub struct Settings {
     pub find_float_text: String,
     pub find_float_kind: FloatKind,
     pub replace_prompt: bool,
-    // Options dialog (HxD tabs; keys mirror the former egui frontend's where they exist)
+    // Options dialog (HxD tabs; keys mirror the shared config keys where they exist)
     pub open_maximized: bool,
     pub parallel_instances: bool,
     pub config_mode: String, // "preserve" | "preserve_readonly" | "reset"
@@ -227,7 +227,7 @@ pub fn load_settings(path: &Path) -> Settings {
 
 /// Read the config at `path`, honouring the legacy sibling for
 /// the canonical hhd.jsonc name: whichever of the two exists
-/// newer (mtime) wins, so a stale egui-era hhd.jsonc does not
+/// newer (mtime) wins, so a stale hhd.jsonc does not
 /// shadow a newer hhd-win32.json (and vice versa).
 fn read_config(path: &Path) -> Option<String> {
     if path.file_name() != Some(std::ffi::OsStr::new("hhd.jsonc")) {
@@ -245,8 +245,8 @@ fn read_config(path: &Path) -> Option<String> {
 
 /// Minimal JSONC tolerance for hand-edited configs: strip `//`
 /// and `/* */` comments and trailing commas (string-aware) so
-/// serde_json accepts hhd.jsonc files like the former egui
-/// frontend wrote (starting with a `// HHD settings` header).
+/// serde_json accepts hhd.jsonc files (starting with a
+/// `// HHD settings` header).
 fn strip_jsonc(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());

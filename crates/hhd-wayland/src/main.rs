@@ -1,10 +1,10 @@
-//! HHD hex editor -- direct Wayland + Cairo frontend (no egui/winit).
+//! HHD hex editor -- direct Wayland + Cairo frontend.
 //!
 //! A second frontend proving the same `hhd-core` backend drives a
 //! frontend with nothing but the Wayland protocols (compositor,
 //! SHM, seat, xdg-shell, data-device), Cairo painting into SHM
 //! buffers, xkbcommon for keymaps, and a small custom widget
-//! toolkit (`ui.rs`) mirroring the egui frontend's menus,
+//! toolkit (`ui.rs`) mirroring the HxD menus,
 //! dialogs and editing model. See README.md in this crate.
 
 #![recursion_limit = "256"]
@@ -227,7 +227,7 @@ impl Default for WSettings {
 
 /// Read the config honouring the legacy sibling: whichever of
 /// hhd.jsonc / hhd-wayland.json exists newer (mtime) wins, so a
-/// stale egui-era hhd.jsonc does not shadow current settings.
+/// stale hhd.jsonc does not shadow current settings.
 fn read_config_text() -> Option<String> {
     let canonical = settings_path();
     let legacy = canonical.with_file_name("hhd-wayland.json");
@@ -242,8 +242,8 @@ fn read_config_text() -> Option<String> {
 
 /// Minimal JSONC tolerance for hand-edited configs: strip `//`
 /// and `/* */` comments and trailing commas (string-aware) so
-/// serde_json accepts hhd.jsonc files like the former egui
-/// frontend wrote (starting with a `// HHD settings` header).
+/// serde_json accepts hhd.jsonc files (starting with a
+/// `// HHD settings` header).
 fn strip_jsonc(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -491,7 +491,7 @@ fn load_settings() -> WSettings {
     col("fmt_modified_fg", &mut s.fmt_modified_fg);
     col("fmt_sel_bg", &mut s.fmt_sel_bg);
     col("fmt_sel_fg", &mut s.fmt_sel_fg);
-    // Migration (mirrors the egui frontend): an all-black data+odd
+    // Migration: an all-black data+odd
     // pair from an old config gets the mauve-brown odd default.
     if s.fmt_data_fg == [0, 0, 0, 255] && s.fmt_data_odd_fg == [0, 0, 0, 255] {
         s.fmt_data_odd_fg = [128, 96, 96, 255];
@@ -1260,7 +1260,7 @@ impl Editor {
         let header_h = row_h * 1.25;
         let digits = offset_width(self.len(), opts.offset_base);
         let pad = 10.0;
-        // bytes-per-row (adapt-to-width mirrors the egui formula)
+        // bytes-per-row (adapt-to-width formula)
         let hex_pitch_unit = |show_hex: bool, show_text: bool, group: usize| -> f64 {
             (if show_hex { 3.0 } else { 0.0 })
                 + (if show_text { 1.0 } else { 0.0 })
@@ -1899,7 +1899,7 @@ enum Dialog {
     },
 }
 
-const DISK_RAM_TEXT: &str = "Disk and RAM editors are not part of this frontend (out of scope, like the egui frontend). File editing is fully supported.";
+const DISK_RAM_TEXT: &str = "Disk and RAM editors are not part of this frontend (out of scope). File editing is fully supported.";
 const TILE_TEXT: &str = "Tiling document windows is not supported by this frontend yet (tabs are used instead).";
 
 #[derive(Clone)]
@@ -2876,7 +2876,6 @@ impl App {
 
     /// First hit of any pattern at/after `from` (forward), or the last
     /// hit at/before the limit (backward) / first from 0 (All).
-    /// Mirrors the egui frontend's `search_hit`.
     fn search_hit(&self, dir: FindDir, inclusive: bool) -> Option<(u64, usize)> {
         let pats = self.build_find_patterns(&self.find.clone()).ok()?;
         if pats.is_empty() {
@@ -3426,7 +3425,7 @@ impl App {
                 }
             }
             Action::SaveSelection => {
-                // HxD: saving a selection requires one (egui parity).
+                // HxD: saving a selection requires one.
                 let prepared = {
                     let ed = self.editor();
                     ed.selection_bytes().map(|(s, e)| {
@@ -3793,7 +3792,7 @@ impl App {
             }
             Action::Refresh => {
                 // F5 (HxD Refresh): reload from disk if unmodified,
-                // preserving the caret (mirrors the egui frontend).
+                // preserving the caret.
                 let path = self.editor().doc.path().map(|p| p.to_path_buf());
                 if self.editor().doc.is_modified() {
                     self.status_msg = Some("Refresh skipped: unsaved changes".to_string());
@@ -4065,7 +4064,7 @@ impl App {
         // Ctrl+Shift+S arrives as keysym 'S'; normalize to lowercase
         // so letter matches below work with modifiers held.
         let sym = if (0x41..=0x5a).contains(&sym) { sym + 32 } else { sym };
-        // status_msg persists until overwritten (egui behaviour).
+        // status_msg persists until overwritten.
         // Editor context-menu keyboard handling (no modifiers):
         // Up/Down move the highlight (wrapping incl. disabled
         // rows), Enter/Space activates only when enabled.
@@ -5921,7 +5920,7 @@ impl App {
 
         // post-frame pointer handling: unclaimed press closes menus,
         // combos and text focus; an unclaimed press in the editor
-        // places the caret (mouse-down, like the egui frontend).
+        // places the caret (on mouse-down).
         if let Some((px, py)) = ui.st.press {
             if !ui.st.press_claimed {
                 ui.close_menus();
@@ -7045,7 +7044,7 @@ impl App {
                     "HHD Hex Editor",
                     "",
                     "A clean-room clone of the HxD workflow.",
-                    "This frontend: direct Wayland + Cairo (no egui).",
+                    "This frontend: direct Wayland + Cairo.",
                     "",
                     "Backend: hhd-core (piece-table document).",
                 ] {

@@ -1,5 +1,5 @@
-//! App actions for the Win32 frontend: editing operations ported
-//! from the egui frontend (nibble typing, size-change confirmation,
+//! App actions for the Win32 frontend: editing operations
+//! (nibble typing, size-change confirmation,
 //! paste modes), find/replace, clipboard, native file dialogs,
 //! checksums/statistics worker threads, import/export, file tools,
 //! data comparison and printing. Everything byte-related goes

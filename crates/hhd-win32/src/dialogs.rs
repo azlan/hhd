@@ -1304,7 +1304,7 @@ pub fn fill_dialog(parent: HWND, passes: &[WipePass]) -> Option<Vec<WipePass>> {
 //
 // Five pages (General / Format / View / Data inspector / Export)
 // editing a draft Settings copy; OK applies, Cancel discards --
-// mirroring the egui frontend's Options dialog, with HxD's page
+// following the HxD Options dialog, with its page
 // order and its Format preview pane / colour combos.
 
 use windows_sys::Win32::UI::Controls::Dialogs::{ChooseColorW, ChooseFontW, CHOOSECOLORW, CHOOSEFONTW};

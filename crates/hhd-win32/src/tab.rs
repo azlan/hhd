@@ -1,5 +1,5 @@
-//! Per-document editor state (caret/selection/scroll), ported from the
-//! egui frontend's `Tab` so the HxD caret model matches exactly:
+//! Per-document editor state (caret/selection/scroll) implementing
+//! the HxD caret model exactly:
 //! selection is the byte interval overlapped by anchor..caret slots
 //! (end-exclusive), plain arrows move by byte, Ctrl+arrows by nibble.
 

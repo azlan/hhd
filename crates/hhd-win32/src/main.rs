@@ -847,7 +847,7 @@ impl App {
 }
 
 /// Apply Data-inspector Options preferences (hidden types, custom
-/// order, renames) to core rows. Ports the egui frontend's helper.
+/// order, renames) to core rows.
 #[cfg(windows)]
 pub fn apply_inspector_prefs(
     rows: Vec<hhd_core::inspector::InspectorRow>,
@@ -3102,7 +3102,7 @@ impl App {
             IDM_COMPARE_NEXT => self.compare_cycle(true),
             IDM_COMPARE_PREV => self.compare_cycle(false),
             IDM_STUB_MEM | IDM_STUB_DISK | IDM_STUB_DISKIMG => {
-                dialogs::info_box(main, "HHD Hex Editor", "Disk and RAM editors are not part of this frontend (out of scope, like the egui frontend). File editing is fully supported.");
+                dialogs::info_box(main, "HHD Hex Editor", "Disk and RAM editors are not part of this frontend (out of scope). File editing is fully supported.");
             }
             IDM_STUB_TILEV | IDM_STUB_TILEH | IDM_STUB_CASCADE => {
                 dialogs::info_box(main, "HHD Hex Editor", "Tiling document windows is not supported by this frontend yet (tabs are used instead).");

@@ -1,6 +1,6 @@
 # hhd-win32 (experimental)
 
-A third HHD frontend built directly on the Windows API — no egui,
+A third HHD frontend built directly on the Windows API —
 no winit, no resource script. The same `hhd-core` backend
 (piece-table document, search, inspector, encodings, checksums,
 formats) drives it; platform code is hand-written Win32 hosted by
@@ -32,7 +32,7 @@ cargo build --release -p hhd-win32
 ## Scope (v1)
 
 Implemented: multi-tab editing (recent files, drag-and-drop),
-hex/text caret model identical to the egui frontend (per-nibble
+hex/text caret model identical to HxD (per-nibble
 typing + per-nibble undo, insert mode, size-change confirmation
 with "do not ask again"), keyboard navigation, click/drag/double-
 click word selection, wheel + scrollbar scrolling, clipboard
@@ -56,4 +56,4 @@ Not yet: dual-pane comparison view (F6 cycling only), disk/RAM
 editors (out of scope, menu items show an explanation), tiled
 document windows (tabs are used), statistics histogram bars
 (summary + top bytes as text), custom fonts/themes/colours from
-the egui Options dialog (subset only).
+the Options dialog (subset only).

@@ -3,7 +3,7 @@ name = "hhd-wayland"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "HHD hex editor frontend (direct Wayland + Cairo, no egui/winit)"
+description = "HHD hex editor frontend (direct Wayland + Cairo)"
 
 [dependencies]
 hhd-core.workspace = true

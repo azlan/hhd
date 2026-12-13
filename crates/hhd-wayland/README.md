@@ -24,8 +24,8 @@ path — rebuild the frontend you want to run last.
 
 ## Scope
 
-Feature parity with the **Windows build** of HHD (the egui app as
-shipped on Windows), implemented on the custom immediate-mode
+Feature parity with the **Windows build** of HHD, implemented
+on the custom immediate-mode
 widget toolkit in `ui.rs` (buttons, text fields with
 click-to-position + Ctrl+C/X/V, combos, checkboxes/radios, menu
 bar with submenus, tabs, modal dialogs, splitters, scroll regions):

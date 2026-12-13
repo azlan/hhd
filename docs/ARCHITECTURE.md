@@ -46,14 +46,14 @@ renders — and the Windows build would need a *second* implementation
 
 | Option | Win32 + Wayland/X11 | Custom hex grid perf | Maturity for this app |
 |---|---|---|---|
-| **eframe/egui (chosen)** | winit handles all three; glow or wgpu renderer | excellent — immediate mode + custom `Painter` for the virtualized grid; egui widgets for panels/dialogs | high; single codebase, `rfd` gives native dialogs (xdg-portal on Wayland) |
+| **eframe (chosen at the time)** | winit handles all three; glow or wgpu renderer | excellent — immediate mode + custom `Painter` for the virtualized grid; framework widgets for panels/dialogs | high; single codebase, `rfd` gives native dialogs (xdg-portal on Wayland) |
 | iced | winit + wgpu | good, but custom canvas + widget set is more constrained; Elm-style reboot per frame | good, larger API churn risk for custom widgets |
 | Slint | its own backends (skia/femtovg) | declarative .slint UI fights a highly-custom virtualized grid | good for forms, weaker fit here |
 | GPUI (Zed) | macOS-first, Windows/Linux improving | excellent perf | API not yet stable for embedding |
 | Tauri/WebView | webview per OS | poor fit: DOM table for millions of rows, clipboard/IME quirks | rejected |
 | Raw Wayland + Cairo / Win32+GDI | two hand-written frontends | Cairo is CPU-only; must hand-roll everything above | rejected (see above) |
 
-**Decision:** `eframe 0.31.1` (egui + winit, glow renderer by default,
+**Decision:** `eframe 0.31.1` (glow renderer by default,
 Wayland/X11 features on) + `rfd 0.15` (native file dialogs; on Linux it
 uses xdg-desktop-portal, which is the correct Wayland citizen) +
 `arboard` for clipboard read (API-driven paste behaves the same everywhere).

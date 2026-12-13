@@ -3,7 +3,7 @@ name = "hhd-win32"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "HHD hex editor frontend (pure Win32 API, no egui/winit)"
+description = "HHD hex editor frontend (pure Win32 API)"
 
 [target.'cfg(windows)'.dependencies]
 hhd-core.workspace = true

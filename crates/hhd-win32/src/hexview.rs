@@ -2,7 +2,7 @@
 //! offset/header columns, black hex (mauve odd columns, red modified),
 //! decoded-text column, nibble caret bar + steady dashed ghost,
 //! inspector-range outline, bookmark triangles. Geometry/hit-testing
-//! mirrors the egui `hexview.rs` (3-char byte pitch + group gaps).
+//! follows the HxD layout (3-char byte pitch + group gaps).
 
 #![allow(non_snake_case)]
 

@@ -36,7 +36,7 @@ crates/hhd-wayland/ FRONTEND (Linux-only): raw Wayland protocol + Cairo
                    queue). Known gaps: see "Wayland parity backlog
                    (remaining)" in Status/roadmap below.
 crates/hhd-win32/  FRONTEND (Windows-only): pure Win32 API via
-                   windows-sys (no egui/winit, no .rc resources), GDI
+                   windows-sys (no .rc resources), GDI
                    painting, native controls/menus/file dialogs. Main
                    window replicates the HxD layout from live screenshots
                    (menu bar, icon toolbar + combos, tabs, hex view,
@@ -47,7 +47,7 @@ crates/hhd-win32/  FRONTEND (Windows-only): pure Win32 API via
                    Non-Windows builds stub out.
 ```
 
-The former egui frontend (`hhd-app`) was removed 2026-12-12; the
+A former frontend (`hhd-app`) was removed 2026-12-12; the
 remaining frontends are `hhd-win32` (Windows) and `hhd-wayland` (Linux).
 
 Rules: frontend never parses formats or interprets bytes itself — it only
@@ -150,7 +150,7 @@ Pinned deps (do not casually upgrade): `rfd` 0.15, `iced-x86` 1.21+,
   (or `~/.config/hhd/`).
 - Both loaders pick the newer (mtime) of `hhd.jsonc` and the
   legacy per-frontend file (`hhd-win32.json` /
-  `hhd-wayland.json`) — a stale egui-era `hhd.jsonc` must not
+  `hhd-wayland.json`) — a stale `hhd.jsonc` must not
   shadow current settings; saves always write `hhd.jsonc`
   (first save migrates). Content is JSONC: loaders tolerate
   `//`/`/* */` comments and trailing commas, saves write a
@@ -179,28 +179,28 @@ Pinned deps (do not casually upgrade): `rfd` 0.15, `iced-x86` 1.21+,
   only *focused* small buttons (~100px: OK, Replace, Statistics menu item)
   without activating them, while `click_input()` worked every time
   (checkbox tick, Analysis menu, Replace, toolbar Save As). UIA
-  `window_text()` returns '' for egui TextEdits — verify field contents by
+  `window_text()` returns '' for some custom text fields — verify field contents by
   screenshot, not UIA text. Shortcuts (Ctrl+Alt+C, Ctrl+Shift+S) are
   swallowed while a text field has focus (focus guard) — press Esc first
   (returns focus to the editor; note Esc also clears the hex selection).
-- egui `clicked()`/`double_clicked()` fire on the *release* frame, when
-  `is_pointer_button_down_on()` is already false — gating caret placement
-  on it silently broke plain clicks (only drags moved the caret; the
-  user-reported "can't click to place cursor" bug). Place caret/anchor on
-  mouse-down (`pointer.button_pressed(Primary)`) and check
-  `double_clicked()` before `pressed` (egui may flag both on the second
-  press frame). Verify click placement by asserting the status-bar Offset
-  *changed* — typing after a click proves nothing when the caret starts
-  at 0 anyway (false confidence twice).
-- egui only delivers `Event::Text` to focused text widgets, so the custom
-  hexview reads **Key events** (`key_to_char` maps logical keys). Reintroducing
-  Event::Text-based typing will silently break editing.
-- **Focus-lock filter is load-bearing:** hexview calls
-  `set_focus_lock_filter(arrows+tab+escape)` every frame while focused.
-  Without it, egui's begin_pass focus navigation moves focus to the
-  inspector on the first arrow press and *all* editor keys die (the
-  "editing doesn't work at all" bug). Likewise derive Ctrl/Shift from
-  event-carried modifiers, not the end-of-frame snapshot (batched
+- Place caret/anchor on mouse-down, not on click-release: gating
+  caret placement on release-frame clicks silently broke plain
+  clicks (only drags moved the caret; the user-reported "can't
+  click to place cursor" bug). Check double-click before plain
+  press (both may flag on the second press frame). Verify click
+  placement by asserting the status-bar Offset *changed* — typing
+  after a click proves nothing when the caret starts at 0 anyway
+  (false confidence twice).
+- The custom hexviews read **key events** (logical keysyms/keydown),
+  not text-input events — text events only reach focused text
+  widgets, so routing editor typing through them will silently
+  break editing.
+- **Keyboard routing is load-bearing:** editor keys must keep
+  reaching the hexview while panels/fields exist — if focus
+  navigation steals arrows/tab to a side panel, *all* editor keys
+  die (the "editing doesn't work at all" bug). Likewise derive
+  Ctrl/Shift from event-carried modifiers, not the end-of-frame
+  snapshot (batched
   keydown+keyup loses them), and never early-return after movement
   handling (batched character keys in the same frame get dropped).
 - **Linux automation (wdotool + Pillow; xdotool for X11 only):**
@@ -229,7 +229,7 @@ Pinned deps (do not casually upgrade): `rfd` 0.15, `iced-x86` 1.21+,
   (`probe.py` keybd_event DSL, `cap*.ps1`, zoom/montage scripts) — recreate
   equivalents with PyAutoGUI as needed. Never save over the user's files;
   probe on copies in TEMP. HxD itself is often already running — reuse it.
-- pywinauto UIA can find egui buttons/checkboxes by name (accesskit) inside
+- pywinauto UIA can find native buttons/checkboxes by name inside
   the main window (e.g. Confirm dialog OK/checkbox) — more reliable than
   pixel-clicking dialogs. Win32 backend finds Delphi dialogs (HxD Goto).
 

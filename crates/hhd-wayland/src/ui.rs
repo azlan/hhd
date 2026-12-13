@@ -1,15 +1,15 @@
 //! Minimal immediate-mode widget toolkit drawn with Cairo.
 //!
-//! The egui frontend gets its widgets from egui; this frontend
-//! (raw Wayland + Cairo) draws its own: buttons, text fields,
+//! Widgets drawn directly with Cairo (raw Wayland + Cairo):
+//! buttons, text fields,
 //! combos, checkboxes/radios, menu bar with submenus, tabs,
 //! dialogs, splitters and scroll regions. Input routing model:
 //! App queues pointer/key events into `UiState` between frames;
 //! during the draw pass widgets *claim* presses inside their
 //! rects (topmost UI is drawn last and the editor checks
 //! `press_claimed` / block rects before taking a press for
-//! caret placement). Clicks fire on release for buttons and on
-//! press for menu items, matching their egui counterparts.
+//! caret placement). Buttons fire on release; menu items and
+//! tab headers fire on press.
 
 use std::collections::{HashMap, VecDeque};
 
