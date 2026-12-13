@@ -9,8 +9,8 @@
 
 use crate::dialogs::*;
 use crate::tab::{Column, Tab};
-use crate::App;
-use hhd_core::checksum::{byte_frequencies, compute_all, entropy};
+use crate::{App, ChecksumRow};
+use hhd_core::checksum::{byte_frequencies, compute, entropy, ChecksumAlgo};
 use hhd_core::copyas::{format_copy_as, CopyAsFormat};
 use hhd_core::document::{HexDocument, Offset, OffsetBase};
 use hhd_core::encoding::{display_char, encode_char};
@@ -439,6 +439,7 @@ impl App {
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         }
+        self.purge_checksum_docs();
     }
 
     pub fn close_all(&mut self, parent: HWND) -> bool {
@@ -452,6 +453,7 @@ impl App {
         self.untitled_counter += 1;
         self.new_tab(HexDocument::new_empty(), None);
         self.compare = None;
+        self.purge_checksum_docs();
         self.refresh_tabs();
         true
     }
@@ -1495,46 +1497,127 @@ impl App {
         }
     }
 
-    /// Active document changed (detected via Tab::id): drop
-    /// the previous tab's checksum snapshot and any in-flight
-    /// computation (its completion is generation-stale), then
-    /// respawn if the pane is showing its Checksum tab.
-    pub fn check_active_tab_changed(&mut self) {
-        let aid = self.tabs.get(self.active).map(|t| t.id).unwrap_or(0);
-        if aid != 0 && aid != self.last_checksum_tab {
-            self.last_checksum_tab = aid;
-            self.checksum_gen += 1;
-            self.checksum_results.clear();
-            self.checksum_scope.clear();
-            self.checksum_calculating = false;
-            let main = self.main_hwnd;
-            if self.show_results && self.results_tab == 0 {
-                self.spawn_checksums(main);
+    fn checksum_range(tab: &Tab, scope_selected: bool) -> (Offset, u64) {
+        if scope_selected {
+            if let Some((s, e)) = tab.selection_range() {
+                return (s, e - s);
             }
-            self.refresh_results_list();
+        }
+        (0, tab.doc.len())
+    }
+
+    /// Drop combo entries whose document was closed (HxD removes
+    /// the entry with the document), keeping the selection valid
+    /// and recomputing if the displayed document changed.
+    pub fn purge_checksum_docs(&mut self) {
+        let before = self.checksum_docs.clone();
+        self.checksum_docs.retain(|id| self.tabs.iter().any(|t| t.id == *id));
+        if self.checksum_docs.len() == before.len() {
+            return;
+        }
+        let old_sel_doc = before.get(self.checksum_doc_sel).copied();
+        if self.checksum_docs.is_empty() {
+            self.checksum_doc_sel = 0;
+            self.checksum_row = None;
+            self.checksum_gen += 1;
+            self.checksum_calculating = false;
+        } else {
+            self.checksum_doc_sel = self.checksum_doc_sel.min(self.checksum_docs.len() - 1);
+            if old_sel_doc != self.checksum_docs.get(self.checksum_doc_sel).copied() {
+                let main = self.main_hwnd;
+                self.spawn_checksum_compute(main);
+            }
+        }
+        self.refresh_results_list();
+    }
+
+    /// Tab activation does not affect the checksums pane (entries
+    /// are per document); only closed documents drop out.
+    pub fn check_active_tab_changed(&mut self) {
+        self.purge_checksum_docs();
+        self.refresh_results_list();
+    }
+
+    fn ensure_checksum_doc(&mut self, tab_id: u64) -> usize {
+        if let Some(i) = self.checksum_docs.iter().position(|&id| id == tab_id) {
+            i
+        } else {
+            self.checksum_docs.push(tab_id);
+            self.checksum_docs.len() - 1
         }
     }
 
-    pub fn spawn_checksums(&mut self, main: HWND) {
-        let Some(tab) = self.active_tab() else { return };
+    /// (Re)compute the pane row for the combo-selected document
+    /// with the last-used algorithm/scope/compare settings.
+    pub fn spawn_checksum_compute(&mut self, main: HWND) {
+        let Some(algo) = self.checksum_algo else { return };
+        let Some(&doc_id) = self.checksum_docs.get(self.checksum_doc_sel) else { return };
+        let Some(tab) = self.tabs.iter().find(|t| t.id == doc_id) else { return };
         if self.checksum_calculating {
             return;
         }
-        let (s, l, scope) = Self::ops_range(tab);
+        let (s, l) = Self::checksum_range(tab, self.checksum_scope_selected);
         let snapshot = tab.doc.clone();
         self.checksum_gen += 1;
         let gen = self.checksum_gen;
-        self.checksum_scope = scope;
-        self.checksum_results.clear();
+        self.checksum_row = None;
         self.checksum_calculating = true;
         let main_addr = main as usize;
         std::thread::spawn(move || {
-            let res = compute_all(&snapshot, s, l).unwrap_or_default();
-            let boxed = Box::new(res);
+            let value = compute(&snapshot, s, l, algo)
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            let boxed = Box::new(value);
             unsafe {
                 PostMessageW(main_addr as HWND, WM_CHECKSUMS_DONE, Box::into_raw(boxed) as usize, gen as isize);
             }
         });
+    }
+
+    /// Analysis > Checksums...: the Generate dialog (HxD). On OK the
+    /// settings become current, the active document joins the pane
+    /// combo, and its row is computed.
+    pub fn generate_checksums(&mut self, main: HWND) {
+        let Some(tab) = self.active_tab() else { return };
+        let tab_id = tab.id;
+        let has_selection = tab.selection_range().is_some();
+        let result = generate_checksums_dialog(main, &mut self.generate_state, has_selection);
+        let Some((sel, scope_selected, compare_checked, compare_text)) = result else {
+            return;
+        };
+        let algos = ChecksumAlgo::dialog_list(
+            custom_checksum_algo(&self.generate_state.custom_checksum),
+            custom_crc_algo(&self.generate_state.custom_crc),
+        );
+        let Some(&algo) = algos.get(sel) else { return };
+        self.checksum_algo = Some(algo);
+        self.checksum_scope_selected = scope_selected;
+        self.checksum_compare = if compare_checked { Some(compare_text) } else { None };
+        self.checksum_doc_sel = self.ensure_checksum_doc(tab_id);
+        self.checksum_expected_visible = compare_checked;
+        self.show_results = true;
+        self.results_tab = 0;
+        unsafe {
+            SendMessageW(self.res_tab_hwnd, 0x130C, 0, 0); // TCM_SETCURSEL
+        }
+        self.save_settings_now();
+        self.layout_all(main);
+        self.refresh_results_list();
+        self.spawn_checksum_compute(main);
+    }
+
+    /// Pane row Copy / Copy with details (HxD copies the checksum
+    /// value in both cases, as probed live).
+    pub fn copy_checksum_row(&mut self) {
+        if let Some(row) = &self.checksum_row {
+            let value = row.value.clone();
+            set_clipboard_text(self.main_hwnd, &value);
+        }
+    }
+
+    pub fn delete_checksum_row(&mut self) {
+        self.checksum_row = None;
+        self.refresh_results_list();
     }
 
     pub fn spawn_stats(&mut self, main: HWND) {
@@ -1558,14 +1641,22 @@ impl App {
     }
 
     pub fn on_checksums_done(&mut self, ptr: usize, gen: usize) {
-        // Drop completions from a previous spawn (tab switched
-        // or refreshed since): their results are stale, and
-        // they must not clear the new computation's flag.
+        // Drop completions from a previous spawn (refreshed or
+        // regenerated since): their value is stale, and they must
+        // not clear the new computation's flag.
         let stale = gen as u64 != self.checksum_gen;
         if ptr != 0 {
-            let boxed: Box<Vec<(String, String)>> = unsafe { Box::from_raw(ptr as *mut _) };
+            let boxed: Box<String> = unsafe { Box::from_raw(ptr as *mut _) };
             if !stale {
-                self.checksum_results = *boxed;
+                if let Some(algo) = self.checksum_algo {
+                    self.checksum_row = Some(ChecksumRow {
+                        algo_label: algo.label(),
+                        value: *boxed,
+                        usage: algo.usage().to_string(),
+                        expected: self.checksum_compare.clone(),
+                    });
+                    self.checksum_expected_visible = self.checksum_compare.is_some();
+                }
             }
         }
         if !stale {

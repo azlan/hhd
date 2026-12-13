@@ -1300,6 +1300,443 @@ pub fn fill_dialog(parent: HWND, passes: &[WipePass]) -> Option<Vec<WipePass>> {
     Some(st.passes)
 }
 
+// Generate checksums (HxD Analysis > Checksums...) ---------------------------
+
+use hhd_core::checksum::ChecksumAlgo;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomChecksumParams {
+    pub result_bits: u32,
+    pub addend_bits: u32,
+    pub big_endian: bool,
+}
+
+impl Default for CustomChecksumParams {
+    fn default() -> Self {
+        Self { result_bits: 64, addend_bits: 8, big_endian: true }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomCrcParams {
+    pub width: u32,
+    pub poly: u32,
+    pub init: u32,
+    pub refin: bool,
+    pub refout: bool,
+    pub xorout: u32,
+}
+
+impl Default for CustomCrcParams {
+    fn default() -> Self {
+        Self { width: 32, poly: 0, init: 0, refin: false, refout: false, xorout: 0 }
+    }
+}
+
+pub fn custom_checksum_algo(p: &CustomChecksumParams) -> ChecksumAlgo {
+    ChecksumAlgo::Custom {
+        result_bits: p.result_bits,
+        addend_bits: p.addend_bits,
+        big_endian: p.big_endian,
+    }
+}
+
+pub fn custom_crc_algo(p: &CustomCrcParams) -> ChecksumAlgo {
+    ChecksumAlgo::CustomCrc {
+        width: p.width,
+        poly: p.poly,
+        init: p.init,
+        refin: p.refin,
+        refout: p.refout,
+        xorout: p.xorout,
+    }
+}
+
+/// Session-persistent Generate-dialog state (HxD keeps the dialog
+/// form alive: selection/compare/custom params survive reopens).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GenerateState {
+    pub algo_sel: Option<usize>,
+    pub compare_checked: bool,
+    pub compare_text: String,
+    pub custom_checksum: CustomChecksumParams,
+    pub custom_crc: CustomCrcParams,
+}
+
+impl Default for GenerateState {
+    fn default() -> Self {
+        Self {
+            algo_sel: None,
+            compare_checked: false,
+            compare_text: String::new(),
+            custom_checksum: CustomChecksumParams::default(),
+            custom_crc: CustomCrcParams::default(),
+        }
+    }
+}
+
+const GC_LIST: i32 = 10;
+const GC_CUSTOM_SUM: i32 = 20;
+const GC_CUSTOM_CRC: i32 = 21;
+const GC_SCOPE_ALL: i32 = 30;
+const GC_SCOPE_SEL: i32 = 31;
+const GC_COMPARE: i32 = 40;
+const GC_COMPARE_EDIT: i32 = 41;
+
+pub struct GenerateHandler {
+    pub st: GenerateState,
+    has_selection: bool,
+    scope_selected: bool,
+}
+
+impl GenerateHandler {
+    fn read_fields(&mut self, b: &Builder) {
+        let sel = unsafe { SendMessageW(b.get(GC_LIST), LB_GETCURSEL, 0, 0) };
+        self.st.algo_sel = if sel >= 0 { Some(sel as usize) } else { None };
+        self.st.compare_checked = is_checked(b.get(GC_COMPARE));
+        self.st.compare_text = text_of(b.get(GC_COMPARE_EDIT));
+        self.scope_selected = self.has_selection && is_checked(b.get(GC_SCOPE_SEL));
+    }
+    fn refresh_crc_label(&self, b: &Builder) {
+        // Rebuild the list (delete+insert proved unreliable here);
+        // the Custom CRC entry's label carries the new bitwidth.
+        unsafe {
+            let lb = b.get(GC_LIST);
+            let sel = SendMessageW(lb, LB_GETCURSEL, 0, 0);
+            SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+            let algos = ChecksumAlgo::dialog_list(
+                custom_checksum_algo(&self.st.custom_checksum),
+                custom_crc_algo(&self.st.custom_crc),
+            );
+            for a in &algos {
+                let wbuf = wide(&a.label());
+                SendMessageW(lb, LB_ADDSTRING, 0, wbuf.as_ptr() as isize);
+            }
+            if sel >= 0 {
+                SendMessageW(lb, LB_SETCURSEL, sel as usize, 0);
+            }
+        }
+    }
+}
+
+impl DialogHandler for GenerateHandler {
+    fn command(&mut self, b: &Builder, id: i32, code: u32) -> Option<i32> {
+        const BN_CLICKED: u32 = 0;
+        match id {
+            GC_CUSTOM_SUM => {
+                if let Some(p) = custom_checksum_dialog(b.hwnd, &self.st.custom_checksum) {
+                    self.st.custom_checksum = p;
+                }
+                None
+            }
+            GC_CUSTOM_CRC => {
+                if let Some(p) = custom_crc_dialog(b.hwnd, &self.st.custom_crc) {
+                    self.st.custom_crc = p;
+                    self.refresh_crc_label(b);
+                }
+                None
+            }
+            GC_COMPARE if code == BN_CLICKED => {
+                b.enable(GC_COMPARE_EDIT, is_checked(b.get(GC_COMPARE)));
+                None
+            }
+            // ListBox selection changes arrive as WM_COMMAND with
+            // code LBN_SELCHANGE (1), not WM_NOTIFY.
+            GC_LIST if code == 1 => {
+                let sel = unsafe { SendMessageW(b.get(GC_LIST), LB_GETCURSEL, 0, 0) };
+                if sel >= 0 {
+                    self.st.algo_sel = Some(sel as usize);
+                    b.enable(IDOK, true);
+                }
+                None
+            }
+            IDOK => {
+                self.read_fields(b);
+                if self.st.algo_sel.is_none() {
+                    // OK is disabled without a selection; guard anyway.
+                    return None;
+                }
+                Some(IDOK)
+            }
+            IDCANCEL => {
+                self.read_fields(b);
+                Some(IDCANCEL)
+            }
+            _ => None,
+        }
+    }
+    fn notify(&mut self, b: &Builder, hdr: &NMHDR) {
+        const LBN_SELCHANGE: u32 = 1;
+        if hdr.idFrom == GC_LIST as usize && hdr.code == LBN_SELCHANGE {
+            let sel = unsafe { SendMessageW(b.get(GC_LIST), LB_GETCURSEL, 0, 0) };
+            if sel >= 0 {
+                self.st.algo_sel = Some(sel as usize);
+                b.enable(IDOK, true);
+            }
+        }
+    }
+}
+
+/// Runs the Generate dialog, updating `state` either way (HxD keeps
+/// the form alive). On OK returns (algo index into
+/// `ChecksumAlgo::dialog_list`, scope_selected, compare_checked,
+/// compare_text). Scope auto-defaults per open: Selected data (and
+/// enabled) iff a selection exists, else All (group disabled).
+pub fn generate_checksums_dialog(
+    parent: HWND,
+    state: &mut GenerateState,
+    has_selection: bool,
+) -> Option<(usize, bool, bool, String)> {
+    let algos = ChecksumAlgo::dialog_list(
+        custom_checksum_algo(&state.custom_checksum),
+        custom_crc_algo(&state.custom_crc),
+    );
+    let labels: Vec<String> = algos.iter().map(|a| a.label()).collect();
+    let handler = GenerateHandler {
+        st: state.clone(),
+        has_selection,
+        scope_selected: has_selection,
+    };
+    let sel_init = state.algo_sel;
+    let compare_init = state.compare_checked;
+    let compare_text_init = state.compare_text.clone();
+    let (handler, res) = run(parent, "Generate checksums", 360, 340, handler, move |b: &Builder, _s: &mut GenerateHandler| {
+        b.label("Available algorithms:", 12, 10, 200, 18);
+        let lb = b.listbox(GC_LIST, 12, 30, 336, 112);
+        unsafe {
+            for lab in &labels {
+                let wbuf = wide(lab);
+                SendMessageW(lb, LB_ADDSTRING, 0, wbuf.as_ptr() as isize);
+            }
+            if let Some(sel) = sel_init {
+                SendMessageW(lb, LB_SETCURSEL, sel.min(16), 0);
+            }
+            SetFocus(lb);
+        }
+        b.button(GC_CUSTOM_SUM, "Custom checksum...", 12, 150, 170, 23);
+        b.button(GC_CUSTOM_CRC, "Custom CRC...", 12, 178, 170, 23);
+        let scope_box = b.groupbox("Scope", 192, 144, 156, 62);
+        b.radio(GC_SCOPE_ALL, "All", 202, 164, 130, 18, true, !has_selection);
+        b.radio(GC_SCOPE_SEL, "Selected data", 202, 184, 130, 18, false, has_selection);
+        if !has_selection {
+            unsafe { EnableWindow(scope_box, 0) };
+            b.enable(GC_SCOPE_ALL, false);
+            b.enable(GC_SCOPE_SEL, false);
+        }
+        b.checkbox(GC_COMPARE, "Compare with checksum:", 12, 214, 220, 20, compare_init);
+        let cmp_edit = b.edit(GC_COMPARE_EDIT, &compare_text_init, 12, 238, 336, 22);
+        if !compare_init {
+            unsafe { EnableWindow(cmp_edit, 0) };
+        }
+        let ok = b.def_button(IDOK, "OK", 188, 300, 76, 26);
+        b.button(IDCANCEL, "Cancel", 272, 300, 76, 26);
+        if sel_init.is_none() {
+            unsafe { EnableWindow(ok, 0) };
+        }
+    });
+    let scope_selected = handler.scope_selected;
+    *state = handler.st;
+    if res != IDOK {
+        return None;
+    }
+    Some((
+        state.algo_sel.unwrap_or(0),
+        scope_selected,
+        state.compare_checked,
+        state.compare_text.clone(),
+    ))
+}
+
+// Custom checksum sub-dialog -------------------------------------------------
+
+const CS_RES0: i32 = 50;
+const CS_ADD0: i32 = 60;
+const CS_END_LE: i32 = 70;
+const CS_END_BE: i32 = 71;
+const CS_BITS: [u32; 4] = [8, 16, 32, 64];
+
+pub struct CustomChecksumHandler {
+    pub p: CustomChecksumParams,
+}
+
+impl CustomChecksumHandler {
+    fn sync_endian_enabled(&self, b: &Builder) {
+        let on = self.p.addend_bits > 8;
+        b.enable(CS_END_LE, on);
+        b.enable(CS_END_BE, on);
+    }
+    fn read_radios(&mut self, b: &Builder) {
+        if let Some(i) = (0..4).find(|&i| is_checked(b.get(CS_RES0 + i as i32))) {
+            self.p.result_bits = CS_BITS[i];
+        }
+        if let Some(i) = (0..4).find(|&i| is_checked(b.get(CS_ADD0 + i as i32))) {
+            self.p.addend_bits = CS_BITS[i];
+        }
+        // Creation-order priority (LE before BE): clicking LE does
+        // not uncheck BE (radio groups follow z-order here), so the
+        // earliest-created checked radio is the last one clicked.
+        if is_checked(b.get(CS_END_LE)) {
+            self.p.big_endian = false;
+        } else if is_checked(b.get(CS_END_BE)) {
+            self.p.big_endian = true;
+        }
+    }
+}
+
+impl DialogHandler for CustomChecksumHandler {
+    fn command(&mut self, b: &Builder, id: i32, _code: u32) -> Option<i32> {
+        match id {
+            IDOK => {
+                self.read_radios(b);
+                Some(IDOK)
+            }
+            IDCANCEL => Some(IDCANCEL),
+            id if (CS_ADD0..=CS_ADD0 + 3).contains(&id) => {
+                self.read_radios(b);
+                self.sync_endian_enabled(b);
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+pub fn custom_checksum_dialog(parent: HWND, initial: &CustomChecksumParams) -> Option<CustomChecksumParams> {
+    let handler = CustomChecksumHandler { p: initial.clone() };
+    let res_bits = initial.result_bits;
+    let add_bits = initial.addend_bits;
+    let big_initial = initial.big_endian;
+    let (handler, res) = run(parent, "Custom checksum", 300, 260, handler, move |b: &Builder, _s: &mut CustomChecksumHandler| {
+        b.groupbox("&Result bit width", 12, 8, 276, 52);
+        for (i, bits) in CS_BITS.iter().enumerate() {
+            b.radio(CS_RES0 + i as i32, &bits.to_string(), 24 + (i as i32) * 66, 32, 60, 18, i == 0, *bits == res_bits);
+        }
+        b.groupbox("Addends", 12, 70, 276, 136);
+        b.groupbox("&Bit width", 22, 92, 256, 48);
+        for (i, bits) in CS_BITS.iter().enumerate() {
+            b.radio(CS_ADD0 + i as i32, &bits.to_string(), 34 + (i as i32) * 60, 116, 54, 18, i == 0, *bits == add_bits);
+        }
+        let endian_box = b.groupbox("Byte &order", 22, 150, 256, 48);
+        b.radio(CS_END_LE, "Little Endian", 34, 174, 110, 18, true, !big_initial);
+        b.radio(CS_END_BE, "Big Endian", 154, 174, 110, 18, false, big_initial);
+        if add_bits <= 8 {
+            unsafe { EnableWindow(endian_box, 0) };
+            b.enable(CS_END_LE, false);
+            b.enable(CS_END_BE, false);
+        }
+        b.def_button(IDOK, "OK", 124, 222, 76, 24);
+        b.button(IDCANCEL, "Cancel", 208, 222, 76, 24);
+    });
+    if res != IDOK {
+        return None;
+    }
+    Some(handler.p)
+}
+
+// Custom CRC sub-dialog ------------------------------------------------------
+
+const CC_W0: i32 = 50;
+const CC_POLY: i32 = 60;
+const CC_INIT: i32 = 61;
+const CC_XOR: i32 = 62;
+const CC_REFIN: i32 = 70;
+const CC_REFOUT: i32 = 71;
+const CC_WIDTHS: [u32; 4] = [8, 16, 24, 32];
+
+fn crc_mask(width: u32) -> u32 {
+    if width >= 32 { u32::MAX } else { (1u32 << width) - 1 }
+}
+
+fn parse_hex_clamped(text: &str, max: u32) -> u32 {
+    let t = text.trim();
+    if t.is_empty() {
+        return 0;
+    }
+    match u64::from_str_radix(t, 16) {
+        Ok(v) => (v.min(max as u64)) as u32,
+        Err(_) => 0,
+    }
+}
+
+pub struct CustomCrcHandler {
+    pub p: CustomCrcParams,
+}
+
+impl CustomCrcHandler {
+    fn clamp_edits(&self, b: &Builder) {
+        let max = crc_mask(self.p.width);
+        for id in [CC_POLY, CC_INIT, CC_XOR] {
+            let text = text_of(b.get(id));
+            // Only clamp values that parse; leave partial input alone.
+            if let Ok(v) = u64::from_str_radix(text.trim(), 16) {
+                if v > max as u64 {
+                    set_text(b.get(id), &format!("{max:X}"));
+                }
+            }
+        }
+    }
+    fn read_fields(&mut self, b: &Builder) {
+        if let Some(i) = (0..4).find(|&i| is_checked(b.get(CC_W0 + i as i32))) {
+            self.p.width = CC_WIDTHS[i];
+        }
+        let max = crc_mask(self.p.width);
+        self.p.poly = parse_hex_clamped(&text_of(b.get(CC_POLY)), max);
+        self.p.init = parse_hex_clamped(&text_of(b.get(CC_INIT)), max);
+        self.p.xorout = parse_hex_clamped(&text_of(b.get(CC_XOR)), max);
+        self.p.refin = is_checked(b.get(CC_REFIN));
+        self.p.refout = is_checked(b.get(CC_REFOUT));
+    }
+}
+
+impl DialogHandler for CustomCrcHandler {
+    fn command(&mut self, b: &Builder, id: i32, _code: u32) -> Option<i32> {
+        match id {
+            IDOK => {
+                self.read_fields(b);
+                Some(IDOK)
+            }
+            IDCANCEL => Some(IDCANCEL),
+            id if (CC_W0..=CC_W0 + 3).contains(&id) => {
+                if let Some(i) = (0..4).find(|&i| is_checked(b.get(CC_W0 + i as i32))) {
+                    self.p.width = CC_WIDTHS[i];
+                }
+                self.clamp_edits(b);
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+pub fn custom_crc_dialog(parent: HWND, initial: &CustomCrcParams) -> Option<CustomCrcParams> {
+    let handler = CustomCrcHandler { p: initial.clone() };
+    let width_init = initial.width;
+    let (poly_t, init_t, xor_t) = (format!("{:X}", initial.poly), format!("{:X}", initial.init), format!("{:X}", initial.xorout));
+    let refin_init = initial.refin;
+    let refout_init = initial.refout;
+    let (handler, res) = run(parent, "Custom CRC", 310, 200, handler, move |b: &Builder, _s: &mut CustomCrcHandler| {
+        b.groupbox("Bitwidth", 12, 8, 286, 48);
+        for (i, w) in CC_WIDTHS.iter().enumerate() {
+            b.radio(CC_W0 + i as i32, &w.to_string(), 24 + (i as i32) * 72, 32, 64, 18, i == 0, *w == width_init);
+        }
+        b.label("Polynomial:", 12, 68, 90, 18);
+        b.edit(CC_POLY, &poly_t, 106, 66, 84, 22);
+        b.label("Initial value:", 12, 96, 90, 18);
+        b.edit(CC_INIT, &init_t, 106, 94, 84, 22);
+        b.label("Output XOR:", 12, 124, 90, 18);
+        b.edit(CC_XOR, &xor_t, 106, 122, 84, 22);
+        b.groupbox("Reflection", 202, 60, 96, 88);
+        b.checkbox(CC_REFIN, "Input", 214, 82, 76, 18, refin_init);
+        b.checkbox(CC_REFOUT, "Output", 214, 112, 76, 18, refout_init);
+        b.def_button(IDOK, "OK", 142, 162, 76, 24);
+        b.button(IDCANCEL, "Cancel", 226, 162, 76, 24);
+    });
+    if res != IDOK {
+        return None;
+    }
+    Some(handler.p)
+}
+
 // Options (tabbed, HxD layout) -------------------------------------------------
 //
 // Five pages (General / Format / View / Data inspector / Export)

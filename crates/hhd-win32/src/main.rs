@@ -7,7 +7,7 @@
 //! this crate compiles to a stub (see crates/hhd-win32/README.md).
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 
 #[cfg(not(windows))]
 fn main() {
@@ -108,7 +108,7 @@ pub const IDM_NEXT_TOOL: i32 = 20363;
 pub const IDM_PREV_TOOL: i32 = 20364;
 pub const IDM_REFRESH: i32 = 20365;
 pub const IDM_END_COMPARE: i32 = 20366;
-pub const IDM_CHECKSUM_SHOW: i32 = 20367; // Analysis > Checksums (show-only)
+pub const IDM_CHECKSUM_SHOW: i32 = 20367; // Analysis > Checksums... (Generate dialog)
 pub const IDM_STATS: i32 = 20400;
 pub const IDM_COMPARE: i32 = 20402;
 pub const IDM_STUB_MEM: i32 = 20500;
@@ -143,12 +143,10 @@ pub const IDC_BPR_COMBO: i32 = 4040;
 pub const IDC_CHARSET_COMBO: i32 = 4041;
 pub const IDC_BASE_COMBO: i32 = 4042;
 pub const IDC_RES_TABS: i32 = 4010;
-pub const IDC_RES_ALGO: i32 = 4011;
+pub const IDC_RES_DOC: i32 = 4011;
 pub const IDC_RES_REFRESH: i32 = 4012;
 pub const IDC_RES_LIST: i32 = 4013;
 pub const IDC_RES_EXPECTED: i32 = 4014;
-pub const IDC_RES_SCOPE: i32 = 4015;
-pub const IDC_RES_MATCH: i32 = 4016;
 pub const IDC_RES_CLOSE: i32 = 4017;
 pub const IDC_INSP_FIRST: i32 = 4020;
 pub const IDC_INSP_PREV: i32 = 4021;
@@ -165,6 +163,18 @@ pub struct CompareState {
     pub vertical: bool,
     pub diffs: Vec<u64>,
     pub idx: usize,
+}
+
+/// One displayed Generate-checksums result row.
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+pub struct ChecksumRow {
+    pub algo_label: String,
+    /// Uppercase hex, as HxD displays and copies it.
+    pub value: String,
+    pub usage: String,
+    /// Compare text this row was computed against (None = no compare).
+    pub expected: Option<String>,
 }
 
 #[cfg(windows)]
@@ -206,13 +216,27 @@ pub struct App {
     pub search_row: Option<usize>,
     pub results_tab: usize,
 
-    pub checksum_results: Vec<(String, String)>,
-    pub checksum_scope: String,
+    /// Generate-checksums pane (HxD model): documents a checksum
+    /// was generated for (tab ids, first-generation order), the
+    /// combo selection, and the last-used generation settings.
+    /// The pane shows one row: the current algorithm applied to
+    /// the combo-selected document (recomputed on combo change /
+    /// Refresh, exactly like HxD).
+    pub checksum_docs: Vec<u64>,
+    pub checksum_doc_sel: usize,
+    pub checksum_algo: Option<hhd_core::checksum::ChecksumAlgo>,
+    pub checksum_scope_selected: bool,
+    pub checksum_compare: Option<String>,
+    pub checksum_row: Option<ChecksumRow>,
+    /// Expected-result row visibility (HxD shows it when a compare
+    /// is active, and in the initial empty pane).
+    pub checksum_expected_visible: bool,
     pub checksum_calculating: bool,
     /// Generation of the latest checksum spawn; completions
     /// from older generations are dropped (tab switched).
     pub checksum_gen: u64,
-    pub last_checksum_tab: u64,
+    /// Generate-dialog state (selection, compare, custom params).
+    pub generate_state: dialogs::GenerateState,
     pub stats_calculating: bool,
     pub stats_wanted: bool,
     pub stats_scope: String,
@@ -234,13 +258,12 @@ pub struct App {
     pub adapt_btn: HWND,
     pub tb_buttons: Vec<HWND>,
     pub res_tab_hwnd: HWND,
-    pub res_algo: HWND,
+    pub res_doc: HWND,
     pub res_refresh: HWND,
     pub res_list: HWND,
     pub res_expected: HWND,
-    pub res_scope: HWND,
-    pub res_match: HWND,
     pub res_expected_label: HWND,
+    pub res_icons: HIMAGELIST,
     pub insp_nav: [HWND; 4],
     pub insp_endian_l: HWND,
     pub insp_endian_b: HWND,
@@ -376,11 +399,33 @@ impl App {
             search_results: Vec::new(),
             search_row: None,
             results_tab: 0,
-            checksum_results: Vec::new(),
-            checksum_scope: String::new(),
+            checksum_docs: Vec::new(),
+            checksum_doc_sel: 0,
+            checksum_algo: None,
+            checksum_scope_selected: false,
+            checksum_compare: None,
+            checksum_row: None,
+            checksum_expected_visible: true,
             checksum_calculating: false,
             checksum_gen: 0,
-            last_checksum_tab: 0,
+            generate_state: dialogs::GenerateState {
+                algo_sel: if saved.checksum_algo >= 0 { Some(saved.checksum_algo as usize) } else { None },
+                compare_checked: false,
+                compare_text: String::new(),
+                custom_checksum: dialogs::CustomChecksumParams {
+                    result_bits: saved.checksum_result_bits,
+                    addend_bits: saved.checksum_addend_bits,
+                    big_endian: saved.checksum_big_endian,
+                },
+                custom_crc: dialogs::CustomCrcParams {
+                    width: saved.checksum_crc_width,
+                    poly: saved.checksum_crc_poly,
+                    init: saved.checksum_crc_init,
+                    refin: saved.checksum_crc_refin,
+                    refout: saved.checksum_crc_refout,
+                    xorout: saved.checksum_crc_xorout,
+                },
+            },
             stats_calculating: false,
             stats_wanted: false,
             stats_scope: String::new(),
@@ -399,13 +444,12 @@ impl App {
             adapt_btn: 0 as HWND,
             tb_buttons: Vec::new(),
             res_tab_hwnd: 0 as HWND,
-            res_algo: 0 as HWND,
+            res_doc: 0 as HWND,
             res_refresh: 0 as HWND,
             res_list: 0 as HWND,
             res_expected: 0 as HWND,
-            res_scope: 0 as HWND,
-            res_match: 0 as HWND,
             res_expected_label: 0 as HWND,
+            res_icons: 0 as HIMAGELIST,
             insp_nav: [0 as HWND; 4],
             insp_endian_l: 0 as HWND,
             insp_endian_b: 0 as HWND,
@@ -587,6 +631,16 @@ impl App {
             export_src_chars_mode: self.export_src_chars_mode,
             export_src_chars: self.export_src_chars,
             export_src_bytes: self.export_src_bytes,
+            checksum_algo: self.generate_state.algo_sel.map(|s| s as i32).unwrap_or(-1),
+            checksum_result_bits: self.generate_state.custom_checksum.result_bits,
+            checksum_addend_bits: self.generate_state.custom_checksum.addend_bits,
+            checksum_big_endian: self.generate_state.custom_checksum.big_endian,
+            checksum_crc_width: self.generate_state.custom_crc.width,
+            checksum_crc_poly: self.generate_state.custom_crc.poly,
+            checksum_crc_init: self.generate_state.custom_crc.init,
+            checksum_crc_refin: self.generate_state.custom_crc.refin,
+            checksum_crc_refout: self.generate_state.custom_crc.refout,
+            checksum_crc_xorout: self.generate_state.custom_crc.xorout,
         }
     }
 
@@ -1237,6 +1291,124 @@ pub fn lv_add_row(list: HWND, idx: usize, texts: &[String]) {
     }
 }
 
+/// Row with an icon in column 0 (image-list index; -1 = none).
+#[cfg(windows)]
+pub fn lv_add_row_img(list: HWND, idx: usize, texts: &[String], image: i32) {
+    unsafe {
+        const LVIF_IMAGE: u32 = 0x0002;
+        let first = texts.first().cloned().unwrap_or_default();
+        let buf = wide(&first);
+        let mut item = LVITEMW {
+            mask: LVIF_TEXT | LVIF_IMAGE,
+            iItem: idx as i32,
+            iSubItem: 0,
+            state: 0,
+            stateMask: 0,
+            pszText: buf.as_ptr() as *mut u16,
+            cchTextMax: first.chars().count() as i32 + 1,
+            iImage: image,
+            lParam: idx as isize,
+            iIndent: 0,
+            iGroupId: 0,
+            cColumns: 0,
+            puColumns: std::ptr::null_mut(),
+            piColFmt: std::ptr::null_mut(),
+            iGroup: 0,
+        };
+        SendMessageW(list, LVM_INSERTITEMW, 0, &mut item as *mut _ as isize);
+        for (sub, t) in texts.iter().enumerate().skip(1) {
+            let b = wide(t);
+            let mut it2 = LVITEMW {
+                mask: LVIF_TEXT,
+                iItem: idx as i32,
+                iSubItem: sub as i32,
+                state: 0,
+                stateMask: 0,
+                pszText: b.as_ptr() as *mut u16,
+                cchTextMax: t.chars().count() as i32 + 1,
+                iImage: 0,
+                lParam: 0,
+                iIndent: 0,
+                iGroupId: 0,
+                cColumns: 0,
+                puColumns: std::ptr::null_mut(),
+                piColFmt: std::ptr::null_mut(),
+                iGroup: 0,
+            };
+            SendMessageW(list, LVM_SETITEMTEXTW, idx, &mut it2 as *mut _ as isize);
+        }
+        let _ = &mut item;
+    }
+}
+
+/// Small imagelist with HxD's compare icons: 0 = blue check circle
+/// (match), 1 = red cross circle (mismatch). Magenta-masked.
+#[cfg(windows)]
+pub fn make_check_icons(sz: i32) -> HIMAGELIST {
+    unsafe {
+        const ILC_COLOR32: u32 = 0x0020;
+        const ILC_MASK: u32 = 0x0100;
+        let il = ImageList_Create(sz, sz, ILC_COLOR32 | ILC_MASK, 2, 0);
+        if il == 0 {
+            return il;
+        }
+        let screen = GetDC(0 as HWND);
+        let dc = CreateCompatibleDC(screen);
+        let m = (sz / 16).max(1);
+        let px = |f: i32| (sz * f) / 16;
+        for (color, check) in [(crate::hexview::rgb(0, 120, 215), true), (crate::hexview::rgb(205, 35, 35), false)] {
+            // Colour bitmap: white background, filled circle, white glyph.
+            let bmp = CreateCompatibleBitmap(screen, sz, sz);
+            let old = SelectObject(dc, bmp as HGDIOBJ);
+            let bg = CreateSolidBrush(0x00FF_FFFF);
+            let mut rc = RECT { left: 0, top: 0, right: sz, bottom: sz };
+            FillRect(dc, &mut rc, bg);
+            DeleteObject(bg as HGDIOBJ);
+            let br = CreateSolidBrush(color);
+            let pen = CreatePen(PS_SOLID, 1, color);
+            SelectObject(dc, br as HGDIOBJ);
+            SelectObject(dc, pen as HGDIOBJ);
+            Ellipse(dc, m, m, sz - m, sz - m);
+            let wp = CreatePen(PS_SOLID, (sz / 8).max(1), 0x00FF_FFFF);
+            SelectObject(dc, wp as HGDIOBJ);
+            if check {
+                MoveToEx(dc, px(4), px(9), std::ptr::null_mut());
+                LineTo(dc, px(7), px(11));
+                LineTo(dc, px(12), px(5));
+            } else {
+                MoveToEx(dc, px(5), px(5), std::ptr::null_mut());
+                LineTo(dc, px(11), px(11));
+                MoveToEx(dc, px(11), px(5), std::ptr::null_mut());
+                LineTo(dc, px(5), px(11));
+            }
+            SelectObject(dc, old);
+            DeleteObject(wp as HGDIOBJ);
+            DeleteObject(br as HGDIOBJ);
+            DeleteObject(pen as HGDIOBJ);
+            // Monochrome mask: 1 (white) = transparent corners,
+            // 0 (black) disc = opaque circle.
+            let mask = CreateBitmap(sz, sz, 1, 1, std::ptr::null());
+            let oldm = SelectObject(dc, mask as HGDIOBJ);
+            let white = GetStockObject(WHITE_BRUSH);
+            FillRect(dc, &mut rc, white as HBRUSH);
+            let black_br = CreateSolidBrush(0);
+            let black_pen = CreatePen(PS_SOLID, 1, 0);
+            SelectObject(dc, black_br as HGDIOBJ);
+            SelectObject(dc, black_pen as HGDIOBJ);
+            Ellipse(dc, m, m, sz - m, sz - m);
+            SelectObject(dc, oldm);
+            DeleteObject(black_br as HGDIOBJ);
+            DeleteObject(black_pen as HGDIOBJ);
+            ImageList_Add(il, bmp, mask);
+            DeleteObject(mask as HGDIOBJ);
+            DeleteObject(bmp as HGDIOBJ);
+        }
+        DeleteDC(dc);
+        ReleaseDC(0 as HWND, screen);
+        il
+    }
+}
+
 #[cfg(windows)]
 impl App {
     pub fn refresh_results_list(&self) {
@@ -1245,15 +1417,41 @@ impl App {
         }
         let s = |v: i32| self.s(v);
         if self.results_tab == 0 {
-            lv_set_columns(self.res_list, &[("Algorithm", s(150)), ("Checksum", s(340)), ("Usage", s(220))]);
-            let expected = dialogs::text_of(self.res_expected).trim().to_string();
-            for (i, (algo, val)) in self.checksum_results.iter().enumerate() {
-                let usage = if !expected.is_empty() && val.eq_ignore_ascii_case(&expected) {
-                    "Matches".to_string()
-                } else {
-                    String::new()
+            // HxD columns: icon | Algorithm | Checksum | Usage.
+            lv_set_columns(self.res_list, &[("", s(24)), ("Algorithm", s(120)), ("Checksum", s(270)), ("Usage", s(130))]);
+            if let Some(row) = &self.checksum_row {
+                let image = match &row.expected {
+                    None => -1,
+                    Some(exp) if row.value.eq_ignore_ascii_case(exp.trim()) => 0,
+                    Some(_) => 1,
                 };
-                lv_add_row(self.res_list, i, &[algo.clone(), val.clone(), usage]);
+                lv_add_row_img(
+                    self.res_list,
+                    0,
+                    &[String::new(), row.algo_label.clone(), row.value.clone(), row.usage.clone()],
+                    image,
+                );
+            }
+            // Document combo (entries = docs a checksum was
+            // generated for) + read-only Expected text.
+            unsafe {
+                if !self.res_doc.is_null() {
+                    SendMessageW(self.res_doc, CB_RESETCONTENT, 0, 0);
+                    for id in &self.checksum_docs {
+                        if let Some(tab) = self.tabs.iter().find(|t| t.id == *id) {
+                            let wbuf = wide(&tab.menu_title());
+                            SendMessageW(self.res_doc, CB_ADDSTRING, 0, wbuf.as_ptr() as isize);
+                        }
+                    }
+                    let count = SendMessageW(self.res_doc, CB_GETCOUNT, 0, 0);
+                    if count > 0 {
+                        SendMessageW(self.res_doc, CB_SETCURSEL, self.checksum_doc_sel.min(count as usize - 1), 0);
+                    }
+                }
+                if !self.res_expected.is_null() {
+                    let txt = self.checksum_compare.clone().unwrap_or_default();
+                    dialogs::set_text(self.res_expected, &txt);
+                }
             }
         } else {
             lv_set_columns(self.res_list, &[("Offset", s(120)), ("Excerpt (hex)", s(420)), ("Excerpt (text)", s(340))]);
@@ -1272,24 +1470,6 @@ impl App {
                 lv_add_row(self.res_list, i, &[self.fmt_offset_h(*hit), hex, txt]);
             }
         }
-        self.update_expected_match();
-    }
-
-    pub fn update_expected_match(&self) {
-        if self.res_match.is_null() || self.res_expected.is_null() {
-            return;
-        }
-        let exp = dialogs::text_of(self.res_expected).trim().to_string();
-        let txt = if exp.is_empty() {
-            String::new()
-        } else if let Some((algo, _)) = self.checksum_results.iter().find(|(_, v)| v.eq_ignore_ascii_case(&exp)) {
-            format!("Matches {algo}")
-        } else if !self.checksum_results.is_empty() && !self.checksum_calculating {
-            "No match".to_string()
-        } else {
-            String::new()
-        };
-        dialogs::set_text(self.res_match, &txt);
     }
 }
 
@@ -1440,58 +1620,40 @@ impl App {
                         ShowWindow(hwnd, if on { SW_SHOW } else { SW_HIDE });
                     }
                 };
-                vis(self.res_algo, is_check);
+                // Document combo + Refresh on the checksum tab; the
+                // Expected row shows only when a compare is active
+                // (or initially, before any generation).
+                let exp_visible = is_check && self.checksum_expected_visible;
+                vis(self.res_doc, is_check);
                 vis(self.res_refresh, is_check);
-                vis(self.res_expected, is_check);
-                vis(self.res_expected_label, is_check);
-                vis(self.res_match, is_check);
-                vis(self.res_scope, true);
+                vis(self.res_expected, exp_visible);
+                vis(self.res_expected_label, exp_visible);
                 if is_check {
-                    if !self.res_algo.is_null() {
-                        place_combo_centered(self.res_algo, s(8), s(180), row_y + s(12), s(22), row_y);
+                    if !self.res_doc.is_null() {
+                        place_combo_centered(self.res_doc, s(8), (w - s(92)).max(s(60)), row_y + s(12), s(22), row_y);
                     }
                     if !self.res_refresh.is_null() {
                         MoveWindow(self.res_refresh, w - s(84), row_y, s(76), s(24), 1);
                     }
-                    if !self.res_scope.is_null() {
-                        let scope = if self.checksum_calculating {
-                            format!("{} (calculating...)", self.checksum_scope)
-                        } else if self.checksum_scope.is_empty() {
-                            "Selection, or whole file if nothing is selected".to_string()
-                        } else {
-                            self.checksum_scope.clone()
-                        };
-                        dialogs::set_text(self.res_scope, &scope);
-                        MoveWindow(self.res_scope, s(196), row_y + s(3), (w - s(300)).max(s(60)), s(18), 1);
-                    }
-                } else if !self.res_scope.is_null() {
-                    MoveWindow(self.res_scope, s(8), row_y + s(3), w - s(16), s(18), 1);
-                    // search scope hidden-ish: used as spacer label
-                    ShowWindow(self.res_scope, 0);
                 }
                 let list_y = row_y + s(28);
-                let exp_h = if is_check { s(24) } else { 0 };
+                let exp_h = if exp_visible { s(24) } else { 0 };
                 mv(self.res_list, 0, list_y, w, (ry + results_h_px - list_y - exp_h).max(0));
                 if !self.res_list.is_null() {
                     ShowWindow(self.res_list, SW_SHOW);
                 }
-                if is_check {
-                    // expected-result row implemented as combo-algo row's
-                    // edit positioned at the bottom via res_expected
-                    // (a plain EDIT created in build_children)
+                if exp_visible {
                     let ey = ry + results_h_px - s(24) + s(2);
                     if !self.res_expected.is_null() {
-                        MoveWindow(self.res_expected, s(150), ey, s(200), s(20), 1);
+                        // HxD's Expected edit spans the remaining width.
+                        MoveWindow(self.res_expected, s(150), ey, (w - s(158)).max(s(60)), s(20), 1);
                     }
                     if !self.res_expected_label.is_null() {
                         MoveWindow(self.res_expected_label, s(8), ey + s(2), s(140), s(18), 1);
                     }
-                    if !self.res_match.is_null() {
-                        MoveWindow(self.res_match, s(360), ey + s(2), s(220), s(18), 1);
-                    }
                 }
             } else {
-                for hnd in [self.res_tab_hwnd, self.res_algo, self.res_refresh, self.res_list, self.res_expected, self.res_scope, self.res_match, self.res_expected_label] {
+                for hnd in [self.res_tab_hwnd, self.res_doc, self.res_refresh, self.res_list, self.res_expected, self.res_expected_label] {
                     if !hnd.is_null() {
                         ShowWindow(hnd, SW_HIDE);
                     }
@@ -1672,21 +1834,23 @@ fn build_children(app: &mut App, parent: HWND) {
             let mut tc = TCITEMW { mask: TCIF_TEXT, dwState: 0, dwStateMask: 0, pszText: buf.as_ptr() as *mut u16, cchTextMax: 0, iImage: -1, lParam: 0 };
             SendMessageW(app.res_tab_hwnd, TCM_INSERTITEMW, i, &mut tc as *mut _ as isize);
         }
-        app.res_algo = create_child(parent, "COMBOBOX", "", 0x0003 | WS_TABSTOP | WS_VSCROLL, s(8), s(430), s(180), s(22), IDC_RES_ALGO, WS_EX_CLIENTEDGE, uif);
-        for algo in hhd_core::checksum::ChecksumAlgo::ALL {
-            let wbuf = wide(&algo.label());
-            SendMessageW(app.res_algo, CB_ADDSTRING, 0, wbuf.as_ptr() as isize);
-        }
-        SendMessageW(app.res_algo, CB_SETCURSEL, 6, 0); // CRC-32
+        // Document combo (HxD: one entry per document a checksum
+        // was generated for; filled by refresh_results_list).
+        app.res_doc = create_child(parent, "COMBOBOX", "", 0x0003 | WS_TABSTOP | WS_VSCROLL, s(8), s(430), s(500), s(22), IDC_RES_DOC, WS_EX_CLIENTEDGE, uif);
         app.res_refresh = create_child(parent, "BUTTON", "Refresh", 0 | WS_TABSTOP, s(500), s(430), s(76), s(24), IDC_RES_REFRESH, 0, uif);
-        app.res_scope = create_child(parent, "STATIC", "Selection, or whole file if nothing is selected", 0, s(196), s(433), s(280), s(18), IDC_RES_SCOPE, 0, uif);
         app.res_list = create_child(parent, "SysListView32", "", WS_TABSTOP | 1 | 4, 0, s(460), s(600), s(120), IDC_RES_LIST, WS_EX_CLIENTEDGE, uif);
-        // expected-result label+edit (label is static IDC_RES_SCOPE-like;
-        // use a plain static without id, positioned next to the edit)
+        // Full-row selection + check/cross icons for the checksum tab.
+        app.res_icons = make_check_icons(s(16).max(16));
+        if app.res_icons != 0 {
+            SendMessageW(app.res_list, 0x1003, 1, app.res_icons as isize); // LVM_SETIMAGELIST, LVSIL_SMALL=1
+        }
+        SendMessageW(app.res_list, 0x1036, 0x20, 0x20); // LVM_SETEXTENDEDLISTVIEWSTYLE: LVS_EX_FULLROWSELECT
+        subclass_res_list(app.res_list);
+        // Expected-result label + read-only edit (text comes from
+        // the Generate dialog's Compare field, as in HxD).
         let _exp_label = create_child(parent, "STATIC", "Expected result:", 0, s(8), s(585), s(140), s(18), -1, 0, uif);
         app.store_expected_label(_exp_label);
-        app.res_expected = create_child(parent, "EDIT", "", WS_TABSTOP | 0x0001, s(150), s(583), s(200), s(20), IDC_RES_EXPECTED, WS_EX_CLIENTEDGE, uif);
-        app.res_match = create_child(parent, "STATIC", "", 0, s(360), s(585), s(220), s(18), IDC_RES_MATCH, 0, uif);
+        app.res_expected = create_child(parent, "EDIT", "", WS_TABSTOP | 0x0800, s(150), s(583), s(200), s(20), IDC_RES_EXPECTED, WS_EX_CLIENTEDGE, uif); // ES_READONLY (ES_LEFT = 0)
         // status bar
         app.status_hwnd = CreateWindowExW(
             0,
@@ -2486,6 +2650,48 @@ fn subclass_toolbar_button(hwnd: HWND) {
     }
 }
 
+/// Results-list keys for the checksum row: Ctrl+C copies the value,
+/// Delete clears the row (HxD context-menu/keyboard behaviour).
+/// Ctrl state is tracked from keydown/keyup sequence: GetKeyState
+/// at dispatch time loses it when events are batched.
+#[cfg(windows)]
+unsafe extern "system" fn res_list_subclass_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize, _id: usize, _data: usize) -> LRESULT {
+    unsafe {
+        thread_local! {
+            static CTRL_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        if msg == WM_KEYDOWN && wp == VK_CONTROL as usize {
+            CTRL_DOWN.with(|c| c.set(true));
+        } else if msg == WM_KEYUP && wp == VK_CONTROL as usize {
+            CTRL_DOWN.with(|c| c.set(false));
+        } else if msg == WM_KEYDOWN {
+            let app_ptr = crate::editor::app_of(hwnd);
+            if !app_ptr.is_null() {
+                let app = &mut *app_ptr;
+                if app.results_tab == 0 && app.checksum_row.is_some() {
+                    if wp == VK_DELETE as usize {
+                        app.delete_checksum_row();
+                        return 0;
+                    }
+                    let ctrl = CTRL_DOWN.with(|c| c.get()) || get_key_state(VK_CONTROL);
+                    if wp == 0x43 && ctrl {
+                        app.copy_checksum_row();
+                        return 0;
+                    }
+                }
+            }
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
+
+#[cfg(windows)]
+fn subclass_res_list(hwnd: HWND) {
+    unsafe {
+        SetWindowSubclass(hwnd, res_list_subclass_proc as *const () as isize, 1, 0);
+    }
+}
+
 #[cfg(windows)]
 fn draw_item(app: &App, dis: &DRAWITEMSTRUCT) {
     unsafe {
@@ -2545,6 +2751,13 @@ fn draw_item(app: &App, dis: &DRAWITEMSTRUCT) {
 #[cfg(windows)]
 impl App {
     pub fn handle_control_command(&mut self, main: HWND, id: i32, code: u32, ctrl: HWND) {
+        // The Ctrl+C accelerator with the results list focused
+        // arrives here (lParam = focused control), not through
+        // handle_command_id: route it to the checksum row.
+        if id == IDM_COPY && ctrl == self.res_list && self.results_tab == 0 && self.checksum_row.is_some() {
+            self.copy_checksum_row();
+            return;
+        }
         // BN_CLICKED = 0, CBN_SELCHANGE = 1, CBN_EDITCHANGE = 5, EN_CHANGE = 0x300
         match id {
             IDC_TB_NEW => self.handle_command_id(main, IDM_NEW),
@@ -2649,21 +2862,20 @@ impl App {
             }
             IDC_RES_REFRESH => {
                 self.results_tab = 0;
-                self.spawn_checksums(main);
+                self.spawn_checksum_compute(main);
+                self.refresh_results_list();
                 self.layout_all(main);
             }
-            IDC_RES_ALGO => {
-                // algorithm combo is informational; Refresh computes all
+            IDC_RES_DOC => {
+                // Document combo (CBN_SELCHANGE): recompute the row
+                // for the newly selected document.
                 if code == 1 {
-                    self.spawn_checksums(main);
-                }
-            }
-            IDC_RES_EXPECTED => {
-                if code == 0x0300 {
-                    // EN_CHANGE
-                    self.update_expected_match();
-                    if self.results_tab == 0 {
+                    let sel = dialogs::combo_sel(ctrl);
+                    if sel >= 0 && (sel as usize) != self.checksum_doc_sel {
+                        self.checksum_doc_sel = sel as usize;
+                        self.spawn_checksum_compute(main);
                         self.refresh_results_list();
+                        self.layout_all(main);
                     }
                 }
             }
@@ -2704,9 +2916,6 @@ impl App {
                 SendMessageW(self.res_tab_hwnd, TCM_SETITEMW, 1, &mut tc as *mut _ as isize); // TCM_SETITEMW
                 self.layout_all(main);
                 self.refresh_results_list();
-                if self.results_tab == 0 && self.checksum_results.is_empty() && !self.checksum_calculating {
-                    self.spawn_checksums(main);
-                }
                 return;
             }
             if hdr.idFrom == IDC_RES_LIST as usize && hdr.code == NM_DBLCLK {
@@ -2732,6 +2941,34 @@ impl App {
                 if nm.iItem >= 0 && self.results_tab == 1 {
                     self.search_row = Some(nm.iItem as usize);
                 }
+            }
+            if hdr.idFrom == IDC_RES_LIST as usize && hdr.code == NM_RCLICK && self.results_tab == 0 && self.checksum_row.is_some() {
+                self.checksum_row_context_menu(main);
+            }
+        }
+    }
+
+    /// HxD checksum-row context menu: Copy / Copy with details / Delete.
+    pub fn checksum_row_context_menu(&mut self, main: HWND) {
+        const MI_COPY: i32 = 90901;
+        const MI_DETAILS: i32 = 90902;
+        const MI_DELETE: i32 = 90903;
+        unsafe {
+            let menu = CreatePopupMenu();
+            if menu.is_null() {
+                return;
+            }
+            AppendMenuW(menu, MF_STRING, MI_COPY as usize, wide("Copy\tCtrl+C").as_ptr());
+            AppendMenuW(menu, MF_STRING, MI_DETAILS as usize, wide("Copy with details").as_ptr());
+            AppendMenuW(menu, MF_STRING, MI_DELETE as usize, wide("Delete\tDel").as_ptr());
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            let cmd = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, main, std::ptr::null());
+            DestroyMenu(menu);
+            match cmd {
+                MI_COPY | MI_DETAILS => self.copy_checksum_row(),
+                MI_DELETE => self.delete_checksum_row(),
+                _ => {}
             }
         }
     }
@@ -2931,8 +3168,15 @@ impl App {
                 self.after_edit();
             }
             IDM_COPY => {
-                self.copy_selection(main, false);
-                self.update_status();
+                // Ctrl+C arrives here via accelerator (before the
+                // list subclass): route to the checksum row when
+                // the results list has focus on its Checksum tab.
+                if self.results_tab == 0 && !self.res_list.is_null() && unsafe { GetFocus() } == self.res_list && self.checksum_row.is_some() {
+                    self.copy_checksum_row();
+                } else {
+                    self.copy_selection(main, false);
+                    self.update_status();
+                }
             }
             IDM_COPYAS0..=20119 => {
                 let fmts = [
@@ -2962,7 +3206,9 @@ impl App {
                 self.after_edit();
             }
             IDM_DELETE => {
-                if !self.delete_selection(main) {
+                if self.results_tab == 0 && !self.res_list.is_null() && unsafe { GetFocus() } == self.res_list && self.checksum_row.is_some() {
+                    self.delete_checksum_row();
+                } else if !self.delete_selection(main) {
                     self.delete_byte_fallback(main, true);
                 }
                 self.after_edit();
@@ -3060,11 +3306,15 @@ impl App {
                 self.layout_all(main);
                 self.invalidate_all();
             }
-            IDM_CHECKSUM_PANE | IDM_SEARCH_PANE | IDM_CHECKSUM_SHOW => {
+            IDM_CHECKSUM_SHOW => {
+                // Analysis > Checksums... opens the Generate dialog.
+                self.generate_checksums(main);
+            }
+            IDM_CHECKSUM_PANE | IDM_SEARCH_PANE => {
                 // View-menu entries toggle (clicking the already-visible
-                // pane hides it); Analysis > Checksums only shows.
+                // pane hides it).
                 let tab = if id == IDM_SEARCH_PANE { 1 } else { 0 };
-                if id != IDM_CHECKSUM_SHOW && self.show_results && self.results_tab == tab {
+                if self.show_results && self.results_tab == tab {
                     self.show_results = false;
                     self.layout_all(main);
                     self.invalidate_all();
@@ -3076,9 +3326,6 @@ impl App {
                     }
                     self.layout_all(main);
                     self.refresh_results_list();
-                    if self.results_tab == 0 && self.checksum_results.is_empty() && !self.checksum_calculating {
-                        self.spawn_checksums(main);
-                    }
                     if self.results_tab == 1 {
                         let lbl = format!("Search ({} hits)", self.search_results.len());
                         let buf = wide(&lbl);
@@ -3671,6 +3918,24 @@ fn main() {
             let r = GetMessageW(&mut msg, 0 as HWND, 0, 0);
             if r == 0 || r == -1 {
                 break;
+            }
+            // Ctrl+C with the results list focused is eaten by
+            // TranslateAcceleratorW below and its WM_COMMAND never
+            // reaches handle_command_id, so intercept it here first
+            // (Ctrl tracked from the keydown/keyup message sequence).
+            {
+                static CTRL_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if msg.message == WM_KEYDOWN && msg.wParam == VK_CONTROL as usize {
+                    CTRL_DOWN.store(true, std::sync::atomic::Ordering::Relaxed);
+                } else if msg.message == WM_KEYUP && msg.wParam == VK_CONTROL as usize {
+                    CTRL_DOWN.store(false, std::sync::atomic::Ordering::Relaxed);
+                } else if msg.message == WM_KEYDOWN && msg.wParam == 0x43 && CTRL_DOWN.load(std::sync::atomic::Ordering::Relaxed) {
+                    let app = &mut *app_ptr;
+                    if app.results_tab == 0 && app.checksum_row.is_some() && (msg.hwnd == app.res_list || GetFocus() == app.res_list) {
+                        app.copy_checksum_row();
+                        continue;
+                    }
+                }
             }
             if !accel.is_null() && TranslateAcceleratorW(hwnd, accel, &mut msg) != 0 {
                 continue;

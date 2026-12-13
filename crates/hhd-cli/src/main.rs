@@ -23,6 +23,8 @@ fn algo_by_name(name: &str) -> Option<ChecksumAlgo> {
         "crc16ccittfalse" => ChecksumAlgo::Crc16CcittFalse,
         "crc32" => ChecksumAlgo::Crc32,
         "crc32c" => ChecksumAlgo::Crc32c,
+        "md2" => ChecksumAlgo::Md2,
+        "md4" => ChecksumAlgo::Md4,
         "md5" => ChecksumAlgo::Md5,
         "sha1" => ChecksumAlgo::Sha1,
         "sha256" => ChecksumAlgo::Sha256,

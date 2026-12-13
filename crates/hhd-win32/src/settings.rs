@@ -106,6 +106,18 @@ pub struct Settings {
     pub export_src_chars_mode: bool,
     pub export_src_chars: usize,
     pub export_src_bytes: usize,
+    // Generate-checksums dialog state (HxD stores the custom CRC
+    // settings in its config file; last algorithm likewise kept).
+    pub checksum_algo: i32, // index into the 17-entry dialog list, -1 = none yet
+    pub checksum_result_bits: u32,
+    pub checksum_addend_bits: u32,
+    pub checksum_big_endian: bool,
+    pub checksum_crc_width: u32,
+    pub checksum_crc_poly: u32,
+    pub checksum_crc_init: u32,
+    pub checksum_crc_refin: bool,
+    pub checksum_crc_refout: bool,
+    pub checksum_crc_xorout: u32,
 }
 
 impl Default for Settings {
@@ -187,6 +199,16 @@ impl Default for Settings {
             export_src_chars_mode: true,
             export_src_chars: 80,
             export_src_bytes: 16,
+            checksum_algo: -1,
+            checksum_result_bits: 64,
+            checksum_addend_bits: 8,
+            checksum_big_endian: true,
+            checksum_crc_width: 32,
+            checksum_crc_poly: 0,
+            checksum_crc_init: 0,
+            checksum_crc_refin: false,
+            checksum_crc_refout: false,
+            checksum_crc_xorout: 0,
         }
     }
 }
@@ -405,6 +427,16 @@ pub fn save_settings_to(path: &Path, s: &Settings) -> std::io::Result<()> {
         "export_src_chars_mode": s.export_src_chars_mode,
         "export_src_chars_per_line": s.export_src_chars,
         "export_src_bytes_per_line": s.export_src_bytes,
+        "checksum_algo": s.checksum_algo,
+        "checksum_result_bits": s.checksum_result_bits,
+        "checksum_addend_bits": s.checksum_addend_bits,
+        "checksum_big_endian": s.checksum_big_endian,
+        "checksum_crc_width": s.checksum_crc_width,
+        "checksum_crc_poly": s.checksum_crc_poly,
+        "checksum_crc_init": s.checksum_crc_init,
+        "checksum_crc_refin": s.checksum_crc_refin,
+        "checksum_crc_refout": s.checksum_crc_refout,
+        "checksum_crc_xorout": s.checksum_crc_xorout,
     });
     let body = serde_json::to_string_pretty(&v).unwrap_or_default();
     std::fs::write(path, format!("// HHD settings (JSONC: comments and trailing commas are OK)\n{body}\n"))
@@ -540,6 +572,27 @@ fn settings_from_json(v: &serde_json::Value) -> Settings {
     usize_key("export_srecord_bytes_per_line", &mut s.export_srecord_bpl, 1, 250);
     usize_key("export_src_chars_per_line", &mut s.export_src_chars, 1, 100_000);
     usize_key("export_src_bytes_per_line", &mut s.export_src_bytes, 1, 4096);
+    if let Some(n) = get("checksum_algo").and_then(|x| x.as_i64()) {
+        if (-1..=16).contains(&n) { s.checksum_algo = n as i32; }
+    }
+    if let Some(n) = get("checksum_result_bits").and_then(|x| x.as_u64()) {
+        if [8, 16, 32, 64].contains(&n) { s.checksum_result_bits = n as u32; }
+    }
+    if let Some(n) = get("checksum_addend_bits").and_then(|x| x.as_u64()) {
+        if [8, 16, 32, 64].contains(&n) { s.checksum_addend_bits = n as u32; }
+    }
+    bool_key("checksum_big_endian", &mut s.checksum_big_endian);
+    if let Some(n) = get("checksum_crc_width").and_then(|x| x.as_u64()) {
+        if [8, 16, 24, 32].contains(&n) { s.checksum_crc_width = n as u32; }
+    }
+    // CRC values are clamped to the configured width (HxD clamps the
+    // hex length when the bitwidth changes).
+    let crc_mask: u32 = if s.checksum_crc_width >= 32 { u32::MAX } else { (1u32 << s.checksum_crc_width) - 1 };
+    if let Some(n) = get("checksum_crc_poly").and_then(|x| x.as_u64()) { s.checksum_crc_poly = (n as u32) & crc_mask; }
+    if let Some(n) = get("checksum_crc_init").and_then(|x| x.as_u64()) { s.checksum_crc_init = (n as u32) & crc_mask; }
+    if let Some(n) = get("checksum_crc_xorout").and_then(|x| x.as_u64()) { s.checksum_crc_xorout = (n as u32) & crc_mask; }
+    bool_key("checksum_crc_refin", &mut s.checksum_crc_refin);
+    bool_key("checksum_crc_refout", &mut s.checksum_crc_refout);
     s
 }
 
@@ -573,6 +626,16 @@ mod tests {
         s.window_w = 1800;
         s.window_h = 1000;
         s.window_maximized = true;
+        s.checksum_algo = 9;
+        s.checksum_result_bits = 32;
+        s.checksum_addend_bits = 16;
+        s.checksum_big_endian = false;
+        s.checksum_crc_width = 24;
+        s.checksum_crc_poly = 0x864CFB;
+        s.checksum_crc_init = 0xB704CE;
+        s.checksum_crc_refin = true;
+        s.checksum_crc_refout = false;
+        s.checksum_crc_xorout = 0x123456;
         save_settings_to(&path, &s).unwrap();
         assert_eq!(load_settings(&path), s);
         let _ = std::fs::remove_file(&path);
