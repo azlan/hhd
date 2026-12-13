@@ -48,7 +48,20 @@ pub unsafe extern "system" fn hex_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: i
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         let app = &mut *app_ptr;
-        match msg {
+        // Compare dual-pane: this window may be bound to a fixed tab
+        // via GWLP_USERDATA (index+1). Make it active for this message;
+        // PAINT restores the previous active tab afterwards so passive
+        // repaints (blink timer) don't disturb status/tab state.
+        let pane_tab = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as i64 - 1;
+        let prev_active = app.active;
+        if pane_tab >= 0 && (pane_tab as usize) < app.tabs.len() {
+            app.active = pane_tab as usize;
+            let mut rc = std::mem::zeroed::<RECT>();
+            GetClientRect(hwnd, &mut rc);
+            app.hex_client_w = rc.right;
+            app.hex_client_h = rc.bottom;
+        }
+        let result = match msg {
             WM_ERASEBKGND => 1,
             WM_PAINT => {
                 let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
@@ -324,7 +337,11 @@ pub unsafe extern "system" fn hex_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: i
                 0
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
+        };
+        if msg == WM_PAINT {
+            app.active = prev_active;
         }
+        result
     }
 }
 

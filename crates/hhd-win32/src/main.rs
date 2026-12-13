@@ -137,6 +137,7 @@ pub const IDC_TB_INSP: i32 = 3009;
 pub const IDC_ADAPT: i32 = 3010;
 
 pub const IDC_HEX: i32 = 4001;
+pub const IDC_HEX2: i32 = 4043;
 pub const IDC_SPLITTER: i32 = 4003;
 pub const IDC_TABS: i32 = 4004;
 pub const IDC_BPR_COMBO: i32 = 4040;
@@ -248,6 +249,7 @@ pub struct App {
     // window handles
     pub main_hwnd: HWND,
     pub hex_hwnd: HWND,
+    pub hex2_hwnd: HWND,
     pub insp_hwnd: HWND,
     pub splitter_hwnd: HWND,
     pub tabs_hwnd: HWND,
@@ -281,6 +283,8 @@ pub struct App {
     pub ui_font_bold: HFONT,
     pub hex_client_w: i32,
     pub hex_client_h: i32,
+    pub cmp_w_a: i32,
+    pub cmp_w_b: i32,
 
     // layout (logical units)
     pub inspector_w: i32,
@@ -434,6 +438,7 @@ impl App {
             insert_count_text: String::new(),
             main_hwnd: 0 as HWND,
             hex_hwnd: 0 as HWND,
+            hex2_hwnd: 0 as HWND,
             insp_hwnd: 0 as HWND,
             splitter_hwnd: 0 as HWND,
             tabs_hwnd: 0 as HWND,
@@ -465,6 +470,8 @@ impl App {
             ui_font_bold: 0 as HFONT,
             hex_client_w: 0,
             hex_client_h: 0,
+            cmp_w_a: 0,
+            cmp_w_b: 0,
             inspector_w: saved.inspector_w,
             results_h: saved.results_h,
             window_x: saved.window_x,
@@ -843,6 +850,9 @@ impl App {
         if !self.hex_hwnd.is_null() {
             unsafe { InvalidateRect(self.hex_hwnd, std::ptr::null(), 0) };
         }
+        if self.compare.is_some() && !self.hex2_hwnd.is_null() {
+            unsafe { InvalidateRect(self.hex2_hwnd, std::ptr::null(), 0) };
+        }
     }
     pub fn invalidate_inspector(&self) {
         if !self.insp_hwnd.is_null() {
@@ -1041,11 +1051,17 @@ impl App {
     }
 
     pub fn update_hex_scrollbar(&self) {
-        if self.hex_hwnd.is_null() {
+        // Scrollbar belongs to the pane showing the active tab.
+        let (hwnd, cw) = match &self.compare {
+            Some(cmp) if self.active == cmp.b && !self.hex2_hwnd.is_null() => (self.hex2_hwnd, self.cmp_w_b),
+            Some(_) => (self.hex_hwnd, self.cmp_w_a),
+            None => (self.hex_hwnd, self.hex_client_w),
+        };
+        if hwnd.is_null() {
             return;
         }
         let Some(tab) = self.active_tab() else { return };
-        let bpr = self.effective_bpr(self.hex_client_w).max(1);
+        let bpr = self.effective_bpr(cw).max(1);
         let total = editor::total_rows(tab.doc.len(), bpr);
         let vis = tab.visible_rows.max(1);
         unsafe {
@@ -1058,7 +1074,7 @@ impl App {
                 nPos: tab.scroll_row.min(i32::MAX as u64) as i32,
                 nTrackPos: 0,
             };
-            SetScrollInfo(self.hex_hwnd, SB_VERT, &info, 1);
+            SetScrollInfo(hwnd, SB_VERT, &info, 1);
             let _ = &mut info;
         }
     }
@@ -1546,7 +1562,38 @@ impl App {
                 }
             };
             mv(self.tabs_hwnd, 0, toolbar_h, w, tab_h);
-            mv(self.hex_hwnd, 0, middle_y, hex_w, middle_h);
+            if let Some((ca, cb, cvert)) = self.compare.as_ref().map(|c| (c.a, c.b, c.vertical)) {
+                // Dual-pane comparison: main hex window shows tab a,
+                // second hex window shows tab b (bound via GWLP_USERDATA).
+                let (ax, ay, aw, ah, bx, by, bw, bh) = if cvert {
+                    let hw = hex_w / 2;
+                    (0, middle_y, hw, middle_h, hw, middle_y, hex_w - hw, middle_h)
+                } else {
+                    let hh = middle_h / 2;
+                    (0, middle_y, hex_w, hh, 0, middle_y + hh, hex_w, middle_h - hh)
+                };
+                mv(self.hex_hwnd, ax, ay, aw, ah);
+                if !self.hex2_hwnd.is_null() {
+                    ShowWindow(self.hex2_hwnd, SW_SHOW);
+                    mv(self.hex2_hwnd, bx, by, bw, bh);
+                    SetWindowLongPtrW(self.hex2_hwnd, GWLP_USERDATA, (cb + 1) as isize);
+                }
+                SetWindowLongPtrW(self.hex_hwnd, GWLP_USERDATA, (ca + 1) as isize);
+                self.cmp_w_a = aw;
+                self.cmp_w_b = bw;
+                self.hex_client_w = aw;
+                self.hex_client_h = ah;
+            } else {
+                mv(self.hex_hwnd, 0, middle_y, hex_w, middle_h);
+                if !self.hex2_hwnd.is_null() {
+                    ShowWindow(self.hex2_hwnd, SW_HIDE);
+                }
+                SetWindowLongPtrW(self.hex_hwnd, GWLP_USERDATA, 0);
+                self.cmp_w_a = 0;
+                self.cmp_w_b = 0;
+                self.hex_client_w = hex_w;
+                self.hex_client_h = middle_h;
+            }
             if self.show_inspector {
                 mv(self.splitter_hwnd, hex_w, middle_y, split_w, middle_h);
                 mv(self.insp_hwnd, hex_w + split_w, middle_y, insp_w_px, middle_h);
@@ -1554,8 +1601,6 @@ impl App {
                 mv(self.splitter_hwnd, hex_w, middle_y, 0, 0);
                 mv(self.insp_hwnd, hex_w, middle_y, 0, 0);
             }
-            self.hex_client_w = hex_w;
-            self.hex_client_h = middle_h;
 
             // toolbar row: buttons then combos (HxD order)
             let btn_w = s(30);
@@ -1814,6 +1859,9 @@ fn build_children(app: &mut App, parent: HWND) {
         app.tabs_hwnd = create_child(parent, "SysTabControl32", "", WS_TABSTOP, 0, s(32), s(600), s(23), IDC_TABS, 0, uif);
         // hex view
         app.hex_hwnd = create_child(parent, "HHDHexView", "", WS_VSCROLL | WS_TABSTOP, 0, s(60), s(600), s(300), IDC_HEX, WS_EX_CLIENTEDGE, app.hex_font);
+        // Second hex view, shown only for dual-pane data comparison
+        // (bound to the partner tab via GWLP_USERDATA, see hex_wndproc).
+        app.hex2_hwnd = create_child(parent, "HHDHexView", "", WS_VSCROLL | WS_TABSTOP, 0, s(60), s(300), s(300), IDC_HEX2, WS_EX_CLIENTEDGE, app.hex_font);
         // splitter
         app.splitter_hwnd = create_child(parent, "HHDSplitter", "", WS_TABSTOP, s(600), s(60), s(6), s(300), IDC_SPLITTER, 0, uif);
         // inspector pane + children
@@ -3345,6 +3393,7 @@ impl App {
             IDM_END_COMPARE => {
                 self.compare = None;
                 self.status_message = String::new();
+                self.layout_all(main);
                 self.update_status();
                 self.invalidate_hex();
             }

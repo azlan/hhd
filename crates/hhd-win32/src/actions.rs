@@ -441,6 +441,8 @@ impl App {
             self.active = self.tabs.len() - 1;
         }
         self.purge_checksum_docs();
+        // Compare panes (if any) must rebind/hide after index shifts.
+        self.layout_all(self.main_hwnd);
     }
 
     pub fn close_all(&mut self, parent: HWND) -> bool {
@@ -455,6 +457,7 @@ impl App {
         self.new_tab(HexDocument::new_empty(), None);
         self.compare = None;
         self.purge_checksum_docs();
+        self.layout_all(parent);
         self.refresh_tabs();
         true
     }
@@ -1887,8 +1890,18 @@ impl App {
             return;
         };
         let diffs = compute_diffs(self, a, b);
+        let first = diffs.first().copied();
         self.compare = Some(crate::CompareState { a, b, vertical, diffs, idx: 0 });
         self.active = a;
+        self.layout_all(parent);
+        if let Some(off) = first {
+            for (idx, w) in [(a, self.cmp_w_a), (b, self.cmp_w_b)] {
+                let bpr = self.effective_bpr(w).max(1);
+                if let Some(t) = self.tabs.get_mut(idx) {
+                    t.move_to(off, bpr, false);
+                }
+            }
+        }
         if let Some(cmp) = &self.compare {
             self.status_message = format!("Data comparison: {} differing byte(s) (F6 next, Shift+F6 previous)", cmp.diffs.len());
         }
@@ -1914,9 +1927,12 @@ impl App {
         let off = cmp.diffs[cmp.idx];
         let idx_now = cmp.idx;
         let total = cmp.diffs.len();
-        let bpr = self.effective_bpr_pub();
-        if let Some(tab) = self.active_tab_mut() {
-            tab.move_to(off, bpr, false);
+        let (ca, cb) = (cmp.a, cmp.b);
+        for (idx, w) in [(ca, self.cmp_w_a), (cb, self.cmp_w_b)] {
+            let bpr = self.effective_bpr(w).max(1);
+            if let Some(t) = self.tabs.get_mut(idx) {
+                t.move_to(off, bpr, false);
+            }
         }
         self.status_message = format!("Diff at 0x{off:X} ({}/{total})", idx_now + 1);
         self.update_status();
