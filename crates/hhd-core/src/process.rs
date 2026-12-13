@@ -49,6 +49,10 @@ impl ProcessSource {
         self.pid
     }
 
+    pub fn exe_name(&self) -> &str {
+        &self.name
+    }
+
     pub fn regions(&self) -> &[ProcessRegion] {
         &self.regions
     }
@@ -381,7 +385,7 @@ mod imp {
 mod imp {
     use super::*;
     use std::fs::OpenOptions;
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::{Seek, SeekFrom};
     use std::os::unix::fs::FileExt;
 
     const PTRACE_ATTACH: u32 = 16;
@@ -438,11 +442,15 @@ mod imp {
         let regions = read_regions(pid)?;
         let ipid = pid as i32;
         let mut attached = false;
-        unsafe {
-            if ptrace(PTRACE_ATTACH, ipid, std::ptr::null_mut(), std::ptr::null_mut()) == 0 {
-                attached = true;
-                let mut status: i32 = 0;
-                waitpid(ipid, &mut status, 0);
+        // Self-attach deadlocks waitpid and breaks the mem open; own
+        // memory opens directly.
+        if pid != std::process::id() {
+            unsafe {
+                if ptrace(PTRACE_ATTACH, ipid, std::ptr::null_mut(), std::ptr::null_mut()) == 0 {
+                    attached = true;
+                    let mut status: i32 = 0;
+                    waitpid(ipid, &mut status, 0);
+                }
             }
         }
         let mem = OpenOptions::new()
@@ -477,7 +485,7 @@ mod imp {
         };
         let mut done = 0usize;
         while done < buf.len() {
-            match f.read_at(addr + done as u64, &mut buf[done..]) {
+            match f.read_at(&mut buf[done..], addr + done as u64) {
                 Ok(0) => break,
                 Ok(n) => done += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,

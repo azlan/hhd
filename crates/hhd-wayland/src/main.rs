@@ -1039,9 +1039,13 @@ impl Editor {
     }
 
     fn title(&self) -> String {
-        let mut t = match self.doc.path().and_then(|p| p.file_name()) {
-            Some(n) => n.to_string_lossy().into_owned(),
-            None => "Untitled".to_string(),
+        let mut t = if let Some((pid, name)) = self.doc.ram_info() {
+            format!("{name} ({pid})")
+        } else {
+            match self.doc.path().and_then(|p| p.file_name()) {
+                Some(n) => n.to_string_lossy().into_owned(),
+                None => "Untitled".to_string(),
+            }
         };
         if self.readonly {
             t.push_str(" (read-only)");
@@ -1823,6 +1827,7 @@ enum PendingOp {
 enum ConfirmKind {
     SizeChange(PendingOp),
     CloseTab(usize),
+    RamSave { close_idx: Option<usize> },
     Quit,
     CloseAll,
     PromptReplace {
@@ -2124,6 +2129,12 @@ enum Dialog {
         compare: bool,
         compare_text: String,
     },
+    RamOpen {
+        processes: Vec<(u32, String)>,
+        selected: usize,
+        hide_unreadable: bool,
+        scroll: f64,
+    },
     CustomChecksum {
         result_bits: u32,
         addend_bits: u32,
@@ -2139,7 +2150,7 @@ enum Dialog {
     },
 }
 
-const DISK_RAM_TEXT: &str = "Disk and RAM editors are not part of this frontend (out of scope). File editing is fully supported.";
+const DISK_RAM_TEXT: &str = "The disk editor is not part of this frontend (out of scope). File and RAM editing are fully supported.";
 const TILE_TEXT: &str = "Tiling document windows is not supported by this frontend yet (tabs are used instead).";
 
 #[derive(Clone)]
@@ -2147,6 +2158,7 @@ enum Action {
     New,
     Open,
     OpenRecent(usize),
+    OpenRamPicker,
     CloseTab(usize),
     Save,
     SaveAs,
@@ -2428,6 +2440,7 @@ struct App {
     // inspector inline-edit buffers, keyed "{label}@{caret}"
     inspector_texts: HashMap<String, String>,
     inspector_last_caret: u64,
+    inspector_last_tab: u64,
     inspector_focus_id: Option<String>,
 }
 
@@ -2564,7 +2577,27 @@ impl App {
         }
     }
 
+    /// RAM save flow: HxD's direct-write warning (Yes/No), then the
+    /// ConfirmChoice handler flushes. `close_idx` continues a tab
+    /// close after a successful flush.
+    fn save_ram_flow(&mut self, close_idx: Option<usize>) {
+        let idx = close_idx.unwrap_or(self.active);
+        if !self.tabs[idx].doc.is_modified() {
+            return;
+        }
+        self.confirm_kind = Some(ConfirmKind::RamSave { close_idx });
+        self.dialog = Some(Dialog::Confirm {
+            message: "The data will be written directly without a backup and changes cannot be undone.\nSave anyway?".to_string(),
+            buttons: vec!["Yes".into(), "No".into()],
+            dont_ask: false,
+        });
+    }
+
     fn save_active(&mut self) {
+        if self.tabs[self.active].doc.is_ram() {
+            self.save_ram_flow(None);
+            return;
+        }
         // Canon: readonly (or untitled) tabs save via Save As.
         if self.tabs[self.active].doc.path().is_none() || self.tabs[self.active].readonly {
             self.save_active_as();
@@ -2578,6 +2611,11 @@ impl App {
     }
 
     fn save_active_as(&mut self) {
+        if self.tabs[self.active].doc.is_ram() {
+            self.status_msg = Some("Save As is not available for RAM documents".to_string());
+            self.dirty = true;
+            return;
+        }
         let title = self.editor().title();
         let Some(path) = rfd::FileDialog::new()
             .set_title("Save as")
@@ -4341,37 +4379,53 @@ impl App {
             Action::Info(text) => {
                 self.dialog = Some(Dialog::Info { text: text.to_string() });
             }
+            Action::OpenRamPicker => {
+                let processes = hhd_core::list_processes();
+                self.dialog = Some(Dialog::RamOpen {
+                    processes,
+                    selected: 0,
+                    hide_unreadable: true,
+                    scroll: 0.0,
+                });
+            }
             Action::BytesPerRowOpen => {
                 self.dialog = Some(Dialog::BytesPerRow {
                     input: self.settings.bytes_per_row.to_string(),
                 });
             }
             Action::Refresh => {
-                // F5 (HxD Refresh): reload from disk if unmodified,
-                // preserving the caret.
-                let path = self.editor().doc.path().map(|p| p.to_path_buf());
-                if self.editor().doc.is_modified() {
-                    self.status_msg = Some("Refresh skipped: unsaved changes".to_string());
-                } else if let Some(p) = path {
-                    match HexDocument::open_path(&p) {
-                        Ok(doc) => {
-                            let ed = &mut self.tabs[self.active];
-                            ed.caret = ed.caret.min(doc.len());
-                            ed.doc = doc;
-                            ed.anchor = None;
-                            ed.slot = 0;
-                            ed.scroll_row = 0;
-                            ed.ensure_visible();
-                            self.status_msg = Some("Refreshed".to_string());
-                        }
-                        Err(e) => {
-                            self.dialog = Some(Dialog::Error {
-                                text: format!("Refresh failed:\n{e}"),
-                            });
+                if self.editor().doc.is_ram() {
+                    // RAM F5: drop the page cache (edits stay buffered).
+                    self.tabs[self.active].doc.refresh_ram();
+                    self.status_msg = Some("Refreshed".to_string());
+                    self.dirty = true;
+                } else {
+                    // F5 (HxD Refresh): reload from disk if unmodified,
+                    // preserving the caret.
+                    let path = self.editor().doc.path().map(|p| p.to_path_buf());
+                    if self.editor().doc.is_modified() {
+                        self.status_msg = Some("Refresh skipped: unsaved changes".to_string());
+                    } else if let Some(p) = path {
+                        match HexDocument::open_path(&p) {
+                            Ok(doc) => {
+                                let ed = &mut self.tabs[self.active];
+                                ed.caret = ed.caret.min(doc.len());
+                                ed.doc = doc;
+                                ed.anchor = None;
+                                ed.slot = 0;
+                                ed.scroll_row = 0;
+                                ed.ensure_visible();
+                                self.status_msg = Some("Refreshed".to_string());
+                            }
+                            Err(e) => {
+                                self.dialog = Some(Dialog::Error {
+                                    text: format!("Refresh failed:\n{e}"),
+                                });
+                            }
                         }
                     }
+                    self.dirty = true;
                 }
-                self.dirty = true;
             }
             Action::ToggleInsertMode => {
                 let ed = &mut self.tabs[self.active];
@@ -4392,15 +4446,40 @@ impl App {
                     }
                     Some(ConfirmKind::CloseTab(i)) => match choice {
                         0 => {
-                            // Save, then close if save succeeded
-                            self.save_active();
-                            if !self.tabs[i].doc.is_modified() {
-                                self.close_tab_now(i);
+                            if self.tabs[i].doc.is_ram() {
+                                // RAM: direct-write warning first, then
+                                // flush + close (RamSave handler).
+                                self.save_ram_flow(Some(i));
+                            } else {
+                                // Save, then close if save succeeded
+                                self.save_active();
+                                if !self.tabs[i].doc.is_modified() {
+                                    self.close_tab_now(i);
+                                }
                             }
                         }
                         1 => self.close_tab_now(i),
                         _ => {}
                     },
+                    Some(ConfirmKind::RamSave { close_idx }) => {
+                        if choice == 0 {
+                            let idx = close_idx.unwrap_or(self.active);
+                            match self.tabs[idx].doc.flush_ram() {
+                                Ok(()) => {
+                                    self.status_msg = Some("Saved".to_string());
+                                    if close_idx.is_some() {
+                                        self.close_tab_now(idx);
+                                    }
+                                }
+                                Err(e) => {
+                                    self.dialog = Some(Dialog::Error {
+                                        text: format!("Cannot save:\n{e}"),
+                                    });
+                                }
+                            }
+                        }
+                        self.dirty = true;
+                    }
                     Some(ConfirmKind::Quit) => {
                         if choice == 0 {
                             self.running = false;
@@ -4800,6 +4879,7 @@ impl App {
             match sym {
                 s if s == KEY_q => self.actions.push(Action::Quit),
                 s if s == KEY_s && shift => self.actions.push(Action::SaveAs),
+                s if s == KEY_m && shift => self.actions.push(Action::OpenRamPicker),
                 s if s == KEY_s => self.actions.push(Action::Save),
                 s if s == KEY_o => self.actions.push(Action::Open),
                 s if s == KEY_n => self.actions.push(Action::New),
@@ -6143,7 +6223,7 @@ impl App {
             ["Analysis", "Checksums..."] => Some(Action::GenerateChecksums),
             ["Analysis", "Data comparison", "Compare two files..."] => Some(Action::CompareOpen),
             ["Analysis", "Data comparison", "End data comparison"] => Some(Action::EndCompare),
-            ["Tools", "Open main memory..."] => Some(Action::Info(DISK_RAM_TEXT)),
+            ["Tools", "Open main memory..."] => Some(Action::OpenRamPicker),
             ["Tools", "Open disk..."] => Some(Action::Info(DISK_RAM_TEXT)),
             ["Tools", "Open disk image..."] => Some(Action::Info(DISK_RAM_TEXT)),
             ["Tools", "File tools", "Concatenate..."] => Some(Action::ConcatOpen),
@@ -6966,6 +7046,10 @@ impl App {
                 *scroll = (*scroll + steps as f64).clamp(0.0, 10.0);
                 self.dirty = true;
             }
+            Some(Dialog::RamOpen { scroll, .. }) => {
+                *scroll = (*scroll + steps as f64).clamp(0.0, 1_000_000.0);
+                self.dirty = true;
+            }
             _ => {}
         }
     }
@@ -7277,9 +7361,10 @@ impl App {
         let caret = ed.caret.min(ed.len());
         let doc_len = ed.len();
         // Edit buffers reseed when the caret moves (Windows build).
-        if caret != self.inspector_last_caret {
+        if caret != self.inspector_last_caret || ed.id != self.inspector_last_tab {
             self.inspector_texts.clear();
             self.inspector_last_caret = caret;
+            self.inspector_last_tab = ed.id;
         }
         let rows = apply_inspector_prefs(
             inspect(&ed.doc, caret, self.inspector.endian, self.inspector.hex_basis),
@@ -8657,6 +8742,115 @@ impl App {
                 }
                 if ui.take_key(ui::keys::ESCAPE) {
                     close = true;
+                }
+            }
+            Dialog::RamOpen { processes, selected, hide_unreadable, scroll } => {
+                const KEY_DOWN: u32 = 0xff54;
+                const KEY_UP: u32 = 0xff52;
+                const KEY_HOME: u32 = 0xff50;
+                const KEY_END: u32 = 0xff57;
+                const KEY_PRIOR: u32 = 0xff55;
+                const KEY_NEXT: u32 = 0xff56;
+                if ui.st.focus.is_none() {
+                    ui.st.focus = Some("ram_list".to_string());
+                }
+                let (content, x_clicked) = ui.dialog(win, "Open main memory", 380.0, 340.0);
+                close = x_clicked;
+                let total = processes.len();
+                let mut y = content.y;
+                ui.text(content.x, y + 3.0, "Process name (Process ID)", FontKind::Sans, 13.0, ui.st.palette.text);
+                y += 24.0;
+                let list_rect = Rect::new(content.x, y, content.w, 200.0);
+                ui.fill_rrect(list_rect, 4.0, ui.st.palette.surface);
+                ui.stroke_rrect(list_rect, 4.0, ui.st.palette.border, 1.0);
+                let row_h = 24.0;
+                let vis = (list_rect.h / row_h).floor().max(1.0) as usize;
+                if total > 0 {
+                    if *selected >= total {
+                        *selected = total - 1;
+                    }
+                    let cur = *selected;
+                    let mut n = cur;
+                    if ui.take_key(KEY_DOWN) { n = (cur + 1).min(total - 1); }
+                    if ui.take_key(KEY_UP) { n = cur.saturating_sub(1); }
+                    if ui.take_key(KEY_HOME) { n = 0; }
+                    if ui.take_key(KEY_END) { n = total - 1; }
+                    if ui.take_key(KEY_NEXT) { n = (cur + vis).min(total - 1); }
+                    if ui.take_key(KEY_PRIOR) { n = cur.saturating_sub(vis); }
+                    if n != cur {
+                        *selected = n;
+                    }
+                }
+                let max_first = total.saturating_sub(vis);
+                *scroll = scroll.clamp(0.0, max_first as f64);
+                if total > 0 {
+                    let s = *selected;
+                    let first = *scroll as usize;
+                    if s < first {
+                        *scroll = s as f64;
+                    } else if s >= first + vis {
+                        *scroll = (s + 1 - vis) as f64;
+                    }
+                }
+                let first = *scroll as usize;
+                for vi in 0..vis {
+                    let i = first + vi;
+                    if i >= total {
+                        break;
+                    }
+                    let r = Rect::new(list_rect.x + 2.0, list_rect.y + 2.0 + vi as f64 * row_h, list_rect.w - 4.0, row_h - 2.0);
+                    let is_sel = i == *selected;
+                    if is_sel {
+                        ui.fill_rrect(r, 3.0, ui.st.palette.sel_bg);
+                    }
+                    let fg = if is_sel { ui.st.palette.on_accent } else { ui.st.palette.text };
+                    let (pid, name) = &processes[i];
+                    ui.text(r.x + 6.0, ui.line_top(r, 13.0), &format!("{name} ({pid})"), FontKind::Sans, 13.0, fg);
+                    if ui.clickable(&format!("ram_row_{i}"), r) {
+                        *selected = i;
+                        ui.st.focus = Some("ram_list".to_string());
+                        self.dirty = true;
+                    }
+                }
+                if total > vis {
+                    let th = (list_rect.h * vis as f64 / total as f64).max(12.0);
+                    let ty = list_rect.y + (list_rect.h - th) * (*scroll / max_first.max(1) as f64);
+                    ui.fill_rrect(Rect::new(list_rect.right() - 8.0, ty, 5.0, th), 2.0, ui.st.palette.border);
+                }
+                let mut y = list_rect.bottom() + 12.0;
+                ui.checkbox("ram_hide", Rect::new(content.x, y, 300.0, 22.0), "Hide unreadable memory regions", hide_unreadable);
+                y += 30.0;
+                let _ = y;
+                let by = content.bottom() - 34.0;
+                let bx = content.right() - 160.0;
+                let mut open_now = false;
+                if ui.button("dlg_ok", Rect::new(bx, by, 70.0, 26.0), "OK", total > 0) {
+                    open_now = true;
+                }
+                if ui.button("dlg_cancel", Rect::new(bx + 78.0, by, 70.0, 26.0), "Cancel", true) {
+                    close = true;
+                }
+                if total > 0 && ui.take_key(ui::keys::RETURN) {
+                    open_now = true;
+                }
+                if ui.take_key(ui::keys::ESCAPE) {
+                    close = true;
+                }
+                if open_now && total > 0 {
+                    let (pid, name) = processes[*selected].clone();
+                    match HexDocument::open_ram(pid, name) {
+                        Ok(doc) => {
+                            self.tabs.push(Editor::new(doc));
+                            self.active = self.tabs.len() - 1;
+                        }
+                        Err(e) => {
+                            self.dialog = Some(Dialog::Error {
+                                text: format!("Cannot open process memory:\n{e}"),
+                            });
+                        }
+                    }
+                    close = true;
+                    self.dirty = true;
                 }
             }
             Dialog::GenerateChecksums { sel, scroll, scope_selected, compare, compare_text } => {
@@ -10207,6 +10401,7 @@ fn main() {
         ctx_menu: None,
         inspector_texts: HashMap::new(),
         inspector_last_caret: u64::MAX,
+        inspector_last_tab: 0,
         inspector_focus_id: None,
     };
     state.qh_stored = Some(qh.clone());
