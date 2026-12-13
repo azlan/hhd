@@ -136,6 +136,36 @@ pub struct Builder {
 /// (HxD filters its number fields the same way; paste is
 /// unaffected and still validated on OK). `data` packs the
 /// hex/dec/oct radio ids (one byte each).
+/// WM_MOUSEWHEEL for LISTBOXes: scroll 10 rows per notch (the stock
+/// control follows the system lines-per-notch, painfully slow over
+/// the ~200-entry process list) via LB_SETTOPINDEX.
+unsafe extern "system" fn listbox_wheel_subclass_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize, _id: usize, _data: usize) -> LRESULT {
+    const WM_MOUSEWHEEL: u32 = 0x020A;
+    const LB_GETCOUNT: u32 = 0x018B;
+    const LB_GETTOPINDEX: u32 = 0x018E;
+    const LB_SETTOPINDEX: u32 = 0x0197;
+    const LB_GETITEMHEIGHT: u32 = 0x01A1;
+    unsafe {
+        if msg == WM_MOUSEWHEEL {
+            let delta = ((wp >> 16) as i16) as i32;
+            let lines = (delta / 120) * 10;
+            if lines != 0 {
+                let count = (SendMessageW(hwnd, LB_GETCOUNT, 0, 0) as i32).max(0);
+                let top = (SendMessageW(hwnd, LB_GETTOPINDEX, 0, 0) as i32).max(0);
+                let item_h = (SendMessageW(hwnd, LB_GETITEMHEIGHT, 0, 0) as i32).max(1);
+                let mut rc = std::mem::zeroed::<RECT>();
+                GetClientRect(hwnd, &mut rc);
+                let vis = ((rc.bottom - rc.top).max(item_h) / item_h).max(1);
+                let max_top = (count - vis).max(0);
+                let new_top = (top - lines).clamp(0, max_top);
+                SendMessageW(hwnd, LB_SETTOPINDEX, new_top as usize, 0);
+                return 0;
+            }
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
+
 unsafe extern "system" fn numeric_edit_subclass_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize, _id: usize, data: usize) -> LRESULT {
     unsafe {
         if msg == WM_CHAR {
@@ -288,7 +318,13 @@ impl Builder {
         hwnd
     }
     pub fn listbox(&self, id: i32, x: i32, y: i32, w: i32, h: i32) -> HWND {
-        self.create("LISTBOX", "", WS_TABSTOP | LBS_NOTIFY as u32 | LBS_HASSTRINGS as u32, x, y, w, h, id)
+        let hwnd = self.create("LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32 | LBS_HASSTRINGS as u32, x, y, w, h, id);
+        if !hwnd.is_null() {
+            unsafe {
+                SetWindowSubclass(hwnd, listbox_wheel_subclass_proc as *const () as isize, 1, 0);
+            }
+        }
+        hwnd
     }
     pub fn tab_control(&self, id: i32, labels: &[&str], x: i32, y: i32, w: i32, h: i32) -> HWND {
         let hwnd = self.create("SysTabControl32", "", WS_TABSTOP, x, y, w, h, id);

@@ -2134,6 +2134,7 @@ enum Dialog {
         selected: usize,
         hide_unreadable: bool,
         scroll: f64,
+        prefix: String,
     },
     CustomChecksum {
         result_bits: u32,
@@ -4386,6 +4387,7 @@ impl App {
                     selected: 0,
                     hide_unreadable: true,
                     scroll: 0.0,
+                    prefix: String::new(),
                 });
             }
             Action::BytesPerRowOpen => {
@@ -7046,8 +7048,9 @@ impl App {
                 *scroll = (*scroll + steps as f64).clamp(0.0, 10.0);
                 self.dirty = true;
             }
-            Some(Dialog::RamOpen { scroll, .. }) => {
-                *scroll = (*scroll + steps as f64).clamp(0.0, 1_000_000.0);
+            Some(Dialog::RamOpen { scroll, prefix, .. }) => {
+                *scroll = (*scroll + steps as f64 * 3.0).clamp(0.0, 1_000_000.0);
+                prefix.clear();
                 self.dirty = true;
             }
             _ => {}
@@ -8744,7 +8747,7 @@ impl App {
                     close = true;
                 }
             }
-            Dialog::RamOpen { processes, selected, hide_unreadable, scroll } => {
+            Dialog::RamOpen { processes, selected, hide_unreadable, scroll, prefix } => {
                 const KEY_DOWN: u32 = 0xff54;
                 const KEY_UP: u32 = 0xff52;
                 const KEY_HOME: u32 = 0xff50;
@@ -8765,6 +8768,7 @@ impl App {
                 ui.stroke_rrect(list_rect, 4.0, ui.st.palette.border, 1.0);
                 let row_h = 24.0;
                 let vis = (list_rect.h / row_h).floor().max(1.0) as usize;
+                let mut changed = false;
                 if total > 0 {
                     if *selected >= total {
                         *selected = total - 1;
@@ -8779,17 +8783,73 @@ impl App {
                     if ui.take_key(KEY_PRIOR) { n = cur.saturating_sub(vis); }
                     if n != cur {
                         *selected = n;
+                        changed = true;
+                        prefix.clear();
+                    }
+                }
+                // Type-ahead: printable keys jump to the next
+                // process whose name starts with the typed prefix.
+                {
+                    let mut typed = String::new();
+                    let mut i = 0;
+                    while i < ui.st.keys.len() {
+                        let k = &ui.st.keys[i];
+                        if !k.ctrl
+                            && !k.utf8.is_empty()
+                            && k.utf8.chars().all(|c| !c.is_control())
+                        {
+                            typed.push_str(&k.utf8);
+                            ui.st.keys.remove(i);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if !typed.is_empty() && total > 0 {
+                        prefix.push_str(&typed.to_lowercase());
+                        let find = |p: &str| -> Option<usize> {
+                            (0..total)
+                                .map(|j| (*selected + 1 + j) % total)
+                                .find(|&j| processes[j].1.to_lowercase().starts_with(p))
+                        };
+                        if let Some(idx) = find(prefix) {
+                            *selected = idx;
+                            changed = true;
+                        } else if prefix.chars().count() > 1 {
+                            let last = prefix.chars().last().unwrap().to_string();
+                            if let Some(idx) = find(&last) {
+                                *selected = idx;
+                                changed = true;
+                                *prefix = last;
+                            }
+                        }
                     }
                 }
                 let max_first = total.saturating_sub(vis);
                 *scroll = scroll.clamp(0.0, max_first as f64);
-                if total > 0 {
-                    let s = *selected;
-                    let first = *scroll as usize;
-                    if s < first {
-                        *scroll = s as f64;
-                    } else if s >= first + vis {
-                        *scroll = (s + 1 - vis) as f64;
+                // Scrollbar track/thumb drag (jump-to-click, like the
+                // editor scrollbar). Claimed before the rows below so
+                // a drag doesn't also select rows on release.
+                let mut sb_dragging = false;
+                if total > vis {
+                    let sb_rect = Rect::new(list_rect.right() - 12.0, list_rect.y, 12.0, list_rect.h);
+                    // Jump on the press itself: with press+release
+                    // batched into one frame, h_splitter clears its
+                    // active state and returns None without applying.
+                    if let Some((px, py)) = ui.st.press {
+                        if sb_rect.contains(px, py) {
+                            let ratio = ((py - sb_rect.y) / sb_rect.h.max(1.0)).clamp(0.0, 1.0);
+                            *scroll = (ratio * total as f64).min(max_first as f64);
+                            ui.st.press_claimed = true;
+                            ui.st.active = Some("ram_sb".to_string());
+                            sb_dragging = true;
+                            self.dirty = true;
+                        }
+                    }
+                    if let Some(py) = ui.h_splitter("ram_sb", sb_rect) {
+                        sb_dragging = true;
+                        let ratio = ((py - sb_rect.y) / sb_rect.h.max(1.0)).clamp(0.0, 1.0);
+                        *scroll = (ratio * total as f64).min(max_first as f64);
+                        self.dirty = true;
                     }
                 }
                 let first = *scroll as usize;
@@ -8806,8 +8866,10 @@ impl App {
                     let fg = if is_sel { ui.st.palette.on_accent } else { ui.st.palette.text };
                     let (pid, name) = &processes[i];
                     ui.text(r.x + 6.0, ui.line_top(r, 13.0), &format!("{name} ({pid})"), FontKind::Sans, 13.0, fg);
-                    if ui.clickable(&format!("ram_row_{i}"), r) {
+                    if !sb_dragging && ui.clickable(&format!("ram_row_{i}"), r) {
                         *selected = i;
+                        changed = true;
+                        prefix.clear();
                         ui.st.focus = Some("ram_list".to_string());
                         self.dirty = true;
                     }
@@ -8816,6 +8878,19 @@ impl App {
                     let th = (list_rect.h * vis as f64 / total as f64).max(12.0);
                     let ty = list_rect.y + (list_rect.h - th) * (*scroll / max_first.max(1) as f64);
                     ui.fill_rrect(Rect::new(list_rect.right() - 8.0, ty, 5.0, th), 2.0, ui.st.palette.border);
+                }
+                // Keep a changed selection visible (wheel/drag scroll
+                // deliberately does not move the selection).
+                if changed && total > 0 {
+                    let s = *selected;
+                    let first = *scroll as usize;
+                    if s < first {
+                        *scroll = s as f64;
+                    } else if s >= first + vis {
+                        *scroll = (s + 1 - vis) as f64;
+                    }
+                    *scroll = scroll.clamp(0.0, max_first as f64);
+                    self.dirty = true;
                 }
                 let mut y = list_rect.bottom() + 12.0;
                 ui.checkbox("ram_hide", Rect::new(content.x, y, 300.0, 22.0), "Hide unreadable memory regions", hide_unreadable);
