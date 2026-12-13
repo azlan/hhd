@@ -2370,6 +2370,10 @@ struct App {
     confirm_kind: Option<ConfirmKind>,
     inspector: InspectorState,
     find: FindState,
+    // Go-to dialog radio memory (HxD remembers last-used base/mode
+    // for the session; None base = fall back to the global base).
+    goto_base_mem: Option<OffsetBase>,
+    goto_rel_mem: GotoRel,
     search_results: Vec<(u64, usize)>,
     search_dock_open: bool,
     search_dock_tab: usize,
@@ -4148,15 +4152,16 @@ impl App {
                 });
             }
             Action::Goto => {
+                let base = self.goto_base_mem.unwrap_or(self.settings.offset_base);
                 let init = fmt_offset_case(
                     self.editor().caret,
-                    self.settings.offset_base,
+                    base,
                     self.settings.hex_upper,
                 );
                 self.dialog = Some(Dialog::Goto {
                     input: init,
-                    base: self.settings.offset_base,
-                    relative: GotoRel::Begin,
+                    base,
+                    relative: self.goto_rel_mem,
                     error: String::new(),
                 });
             }
@@ -5203,51 +5208,17 @@ fn goto_target(
     base: OffsetBase,
     relative: GotoRel,
     input: &str,
-) -> Result<u64, String> {
-    // Canon (hhd-win32 do_goto): Begin parses via core
-    // parse_offset_expr (plain = absolute, +/- = caret-relative);
-    // Current forces a '+' prefix; End is distance back from EOF
-    // (saturating).
-    match relative {
-        GotoRel::Begin => hhd_core::document::parse_offset_expr(input, caret, len, base),
-        GotoRel::Current => {
-            let t = input.trim();
-            let t = if t.starts_with(['+', '-']) {
-                t.to_string()
-            } else {
-                format!("+{t}")
-            };
-            hhd_core::document::parse_offset_expr(&t, caret, len, base)
-        }
-        GotoRel::End => {
-            let t = input.trim().trim_start_matches('-');
-            let mag = hhd_core::document::parse_offset_expr(t, 0, len, base)?;
-            Ok(len.saturating_sub(mag))
-        }
-    }
-}
-
-fn parse_base_value(text: &str, base: OffsetBase) -> Result<u64, String> {
-    let t = text.trim();
-    let (digits, radix) = match base {
-        OffsetBase::Hex => {
-            let d = t
-                .strip_prefix("0x")
-                .or_else(|| t.strip_prefix("0X"))
-                .unwrap_or(t);
-            let d = d
-                .strip_suffix('h')
-                .or_else(|| d.strip_suffix('H'))
-                .unwrap_or(d);
-            (d, 16)
-        }
-        OffsetBase::Decimal => (t, 10),
-        OffsetBase::Octal => (t, 8),
+) -> Result<hhd_core::document::GotoOutcome, String> {
+    // HxD semantics (probed live, mirrors hhd-win32): the magnitude's
+    // sign is ignored in every mode; Begin = absolute (EOF accepted),
+    // Current = caret + magnitude, End = (len - 1) - magnitude with
+    // overflow silently cancelling.
+    let mode = match relative {
+        GotoRel::Begin => hhd_core::document::GotoMode::Begin,
+        GotoRel::Current => hhd_core::document::GotoMode::Current,
+        GotoRel::End => hhd_core::document::GotoMode::End,
     };
-    if digits.is_empty() {
-        return Err("empty number".to_string());
-    }
-    u64::from_str_radix(digits, radix).map_err(|_| format!("invalid number: {text}"))
+    hhd_core::document::parse_goto(input, caret, len, base, mode)
 }
 
 /// Split-dialog size presets (HxD labels/values).
@@ -9363,10 +9334,14 @@ impl App {
             let ed = self.editor();
             (ed.caret, ed.len())
         };
-        let off = goto_target(caret, len, base, relative, input)?;
-        let ed = &mut self.tabs[self.active];
-        ed.move_to_centered(off);
-        self.dirty = true;
+        let outcome = goto_target(caret, len, base, relative, input)?;
+        self.goto_base_mem = Some(base);
+        self.goto_rel_mem = relative;
+        if let hhd_core::document::GotoOutcome::Target(off) = outcome {
+            let ed = &mut self.tabs[self.active];
+            ed.move_to_centered(off);
+            self.dirty = true;
+        }
         Ok(())
     }
 
@@ -9377,32 +9352,40 @@ impl App {
         use_length: bool,
         base: OffsetBase,
     ) -> Result<(), String> {
+        use hhd_core::document::{fmt_offset_base, parse_number_hxd};
         let len = self.editor().len();
-        let from = match parse_base_value(start, base) {
-            Ok(v) if v <= len => v,
-            Ok(_) => {
-                return Err(format!(
-                    "start offset is past the end (length {})",
-                    fmt_offset(len, base)
-                ))
-            }
-            Err(e) => return Err(e),
-        };
-        let end_excl = if use_length {
-            match parse_base_value(end, base) {
-                Ok(n) if n > 0 => (from + n).min(len),
-                _ => return Err("Enter a positive length".to_string()),
-            }
-        } else {
-            match parse_base_value(end, base) {
-                Ok(to) => (to + 1).min(len),
-                Err(e) => return Err(e),
-            }
-        };
-        if end_excl <= from {
-            return Err("The specified offsets result in an empty selection.".to_string());
+        let not_contained = |v: u64| format!("The file does not contain the offset {}.", fmt_offset_base(v, base));
+        let from = parse_number_hxd(start, base)?;
+        if from > len {
+            return Err(not_contained(from));
         }
-        self.select_range_caret_first(from, end_excl - from);
+        let end_excl = if use_length {
+            let n = parse_number_hxd(end, base)?;
+            if n == 0 {
+                return Err("The entered number is smaller than the minimum permissible (1).".to_string());
+            }
+            from.saturating_add(n).min(len)
+        } else {
+            let to = parse_number_hxd(end, base)?;
+            if to > len {
+                return Err(not_contained(to));
+            }
+            if to < from {
+                return Err("The specified offsets result in an empty selection.".to_string());
+            }
+            (to + 1).min(len)
+        };
+        if end_excl > from {
+            self.select_range_caret_first(from, end_excl - from);
+        } else {
+            // (len, len) marker: caret at EOF, no selection.
+            let ed = &mut self.tabs[self.active];
+            ed.anchor = None;
+            ed.caret = from;
+            ed.slot = 0;
+            ed.ensure_visible();
+            self.dirty = true;
+        }
         Ok(())
     }
 
@@ -10240,6 +10223,8 @@ fn main() {
         },
         find: init_find,
         search_results: Vec::new(),
+        goto_base_mem: None,
+        goto_rel_mem: GotoRel::Begin,
         search_dock_open: init_show_results,
         search_dock_tab: 1,
         search_dock_h: init_results_h.clamp(90.0, 1200.0),
@@ -10372,55 +10357,61 @@ mod tests {
 
     #[test]
     fn goto_begin_absolute() {
+        use hhd_core::document::GotoOutcome::*;
         assert_eq!(
             goto_target(0x50, 0x100, OffsetBase::Hex, GotoRel::Begin, "20"),
-            Ok(0x20)
+            Ok(Target(0x20))
         );
         assert_eq!(
             goto_target(0x50, 0x100, OffsetBase::Hex, GotoRel::Begin, "0x2A"),
-            Ok(0x2A)
+            Ok(Target(0x2A))
         );
-        // Canon: Begin parses via core parse_offset_expr, where a
-        // leading '-' is caret-relative (not an error).
+        // HxD (probed live): signs are ignored in Begin mode; the
+        // magnitude is the absolute offset.
         assert_eq!(
             goto_target(0x50, 0x100, OffsetBase::Hex, GotoRel::Begin, "-5"),
-            Ok(0x4B)
+            Ok(Target(5))
         );
         assert!(goto_target(0x50, 0x100, OffsetBase::Hex, GotoRel::Begin, "200").is_err());
     }
 
     #[test]
     fn goto_current_relative() {
+        use hhd_core::document::GotoOutcome::*;
         assert_eq!(
             goto_target(0x50, 0x100, OffsetBase::Hex, GotoRel::Current, "+10"),
-            Ok(0x60)
+            Ok(Target(0x60))
         );
+        // HxD ignores the sign here too: caret + magnitude.
         assert_eq!(
             goto_target(0x50, 0x100, OffsetBase::Hex, GotoRel::Current, "-10"),
-            Ok(0x40)
+            Ok(Target(0x60))
         );
         assert_eq!(
             goto_target(0x50, 0x100, OffsetBase::Hex, GotoRel::Current, "10"),
-            Ok(0x60)
+            Ok(Target(0x60))
         );
-        assert!(goto_target(0x50, 0x100, OffsetBase::Hex, GotoRel::Current, "-60").is_err());
+        assert!(goto_target(0x50, 0x100, OffsetBase::Hex, GotoRel::Current, "60").is_ok());
     }
 
     #[test]
     fn goto_end_backwards_from_eof() {
-        // Canon (hhd-win32): End is distance back from EOF:
-        // End+0 -> len, End+0x10 -> len-0x10 (saturating).
+        use hhd_core::document::GotoOutcome::*;
+        // HxD (probed live): End counts back from the last byte:
+        // End+0 -> len-1, End+0x10 -> len-1-0x10.
         assert_eq!(
             goto_target(0, 0x100, OffsetBase::Hex, GotoRel::End, "0"),
-            Ok(0x100)
+            Ok(Target(0xFF))
         );
         assert_eq!(
             goto_target(0, 0x100, OffsetBase::Hex, GotoRel::End, "10"),
-            Ok(0xF0)
+            Ok(Target(0xEF))
         );
-        // Distance past the start is a parse error (canon:
-        // parse_offset_expr bounds the magnitude to len first).
-        assert!(goto_target(0, 0x100, OffsetBase::Hex, GotoRel::End, "999").is_err());
+        // Distance past the start silently cancels (no move, no error).
+        assert_eq!(
+            goto_target(0, 0x100, OffsetBase::Hex, GotoRel::End, "999"),
+            Ok(SilentCancel)
+        );
     }
 
     #[test]

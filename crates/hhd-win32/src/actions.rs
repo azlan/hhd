@@ -1277,39 +1277,28 @@ impl App {
     // -- goto / select block ---------------------------------------------------------
 
     pub fn do_goto(&mut self, parent: HWND) {
-        let (init, base_idx, rel_idx) = {
-            let caret = self.active_tab().map(|t| t.caret).unwrap_or(0);
-            let b = self.offset_base;
-            (self.fmt_offset_h(caret), match b { OffsetBase::Hex => 0, OffsetBase::Decimal => 1, OffsetBase::Octal => 2 }, 0usize)
+        let (caret, len) = self.active_tab().map(|t| (t.caret, t.doc.len())).unwrap_or((0, 0));
+        let global_idx = match self.offset_base { OffsetBase::Hex => 0, OffsetBase::Decimal => 1, OffsetBase::Octal => 2 };
+        let base_idx = self.goto_base_mem.unwrap_or(global_idx);
+        let init = match base_idx {
+            1 => format!("{caret}"),
+            2 => format!("{caret:o}"),
+            _ => self.fmt_offset_h(caret),
         };
-        let Some((text, base_i, rel_i)) = goto_dialog(parent, &init, base_idx, rel_idx) else {
+        // Validation happens inside the dialog (HxD keeps it open on
+        // error); None target = silent end-mode overflow cancel.
+        let Some((target, base_i, rel_i)) = goto_dialog(parent, &init, base_idx, self.goto_rel_mem, caret, len) else {
             self.focus_hex(parent);
             self.reset_blink();
             return;
         };
-        let base = match base_i { 1 => OffsetBase::Decimal, 2 => OffsetBase::Octal, _ => OffsetBase::Hex };
-        let (current, len) = self.active_tab().map(|t| (t.caret, t.doc.len())).unwrap_or((0, 0));
-        let target: Result<Offset, String> = if rel_i == 0 {
-            hhd_core::document::parse_offset_expr(&text, current, len, base).map_err(|e| e)
-        } else if rel_i == 1 {
-            let t = if text.trim().starts_with(['+', '-']) { text.clone() } else { format!("+{}", text.trim()) };
-            hhd_core::document::parse_offset_expr(&t, current, len, base)
-        } else {
-            // end (backwards): text is distance back from EOF
-            let t = text.trim().trim_start_matches('-');
-            match hhd_core::document::parse_offset_expr(t, 0, len, base) {
-                Ok(mag) => Ok(len.saturating_sub(mag)),
-                Err(e) => Err(e),
+        self.goto_base_mem = Some(base_i);
+        self.goto_rel_mem = rel_i;
+        if let Some(off) = target {
+            let bpr = self.effective_bpr_pub();
+            if let Some(tab) = self.active_tab_mut() {
+                tab.move_to_centered(off.min(len), bpr);
             }
-        };
-        match target {
-            Ok(off) => {
-                let bpr = self.effective_bpr_pub();
-                if let Some(tab) = self.active_tab_mut() {
-                    tab.move_to_centered(off.min(len), bpr);
-                }
-            }
-            Err(e) => error_box(parent, &e),
         }
         // Back to the editor with the caret blinking at the target.
         self.focus_hex(parent);
@@ -1333,58 +1322,22 @@ impl App {
             }
         };
         let base_idx = match self.offset_base { OffsetBase::Hex => 0, OffsetBase::Decimal => 1, OffsetBase::Octal => 2 };
-        let Some((from_t, to_t, use_length, base_i)) = select_block_dialog(parent, &from_s, &to_s, use_len, base_idx) else {
-            // length-edit value is in the dialog's second field when
-            // use_length was returned; select_block_dialog returns the
-            // length string in `to_t` in that mode.
-            self.focus_hex(parent);
-            self.reset_blink();
-            return;
-        };
-        let base = match base_i { 1 => OffsetBase::Decimal, 2 => OffsetBase::Octal, _ => OffsetBase::Hex };
         let len_doc = self.active_tab().map(|t| t.doc.len()).unwrap_or(0);
-        let parse = |t: &str| parse_base_value(t, base);
-        let from = match parse(&from_t) {
-            Ok(v) => v,
-            Err(e) => {
-                error_box(parent, &e);
-                self.focus_hex(parent);
-                self.reset_blink();
-                return;
-            }
-        };
-        let end = if use_length {
-            match parse(&to_t) {
-                Ok(n) => from + n,
-                Err(e) => {
-                    error_box(parent, &e);
-                    self.focus_hex(parent);
-                    self.reset_blink();
-                    return;
-                }
-            }
-        } else {
-            match parse(&to_t) {
-                Ok(v) => v.saturating_add(1),
-                Err(e) => {
-                    error_box(parent, &e);
-                    self.focus_hex(parent);
-                    self.reset_blink();
-                    return;
-                }
-            }
-        };
-        let end = end.min(len_doc);
-        let from = from.min(len_doc);
-        if end > from {
-            if let Some(tab) = self.active_tab_mut() {
-                tab.select_range_caret_first(from, end);
-            }
-        } else {
-            error_box(parent, "The specified offsets result in an empty selection.");
+        // Validation happens inside the dialog (HxD keeps it open on
+        // error); the result is (start, end_exclusive).
+        let Some((from, end)) = select_block_dialog(parent, &from_s, &to_s, use_len, base_idx, len_doc) else {
             self.focus_hex(parent);
             self.reset_blink();
             return;
+        };
+        let bpr = self.effective_bpr_pub();
+        if let Some(tab) = self.active_tab_mut() {
+            if end > from {
+                tab.select_range_caret_first(from, end);
+            } else {
+                // (len, len) marker: caret at EOF, no selection.
+                tab.move_to(from, bpr, false);
+            }
         }
         self.focus_hex(parent);
         self.reset_blink();

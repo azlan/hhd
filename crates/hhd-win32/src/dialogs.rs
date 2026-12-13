@@ -744,6 +744,10 @@ pub struct GotoState {
     pub text: String,
     pub base: usize,     // 0 hex 1 dec 2 oct
     pub relative: usize, // 0 begin 1 current 2 end
+    pub caret: u64,
+    pub len: u64,
+    /// Validated jump target (None = HxD silent end-mode cancel).
+    pub target: Option<u64>,
 }
 
 impl DialogHandler for GotoState {
@@ -752,16 +756,34 @@ impl DialogHandler for GotoState {
             self.text = text_of(b.get(10));
             self.base = if is_checked(b.get(21)) { 1 } else if is_checked(b.get(22)) { 2 } else { 0 };
             self.relative = if is_checked(b.get(31)) { 1 } else if is_checked(b.get(32)) { 2 } else { 0 };
-            Some(IDOK)
+            let base = match self.base { 1 => hhd_core::document::OffsetBase::Decimal, 2 => hhd_core::document::OffsetBase::Octal, _ => hhd_core::document::OffsetBase::Hex };
+            let mode = match self.relative { 1 => hhd_core::document::GotoMode::Current, 2 => hhd_core::document::GotoMode::End, _ => hhd_core::document::GotoMode::Begin };
+            // Validate in-dialog (HxD keeps the dialog open on error).
+            match hhd_core::document::parse_goto(&self.text, self.caret, self.len, base, mode) {
+                Ok(hhd_core::document::GotoOutcome::Target(t)) => {
+                    self.target = Some(t);
+                    Some(IDOK)
+                }
+                Ok(hhd_core::document::GotoOutcome::SilentCancel) => {
+                    self.target = None;
+                    Some(IDOK)
+                }
+                Err(e) => {
+                    crate::actions::error_box(b.hwnd, &e);
+                    None
+                }
+            }
         } else {
             None
         }
     }
 }
 
-/// (text, base, relative) — relative: 0=begin, 1=current, 2=end(backwards)
-pub fn goto_dialog(parent: HWND, initial: &str, base: usize, relative: usize) -> Option<(String, usize, usize)> {
-    let st = GotoState { text: initial.to_string(), base, relative };
+/// (target, base, relative) on OK — target is None for HxD's silent
+/// end-mode overflow cancel; None overall = user cancelled.
+/// Validation runs inside the dialog (HxD keeps it open on error).
+pub fn goto_dialog(parent: HWND, initial: &str, base: usize, relative: usize, caret: u64, len: u64) -> Option<(Option<u64>, usize, usize)> {
+    let st = GotoState { text: initial.to_string(), base, relative, caret, len, target: None };
     let init = initial.to_string();
     let (st, res) = run(parent, "Go to", 260, 196, st, move |b: &Builder, _s: &mut GotoState| {
         b.label("Offset:", 12, 10, 200, 18);
@@ -783,7 +805,7 @@ pub fn goto_dialog(parent: HWND, initial: &str, base: usize, relative: usize) ->
     if res != IDOK {
         return None;
     }
-    Some((st.text, st.base, st.relative))
+    Some((st.target, st.base, st.relative))
 }
 
 // Select block --------------------------------------------------------------
@@ -793,6 +815,9 @@ pub struct SelectBlockState {
     pub to: String, // end-offset or length value, per use_length
     pub use_length: bool,
     pub base: usize,
+    pub len: u64,
+    /// Validated (start, end_exclusive); (len, len) = caret-at-EOF marker.
+    pub result: Option<(u64, u64)>,
 }
 
 impl DialogHandler for SelectBlockState {
@@ -802,10 +827,50 @@ impl DialogHandler for SelectBlockState {
             self.use_length = is_checked(b.get(21));
             self.to = if self.use_length { text_of(b.get(12)) } else { text_of(b.get(11)) };
             self.base = if is_checked(b.get(31)) { 1 } else if is_checked(b.get(32)) { 2 } else { 0 };
-            Some(IDOK)
+            // Validate in-dialog (HxD keeps the dialog open on error).
+            match validate_select_block(&self.from, &self.to, self.use_length, self.base, self.len) {
+                Ok(v) => {
+                    self.result = Some(v);
+                    Some(IDOK)
+                }
+                Err(e) => {
+                    crate::actions::error_box(b.hwnd, &e);
+                    None
+                }
+            }
         } else {
             None
         }
+    }
+}
+
+/// HxD select-block validation (probed live): offsets are inclusive
+/// positions 0..=len; past-end values name the offending offset;
+/// length mode clamps to EOF; From=To=len yields the (len, len)
+/// caret-at-EOF marker.
+fn validate_select_block(from_s: &str, to_s: &str, use_length: bool, base_i: usize, len: u64) -> Result<(u64, u64), String> {
+    use hhd_core::document::{fmt_offset_base, parse_number_hxd, OffsetBase};
+    let base = match base_i { 1 => OffsetBase::Decimal, 2 => OffsetBase::Octal, _ => OffsetBase::Hex };
+    let not_contained = |v: u64| format!("The file does not contain the offset {}.", fmt_offset_base(v, base));
+    let from = parse_number_hxd(from_s, base)?;
+    if from > len {
+        return Err(not_contained(from));
+    }
+    if use_length {
+        let n = parse_number_hxd(to_s, base)?;
+        if n == 0 {
+            return Err("The entered number is smaller than the minimum permissible (1).".into());
+        }
+        Ok((from, from.saturating_add(n).min(len)))
+    } else {
+        let to = parse_number_hxd(to_s, base)?;
+        if to > len {
+            return Err(not_contained(to));
+        }
+        if to < from {
+            return Err("The specified offsets result in an empty selection.".into());
+        }
+        Ok((from, (to + 1).min(len)))
     }
 }
 
@@ -815,12 +880,15 @@ pub fn select_block_dialog(
     to: &str,
     use_length: bool,
     base: usize,
-) -> Option<(String, String, bool, usize)> {
+    len: u64,
+) -> Option<(u64, u64)> {
     let st = SelectBlockState {
         from: from.to_string(),
         to: to.to_string(),
         use_length,
         base,
+        len,
+        result: None,
     };
     let from_o = from.to_string();
     let to_o = to.to_string();
@@ -846,7 +914,7 @@ pub fn select_block_dialog(
     if res != IDOK {
         return None;
     }
-    Some((st.from, st.to, st.use_length, st.base))
+    st.result
 }
 
 // Find / Replace ----------------------------------------------------------------

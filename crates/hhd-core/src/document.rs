@@ -846,6 +846,81 @@ pub fn parse_offset_expr(
     Ok(value)
 }
 
+/// Format an offset in a display base (HxD error-message style:
+/// uppercase hex without prefix, plain decimal/octal digits).
+pub fn fmt_offset_base(v: Offset, base: OffsetBase) -> String {
+    match base {
+        OffsetBase::Hex => format!("{v:X}"),
+        OffsetBase::Decimal => format!("{v}"),
+        OffsetBase::Octal => format!("{v:o}"),
+    }
+}
+
+/// Parse an unsigned magnitude in the given base with HxD's error
+/// texts. Leading `+`/`-` characters are ignored (HxD's number
+/// parser discards signs; the mode supplies the direction).
+pub fn parse_number_hxd(input: &str, base: OffsetBase) -> Result<u64, String> {
+    let t = input.trim().trim_start_matches(['+', '-']).trim();
+    if t.is_empty() {
+        return Err("The entered number is only made of whitespace.".into());
+    }
+    let (digits, radix) = match base {
+        OffsetBase::Hex => {
+            let d = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+            let d = d.strip_suffix('h').or_else(|| d.strip_suffix('H')).unwrap_or(d);
+            (d, 16)
+        }
+        OffsetBase::Decimal => (t, 10),
+        OffsetBase::Octal => (t, 8),
+    };
+    if digits.is_empty() {
+        return Err("The entered number is only made of whitespace.".into());
+    }
+    u64::from_str_radix(digits, radix).map_err(|_| "The entered number contains an invalid digit.".to_string())
+}
+
+/// How a Go-to offset is resolved (HxD "Offset relative to" radios).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GotoMode {
+    Begin,
+    Current,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GotoOutcome {
+    Target(Offset),
+    /// Out-of-range End magnitude: HxD closes the dialog silently
+    /// without moving the caret.
+    SilentCancel,
+}
+
+/// Resolve a Go-to dialog entry the way HxD does (probed live):
+/// the magnitude's sign is ignored; Begin = absolute (EOF == len
+/// accepted), Current = caret + magnitude, End = (len - 1) -
+/// magnitude with overflow silently cancelling. Past-end targets
+/// error with "The file does not contain the offset {target}."
+pub fn parse_goto(input: &str, caret: Offset, len: Offset, base: OffsetBase, mode: GotoMode) -> Result<GotoOutcome, String> {
+    let mag = parse_number_hxd(input, base)? as u128;
+    let target: u128 = match mode {
+        GotoMode::Begin => mag,
+        GotoMode::Current => caret as u128 + mag,
+        GotoMode::End => {
+            if len == 0 || mag > (len - 1) as u128 {
+                return Ok(GotoOutcome::SilentCancel);
+            }
+            (len - 1) as u128 - mag
+        }
+    };
+    if target > len as u128 {
+        return Err(format!(
+            "The file does not contain the offset {}.",
+            fmt_offset_base(target as u64, base)
+        ));
+    }
+    Ok(GotoOutcome::Target(target as u64))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1019,5 +1094,43 @@ mod tests {
         assert!(parse_offset_expr("-9999", 0, 0x1000, Hex).is_err());
         assert!(parse_offset_expr("99999", 0, 0x1000, Hex).is_err());
         assert!(parse_offset_expr("xyz", 0, 0x1000, Decimal).is_err());
+    }
+
+    #[test]
+    fn goto_hxd_semantics() {
+        use GotoOutcome::*;
+        use OffsetBase::*;
+        // Begin: signs ignored (magnitude absolute), EOF accepted.
+        assert_eq!(parse_goto("-5", 0x50, 0x100, Hex, GotoMode::Begin), Ok(Target(5)));
+        assert_eq!(parse_goto("+5", 0x50, 0x100, Hex, GotoMode::Begin), Ok(Target(5)));
+        assert_eq!(parse_goto("100", 0, 0x100, Hex, GotoMode::Begin), Ok(Target(0x100)));
+        // Current: sign ignored, caret + magnitude.
+        assert_eq!(parse_goto("-10", 0x50, 0x100, Hex, GotoMode::Current), Ok(Target(0x60)));
+        assert_eq!(parse_goto("10", 0x50, 0x100, Hex, GotoMode::Current), Ok(Target(0x60)));
+        // End: (len - 1) - magnitude; overflow silently cancels.
+        assert_eq!(parse_goto("0", 0, 0x100, Hex, GotoMode::End), Ok(Target(0xFF)));
+        assert_eq!(parse_goto("10", 0, 0x100, Hex, GotoMode::End), Ok(Target(0xEF)));
+        assert_eq!(parse_goto("100", 0, 0x100, Hex, GotoMode::End), Ok(SilentCancel));
+        // Error texts (HxD): past-end shows the target in the base.
+        assert_eq!(
+            parse_goto("3F", 0, 0x3E, Hex, GotoMode::Begin),
+            Err("The file does not contain the offset 3F.".into())
+        );
+        assert_eq!(
+            parse_goto("63", 0, 62, Decimal, GotoMode::Begin),
+            Err("The file does not contain the offset 63.".into())
+        );
+        assert_eq!(
+            parse_goto("100", 0x25, 0x3E, Hex, GotoMode::Current),
+            Err("The file does not contain the offset 125.".into())
+        );
+        assert_eq!(
+            parse_goto("  ", 0, 0x100, Hex, GotoMode::Begin),
+            Err("The entered number is only made of whitespace.".into())
+        );
+        assert_eq!(
+            parse_goto("ZZ", 0, 0x100, Hex, GotoMode::Begin),
+            Err("The entered number contains an invalid digit.".into())
+        );
     }
 }

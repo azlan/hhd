@@ -202,6 +202,10 @@ pub struct App {
 
     pub find_params: FindParams,
     pub find_status: String,
+    /// Go-to dialog radio memory (HxD remembers last-used base/mode
+    /// for the session; None base = fall back to the global base).
+    pub goto_base_mem: Option<usize>,
+    pub goto_rel_mem: usize,
 
     pub inspector_selected: usize,
     pub inspector_scroll: usize,
@@ -393,6 +397,8 @@ impl App {
                 prompt: saved.replace_prompt,
             },
             find_status: String::new(),
+            goto_base_mem: None,
+            goto_rel_mem: 0,
             inspector_selected: 0,
             inspector_scroll: 0,
             inspector_caret: None,
