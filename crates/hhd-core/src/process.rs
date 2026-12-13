@@ -20,6 +20,9 @@ pub struct ProcessRegion {
     pub end: u64,
     pub readable: bool,
     pub writable: bool,
+    /// Committed/mapped (vs free space). The sections picker lists
+    /// committed regions only.
+    pub committed: bool,
 }
 
 /// (pid, exe name) for every process the platform can enumerate.
@@ -146,6 +149,7 @@ fn coalesce(mut regions: Vec<ProcessRegion>) -> Vec<ProcessRegion> {
             let last: &mut ProcessRegion = last;
             if last.end == r.base
                 && last.readable == r.readable
+                && last.committed == r.committed
                 && last.writable == r.writable
             {
                 last.end = r.end;
@@ -308,6 +312,7 @@ mod imp {
                 end,
                 readable,
                 writable,
+                committed: mbi.state == MEM_COMMIT,
             });
             addr = end as usize;
         }
@@ -433,6 +438,7 @@ mod imp {
                 end,
                 readable: p.first() == Some(&b'r'),
                 writable: p.get(1) == Some(&b'w'),
+                committed: true,
             });
         }
         Ok(coalesce(regions))

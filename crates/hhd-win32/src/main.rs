@@ -118,6 +118,7 @@ pub const IDM_CONCAT: i32 = 20503;
 pub const IDM_SPLIT: i32 = 20504;
 pub const IDM_SHREDDER: i32 = 20505;
 pub const IDM_OPTIONS: i32 = 20506;
+pub const IDM_MEM_SECTIONS: i32 = 20507;
 pub const IDM_STUB_ACTIVATE: i32 = 20603;
 pub const IDM_STUB_TILEV: i32 = 20600;
 pub const IDM_STUB_TILEH: i32 = 20601;
@@ -2177,6 +2178,7 @@ fn build_menu() -> HMENU {
         // Tools
         let tools = mi_sub(bar, "&Tools");
         mi(tools, "Open main memory...\tShift+Ctrl+M", IDM_STUB_MEM);
+        mi(tools, "Memory sections...", IDM_MEM_SECTIONS);
         mi(tools, "Open &disk...\tShift+Ctrl+D", IDM_STUB_DISK);
         mi(tools, "Open disk &image...\tShift+Ctrl+I", IDM_STUB_DISKIMG);
         mi_sep(tools);
@@ -3519,6 +3521,7 @@ impl App {
             IDM_COMPARE_NEXT => self.compare_cycle(true),
             IDM_COMPARE_PREV => self.compare_cycle(false),
             IDM_STUB_MEM => self.open_ram_dialog(main),
+            IDM_MEM_SECTIONS => self.open_memory_sections(main),
             IDM_STUB_DISK | IDM_STUB_DISKIMG => {
                 dialogs::info_box(main, "HHD Hex Editor", "The disk editor is not part of this frontend (out of scope). File and RAM editing are fully supported.");
             }

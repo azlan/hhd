@@ -2137,6 +2137,11 @@ enum Dialog {
         prefix: String,
         filter: String,
     },
+    MemorySections {
+        regions: Vec<hhd_core::process::ProcessRegion>,
+        selected: usize,
+        scroll: f64,
+    },
     CustomChecksum {
         result_bits: u32,
         addend_bits: u32,
@@ -2161,6 +2166,7 @@ enum Action {
     Open,
     OpenRecent(usize),
     OpenRamPicker,
+    MemorySections,
     CloseTab(usize),
     Save,
     SaveAs,
@@ -4392,6 +4398,33 @@ impl App {
                     filter: String::new(),
                 });
             }
+            Action::MemorySections => {
+                if !self.editor().doc.is_ram() {
+                    self.status_msg = Some("Memory sections are available in RAM documents".to_string());
+                    self.dirty = true;
+                } else {
+                    let caret = self.editor().caret;
+                    let regions: Vec<_> = self
+                        .editor()
+                        .doc
+                        .ram_regions()
+                        .iter()
+                        .filter(|r| r.committed)
+                        .cloned()
+                        .collect();
+                    let selected = regions
+                        .iter()
+                        .position(|r| caret >= r.base && caret < r.end)
+                        .or_else(|| regions.iter().position(|r| r.readable))
+                        .unwrap_or(0);
+                    let scroll = selected.saturating_sub(3) as f64;
+                    self.dialog = Some(Dialog::MemorySections {
+                        regions,
+                        selected,
+                        scroll,
+                    });
+                }
+            }
             Action::BytesPerRowOpen => {
                 self.dialog = Some(Dialog::BytesPerRow {
                     input: self.settings.bytes_per_row.to_string(),
@@ -6047,6 +6080,7 @@ impl App {
                 label: "Tools",
                 items: vec![
                     MenuItem::action("Open main memory...", "Shift+Ctrl+M"),
+                    MenuItem::action("Memory sections...", ""),
                     MenuItem::action("Open disk...", "Shift+Ctrl+D"),
                     MenuItem::action("Open disk image...", "Shift+Ctrl+I"),
                     MenuItem::sep(),
@@ -6228,6 +6262,7 @@ impl App {
             ["Analysis", "Data comparison", "Compare two files..."] => Some(Action::CompareOpen),
             ["Analysis", "Data comparison", "End data comparison"] => Some(Action::EndCompare),
             ["Tools", "Open main memory..."] => Some(Action::OpenRamPicker),
+            ["Tools", "Memory sections..."] => Some(Action::MemorySections),
             ["Tools", "Open disk..."] => Some(Action::Info(DISK_RAM_TEXT)),
             ["Tools", "Open disk image..."] => Some(Action::Info(DISK_RAM_TEXT)),
             ["Tools", "File tools", "Concatenate..."] => Some(Action::ConcatOpen),
@@ -7048,6 +7083,10 @@ impl App {
             Some(Dialog::GenerateChecksums { scroll, .. }) => {
                 // Scroll is in rows (17 entries, ~7 visible).
                 *scroll = (*scroll + steps as f64).clamp(0.0, 10.0);
+                self.dirty = true;
+            }
+            Some(Dialog::MemorySections { scroll, .. }) => {
+                *scroll = (*scroll + steps as f64 * 3.0).clamp(0.0, 1_000_000.0);
                 self.dirty = true;
             }
             Some(Dialog::RamOpen { scroll, prefix, .. }) => {
@@ -8747,6 +8786,153 @@ impl App {
                 }
                 if ui.take_key(ui::keys::ESCAPE) {
                     close = true;
+                }
+            }
+            Dialog::MemorySections { regions, selected, scroll } => {
+                const KEY_DOWN: u32 = 0xff54;
+                const KEY_UP: u32 = 0xff52;
+                const KEY_HOME: u32 = 0xff50;
+                const KEY_END: u32 = 0xff57;
+                const KEY_PRIOR: u32 = 0xff55;
+                const KEY_NEXT: u32 = 0xff56;
+                if ui.st.focus.is_none() {
+                    ui.st.focus = Some("sec_list".to_string());
+                }
+                let (content, x_clicked) = ui.dialog(win, "Memory sections", 420.0, 340.0);
+                close = x_clicked;
+                let total = regions.len();
+                let fmt_size = |size: u64| -> String {
+                    if size < 1024 {
+                        format!("{size} B")
+                    } else if size < 1024 * 1024 {
+                        format!("{} KiB", size / 1024)
+                    } else if size < 1024 * 1024 * 1024 {
+                        format!("{} MiB", size / (1024 * 1024))
+                    } else {
+                        format!("{} GiB", size / (1024 * 1024 * 1024))
+                    }
+                };
+                let mut y = content.y;
+                ui.text(content.x, y + 3.0, "Base - End  Size  Protection:", FontKind::Sans, 13.0, ui.st.palette.text);
+                y += 24.0;
+                let list_rect = Rect::new(content.x, y, content.w, 200.0);
+                ui.fill_rrect(list_rect, 4.0, ui.st.palette.surface);
+                ui.stroke_rrect(list_rect, 4.0, ui.st.palette.border, 1.0);
+                let row_h = 24.0;
+                let vis = (list_rect.h / row_h).floor().max(1.0) as usize;
+                let mut changed = false;
+                if total > 0 {
+                    if *selected >= total {
+                        *selected = total - 1;
+                    }
+                    let cur = *selected;
+                    let mut n = cur;
+                    if ui.take_key(KEY_DOWN) { n = (cur + 1).min(total - 1); }
+                    if ui.take_key(KEY_UP) { n = cur.saturating_sub(1); }
+                    if ui.take_key(KEY_HOME) { n = 0; }
+                    if ui.take_key(KEY_END) { n = total - 1; }
+                    if ui.take_key(KEY_NEXT) { n = (cur + vis).min(total - 1); }
+                    if ui.take_key(KEY_PRIOR) { n = cur.saturating_sub(vis); }
+                    if n != cur {
+                        *selected = n;
+                        changed = true;
+                    }
+                }
+                let max_first = total.saturating_sub(vis);
+                *scroll = scroll.clamp(0.0, max_first as f64);
+                let mut sb_dragging = false;
+                if total > vis {
+                    let sb_rect = Rect::new(list_rect.right() - 12.0, list_rect.y, 12.0, list_rect.h);
+                    if let Some((px, py)) = ui.st.press {
+                        if sb_rect.contains(px, py) {
+                            let ratio = ((py - sb_rect.y) / sb_rect.h.max(1.0)).clamp(0.0, 1.0);
+                            *scroll = (ratio * total as f64).min(max_first as f64);
+                            ui.st.press_claimed = true;
+                            ui.st.active = Some("sec_sb".to_string());
+                            sb_dragging = true;
+                            self.dirty = true;
+                        }
+                    }
+                    if let Some(py) = ui.h_splitter("sec_sb", sb_rect) {
+                        sb_dragging = true;
+                        let ratio = ((py - sb_rect.y) / sb_rect.h.max(1.0)).clamp(0.0, 1.0);
+                        *scroll = (ratio * total as f64).min(max_first as f64);
+                        self.dirty = true;
+                    }
+                }
+                let first = *scroll as usize;
+                for vi in 0..vis {
+                    let i = first + vi;
+                    if i >= total {
+                        break;
+                    }
+                    let r = Rect::new(list_rect.x + 2.0, list_rect.y + 2.0 + vi as f64 * row_h, list_rect.w - 4.0, row_h - 2.0);
+                    let is_sel = i == *selected;
+                    if is_sel {
+                        ui.fill_rrect(r, 3.0, ui.st.palette.sel_bg);
+                    }
+                    let fg = if is_sel { ui.st.palette.on_accent } else { ui.st.palette.text };
+                    let reg = &regions[i];
+                    let prot = format!(
+                        "{}{}",
+                        if reg.readable { "R" } else { "-" },
+                        if reg.writable { "W" } else { "-" }
+                    );
+                    let label = format!(
+                        "{:012X} - {:012X}  {:>10}  {}",
+                        reg.base,
+                        reg.end.saturating_sub(1),
+                        fmt_size(reg.end - reg.base),
+                        prot
+                    );
+                    ui.text(r.x + 6.0, ui.line_top(r, 13.0), &label, FontKind::Mono, 12.0, fg);
+                    if !sb_dragging && ui.clickable(&format!("sec_row_{i}"), r) {
+                        *selected = i;
+                        changed = true;
+                        ui.st.focus = Some("sec_list".to_string());
+                        self.dirty = true;
+                    }
+                }
+                if total > vis {
+                    let th = (list_rect.h * vis as f64 / total as f64).max(12.0);
+                    let ty = list_rect.y + (list_rect.h - th) * (*scroll / max_first.max(1) as f64);
+                    ui.fill_rrect(Rect::new(list_rect.right() - 8.0, ty, 5.0, th), 2.0, ui.st.palette.border);
+                }
+                if changed && total > 0 {
+                    let s = *selected;
+                    let first = *scroll as usize;
+                    if s < first {
+                        *scroll = s as f64;
+                    } else if s >= first + vis {
+                        *scroll = (s + 1 - vis) as f64;
+                    }
+                    *scroll = scroll.clamp(0.0, max_first as f64);
+                    self.dirty = true;
+                }
+                let by = content.bottom() - 34.0;
+                let bx = content.right() - 160.0;
+                let mut jump_now = false;
+                if ui.button("dlg_ok", Rect::new(bx, by, 70.0, 26.0), "OK", total > 0) {
+                    jump_now = true;
+                }
+                if ui.button("dlg_cancel", Rect::new(bx + 78.0, by, 70.0, 26.0), "Cancel", true) {
+                    close = true;
+                }
+                if total > 0 && ui.take_key(ui::keys::RETURN) {
+                    jump_now = true;
+                }
+                if ui.take_key(ui::keys::ESCAPE) {
+                    close = true;
+                }
+                if jump_now && total > 0 {
+                    let base = regions[*selected].base;
+                    let ed = &mut self.tabs[self.active];
+                    ed.caret = base;
+                    ed.slot = 0;
+                    ed.anchor = None;
+                    ed.ensure_visible();
+                    close = true;
+                    self.dirty = true;
                 }
             }
             Dialog::RamOpen { processes, selected, hide_unreadable, scroll, prefix, filter } => {

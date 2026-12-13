@@ -1915,6 +1915,124 @@ pub fn ram_open_dialog(
     Some((pid, name, handler.hide_unreadable))
 }
 
+// Memory sections picker (RAM editor) ----------------------------------------
+
+const SEC_LIST: i32 = 99;
+
+pub struct MemSectionsHandler {
+    pub regions: Vec<hhd_core::process::ProcessRegion>,
+    pub sel: Option<usize>,
+}
+
+impl MemSectionsHandler {
+    fn read_fields(&mut self, b: &Builder) {
+        let sel = unsafe { SendMessageW(b.get(SEC_LIST), LB_GETCURSEL, 0, 0) };
+        self.sel = if sel >= 0 { Some(sel as usize) } else { None };
+    }
+}
+
+impl DialogHandler for MemSectionsHandler {
+    fn command(&mut self, b: &Builder, id: i32, code: u32) -> Option<i32> {
+        match id {
+            SEC_LIST if code == 1 || code == 2 => {
+                self.read_fields(b);
+                if self.sel.is_some() {
+                    b.enable(IDOK, true);
+                }
+                if code == 2 && self.sel.is_some() {
+                    return Some(IDOK); // LBN_DBLCLK
+                }
+                None
+            }
+            IDOK => {
+                self.read_fields(b);
+                if self.sel.is_none() {
+                    return None;
+                }
+                Some(IDOK)
+            }
+            IDCANCEL => {
+                self.read_fields(b);
+                Some(IDCANCEL)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn fmt_section_size(size: u64) -> String {
+    if size < 1024 {
+        format!("{size} B")
+    } else if size < 1024 * 1024 {
+        format!("{} KiB", size / 1024)
+    } else if size < 1024 * 1024 * 1024 {
+        format!("{} MiB", size / (1024 * 1024))
+    } else {
+        format!("{} GiB", size / (1024 * 1024 * 1024))
+    }
+}
+
+/// HxD-style memory sections list for a RAM document. Returns the
+/// chosen section's base VA (jump target).
+pub fn memory_sections_dialog(
+    parent: HWND,
+    regions: Vec<hhd_core::process::ProcessRegion>,
+    caret: u64,
+) -> Option<u64> {
+    let labels: Vec<String> = regions
+        .iter()
+        .map(|r| {
+            let prot = format!(
+                "{}{}",
+                if r.readable { "R" } else { "-" },
+                if r.writable { "W" } else { "-" }
+            );
+            format!(
+                "{:012X} - {:012X}  {:>10}  {}",
+                r.base,
+                r.end.saturating_sub(1),
+                fmt_section_size(r.end - r.base),
+                prot
+            )
+        })
+        .collect();
+    let has_items = !regions.is_empty();
+    let init_sel = regions
+        .iter()
+        .position(|r| caret >= r.base && caret < r.end)
+        .or_else(|| regions.iter().position(|r| r.readable))
+        .or(if has_items { Some(0) } else { None });
+    let handler = MemSectionsHandler {
+        regions,
+        sel: init_sel,
+    };
+    let (_handler, res) = run(parent, "Memory sections", 400, 320, handler, move |b: &Builder, _s: &mut MemSectionsHandler| {
+        b.label("Base - End  Size  Protection:", 12, 10, 300, 18);
+        let lb = b.listbox(SEC_LIST, 12, 30, 376, 220);
+        unsafe {
+            for lab in &labels {
+                let wbuf = wide(lab);
+                SendMessageW(lb, LB_ADDSTRING, 0, wbuf.as_ptr() as isize);
+            }
+            if let Some(sel) = init_sel {
+                SendMessageW(lb, LB_SETCURSEL, sel, 0);
+                SendMessageW(lb, LB_SETTOPINDEX, sel.min(8), 0);
+                SetFocus(lb);
+            }
+        }
+        let ok = b.def_button(IDOK, "OK", 228, 288, 76, 26);
+        b.button(IDCANCEL, "Cancel", 312, 288, 76, 26);
+        if init_sel.is_none() {
+            unsafe { EnableWindow(ok, 0) };
+        }
+    });
+    if res != IDOK {
+        return None;
+    }
+    let idx = _handler.sel?;
+    _handler.regions.get(idx).map(|r| r.base)
+}
+
 // Custom checksum sub-dialog -------------------------------------------------
 
 const CS_RES0: i32 = 50;

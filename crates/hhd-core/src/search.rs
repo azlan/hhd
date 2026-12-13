@@ -52,39 +52,51 @@ pub fn find_all_from(
     if pattern.is_empty() {
         return Ok(results);
     }
+    // Search defined ranges only: undefined bytes (sparse gaps,
+    // unreadable RAM regions) read as zero but are not real data —
+    // matches there (or spanning a gap) must not be reported.
     let total = doc.len();
     if start >= total {
         return Ok(results);
     }
     let overlap = (pattern.len() as u64).saturating_sub(1);
-    let mut pos = start;
-    let mut prev_tail: Vec<u8> = Vec::new();
-    while pos < total {
-        let want = CHUNK.min(total - pos);
-        let chunk = doc.read_range(pos, want)?;
-        // Search window = previous tail + this chunk; the tail belongs to
-        // the previous position, so drop hits fully inside the tail.
-        let mut window = Vec::with_capacity(prev_tail.len() + chunk.len());
-        window.extend_from_slice(&prev_tail);
-        window.extend_from_slice(&chunk);
-        let window_start = pos - prev_tail.len() as u64;
-        for hit in find_in_slice(&window, pattern, case_insensitive) {
-            let abs = window_start + hit as u64;
-            if abs >= start && results.last() != Some(&abs) {
-                results.push(abs);
-                if let Some(l) = limit {
-                    if results.len() >= l {
-                        return Ok(results);
+    for (seg_start, seg_len) in doc.defined_ranges() {
+        let seg_end = seg_start + seg_len;
+        if seg_end <= start {
+            continue;
+        }
+        let mut pos = start.max(seg_start);
+        let mut prev_tail: Vec<u8> = Vec::new();
+        while pos < seg_end {
+            let want = CHUNK.min(seg_end - pos);
+            let chunk = doc.read_range(pos, want)?;
+            // Search window = previous tail + this chunk; the tail
+            // belongs to the previous position, so drop hits fully
+            // inside the tail. The tail never crosses into the
+            // previous segment (reset per segment), so matches
+            // cannot span an undefined gap.
+            let mut window = Vec::with_capacity(prev_tail.len() + chunk.len());
+            window.extend_from_slice(&prev_tail);
+            window.extend_from_slice(&chunk);
+            let window_start = pos - prev_tail.len() as u64;
+            for hit in find_in_slice(&window, pattern, case_insensitive) {
+                let abs = window_start + hit as u64;
+                if abs >= start && results.last() != Some(&abs) {
+                    results.push(abs);
+                    if let Some(l) = limit {
+                        if results.len() >= l {
+                            return Ok(results);
+                        }
                     }
                 }
             }
+            if chunk.len() <= overlap as usize {
+                prev_tail = chunk;
+            } else {
+                prev_tail = chunk[chunk.len() - overlap as usize..].to_vec();
+            }
+            pos += want.max(1);
         }
-        if chunk.len() <= overlap as usize {
-            prev_tail = chunk;
-        } else {
-            prev_tail = chunk[chunk.len() - overlap as usize..].to_vec();
-        }
-        pos += want.max(1);
     }
     Ok(results)
 }
@@ -410,6 +422,26 @@ mod tests {
         let d = HexDocument::from_memory(data);
         let hits = find_all_from(&d, &[0xAA, 0xBB, 0xCC], 0, false, None).unwrap();
         assert_eq!(hits, vec![64 * 1024 - 1]);
+    }
+
+    #[test]
+    fn search_excludes_undefined() {
+        // Defined "AB" at 0 and "CD" at 0x100, undefined gap between.
+        let d = HexDocument::from_sparse(vec![
+            (0, b"AB".to_vec()),
+            (0x100, b"CD".to_vec()),
+        ]);
+        // Zero patterns live only in the gap (reads as zeros) -> no hits.
+        assert!(find_all_from(&d, &[0, 0], 0, false, None).unwrap().is_empty());
+        // Pattern spanning defined -> gap must not match.
+        assert!(find_all_from(&d, b"AB\x00", 0, false, None).unwrap().is_empty());
+        // Pattern spanning gap -> defined must not match.
+        assert!(find_all_from(&d, b"\x00\x00CD", 0, false, None).unwrap().is_empty());
+        // Genuine in-segment hits still found.
+        assert_eq!(find_all_from(&d, b"AB", 0, false, None).unwrap(), vec![0]);
+        assert_eq!(find_all_from(&d, b"CD", 0, false, None).unwrap(), vec![0x100]);
+        assert_eq!(find_next(&d, b"CD", 0, true, false).unwrap(), Some(0x100));
+        assert_eq!(find_next(&d, b"AB", 0x100, false, false).unwrap(), Some(0));
     }
 
     #[test]

@@ -345,6 +345,36 @@ impl App {
         }
     }
 
+    pub fn open_memory_sections(&mut self, parent: HWND) {
+        let Some(tab) = self.active_tab() else { return };
+        if !tab.doc.is_ram() {
+            self.status_message = "Memory sections are available in RAM documents".into();
+            self.update_status();
+            return;
+        }
+        let regions: Vec<_> = tab
+            .doc
+            .ram_regions()
+            .iter()
+            .filter(|r| r.committed)
+            .cloned()
+            .collect();
+        let caret = tab.caret;
+        if let Some(base) = memory_sections_dialog(parent, regions, caret) {
+            let bpr = self.effective_bpr(self.hex_client_w);
+            if let Some(tab) = self.active_tab_mut() {
+                tab.caret = base;
+                tab.nibble_pos = 0;
+                tab.anchor = None;
+                tab.ensure_visible(bpr);
+            }
+            self.refresh_tabs();
+            self.focus_hex(parent);
+            self.update_status();
+            self.invalidate_hex();
+        }
+    }
+
     /// RAM save: HxD warns that data is written directly without a
     /// backup (undo is lost), then flushes modified bytes through.
     fn save_ram_active(&mut self, parent: HWND) -> bool {

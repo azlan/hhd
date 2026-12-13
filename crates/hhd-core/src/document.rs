@@ -210,6 +210,8 @@ pub struct HexDocument {
     pending_hint: Option<(Offset, u8)>,
     /// `Some((pid, exe name))` for RAM-editor documents (fixed VA space).
     ram: Option<(u32, String)>,
+    /// Region map captured at RAM open (sections picker source).
+    ram_regions: Vec<crate::process::ProcessRegion>,
 }
 
 impl Clone for HexDocument {
@@ -227,6 +229,7 @@ impl Clone for HexDocument {
             group_snapshot: None,
             pending_hint: None,
             ram: self.ram.clone(),
+            ram_regions: self.ram_regions.clone(),
         }
     }
 }
@@ -306,6 +309,7 @@ impl HexDocument {
             group_snapshot: None,
             pending_hint: None,
             ram: None,
+            ram_regions: Vec::new(),
         };
         doc.pieces = if len == 0 {
             Vec::new()
@@ -335,6 +339,7 @@ impl HexDocument {
             group_snapshot: None,
             pending_hint: None,
             ram: None,
+            ram_regions: Vec::new(),
         };
         if len > 0 {
             doc.pieces = vec![Piece {
@@ -371,6 +376,7 @@ impl HexDocument {
             group_snapshot: None,
             pending_hint: None,
             ram: Some((pid, name)),
+            ram_regions: regions,
         };
         doc.saved_pieces = doc.pieces.clone();
         Ok(doc)
@@ -383,6 +389,11 @@ impl HexDocument {
     /// `(pid, exe name)` for RAM documents.
     pub fn ram_info(&self) -> Option<&(u32, String)> {
         self.ram.as_ref()
+    }
+
+    /// Region map captured at RAM open (empty for file documents).
+    pub fn ram_regions(&self) -> &[crate::process::ProcessRegion] {
+        &self.ram_regions
     }
 
     /// Build a sparse document from `(address, data)` segments, with
@@ -400,6 +411,7 @@ impl HexDocument {
             group_snapshot: None,
             pending_hint: None,
             ram: None,
+            ram_regions: Vec::new(),
         };
         let mut cursor: Offset = 0;
         for (addr, data) in segments {
@@ -594,6 +606,23 @@ impl HexDocument {
             cur += p.len;
         }
         None
+    }
+
+    /// Merged `[start, len)` ranges of defined (non-undefined) pieces,
+    /// in document order. Search and RAM-view folding work per range.
+    pub fn defined_ranges(&self) -> Vec<(Offset, u64)> {
+        let mut out: Vec<(Offset, u64)> = Vec::new();
+        let mut cur: u64 = 0;
+        for p in &self.pieces {
+            if !p.undefined && p.len > 0 {
+                match out.last_mut() {
+                    Some(last) if last.0 + last.1 == cur => last.1 += p.len,
+                    _ => out.push((cur, p.len)),
+                }
+            }
+            cur += p.len;
+        }
+        out
     }
 
     pub fn is_undefined(&self, pos: Offset) -> bool {
@@ -1187,9 +1216,9 @@ mod tests {
     fn ram_pieces_layout() {
         use crate::process::ProcessRegion;
         let regions = vec![
-            ProcessRegion { base: 0x10000, end: 0x11000, readable: true, writable: true },
-            ProcessRegion { base: 0x11000, end: 0x12000, readable: true, writable: false },
-            ProcessRegion { base: 0x20000, end: 0x21000, readable: false, writable: false },
+            ProcessRegion { base: 0x10000, end: 0x11000, readable: true, writable: true, committed: true },
+            ProcessRegion { base: 0x11000, end: 0x12000, readable: true, writable: false, committed: true },
+            ProcessRegion { base: 0x20000, end: 0x21000, readable: false, writable: false, committed: true },
         ];
         let pieces = ram_pieces(&regions, 0x30000);
         // gap(0..0x10000 undef) + merged readable(0x10000..0x12000, buf0)
