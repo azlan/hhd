@@ -408,6 +408,42 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
                 }
                 text_out(hdc, g.offset_x, y + 2, &off_text, col_offset, f_offset);
             }
+            // Folded header row (RAM): one "<start> - <end>" row per
+            // unreadable range instead of byte cells.
+            if tab.doc.is_ram() && tab.doc.is_undefined(row_off) {
+                let gap_end = tab
+                    .doc
+                    .defined_ranges()
+                    .into_iter()
+                    .map(|(s, _)| s)
+                    .find(|s| *s > row_off)
+                    .unwrap_or(doc_len);
+                let digits = app.offset_width();
+                let fmt_off = |v: u64| -> String {
+                    match app.offset_base {
+                        OffsetBase::Hex => {
+                            if app.hex_upper {
+                                format!("{v:0digits$X}")
+                            } else {
+                                format!("{v:0digits$x}")
+                            }
+                        }
+                        OffsetBase::Decimal => format!("{v:0digits$}"),
+                        OffsetBase::Octal => format!("{v:0digits$o}"),
+                    }
+                };
+                let label = format!(
+                    "{} - {}",
+                    fmt_off(row_off),
+                    fmt_off(gap_end.saturating_sub(1))
+                );
+                text_out(hdc, g.hex_x, y + 2, &label, col_offset, f_offset);
+                if tab.caret == row_off {
+                    caret_hex = Some((g.hex_x + (col_char_start(0, group) - hs_chars) * cw, y));
+                    caret_text = Some((g.text_x + (0 - hs as i32) * cw, y));
+                }
+                continue;
+            }
             for c in 0..bpr {
                 let idx = (r as usize * bpr + c) as usize;
                 let info = infos.get(idx);
@@ -505,25 +541,31 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
 
         // inspector-range highlight (multi-byte types only, and only
         // while the inspector pane is actually visible)
-        if app.show_inspector && tab.caret < doc_len && !tab.doc.is_ram() {
+        if app.show_inspector && tab.caret < doc_len {
             if let Some((hl_start, hl_len)) = app.inspector_highlight(tab) {
                 let hl_end = (hl_start + hl_len as u64).min(doc_len);
                 if hl_end > hl_start {
                     let mut seg = hl_start;
                     while seg < hl_end {
-                        let row = seg / bpr as u64;
-                        let r = row as i64 - tab.scroll_row as i64;
+                        let disp = tab.disp_row_of(bpr, seg);
+                        let r = disp as i64 - tab.scroll_row as i64;
                         if r < 0 {
-                            seg = ((row + 1) * bpr as u64).min(hl_end);
+                            seg = tab.va_row_start(bpr, disp + 1).min(hl_end);
                             continue;
                         }
                         if r as u64 >= visible_rows {
                             break;
                         }
+                        let row_start = tab.va_row_start(bpr, disp);
+                        if tab.doc.is_undefined(seg) {
+                            // Folded gap (RAM): skip to the next display row.
+                            seg = tab.va_row_start(bpr, disp + 1).min(hl_end);
+                            continue;
+                        }
                         let y = row_h + r as i32 * row_h;
-                        let row_end = ((row + 1) * bpr as u64).min(hl_end);
-                        let c0 = (seg - row * bpr as u64) as usize;
-                        let c1 = (row_end - row * bpr as u64) as usize;
+                        let row_end = (row_start + bpr as u64).min(hl_end);
+                        let c0 = (seg - row_start) as usize;
+                        let c1 = (row_end - row_start) as usize;
                         if c1 > 0 {
                             unsafe {
                                 let pen = CreatePen(PS_SOLID, 2, COL_HL);

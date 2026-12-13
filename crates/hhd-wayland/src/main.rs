@@ -1555,6 +1555,40 @@ impl Editor {
                     let _ = ctx.fill();
                 }
             }
+            // Folded header row (RAM): one "<start> - <end>" row per
+            // unreadable range instead of byte cells.
+            if self.doc.is_ram() && self.doc.is_undefined(row_start) {
+                let gap_end = self
+                    .doc
+                    .defined_ranges()
+                    .into_iter()
+                    .map(|(s, _)| s)
+                    .find(|s| *s > row_start)
+                    .unwrap_or(self.len());
+                let label = format!(
+                    "{} - {}",
+                    fmt_offset_case(row_start, opts.offset_base, opts.hex_upper),
+                    fmt_offset_case(gap_end.saturating_sub(1), opts.offset_base, opts.hex_upper)
+                );
+                draw_str(
+                    ctx,
+                    self.byte_hex_x(0),
+                    baseline,
+                    &label,
+                    cols,
+                    opts.font_size,
+                    family,
+                    opts.font_face.as_ref(),
+                    opts.fmt.offset_bold,
+                    opts.fmt.offset_italic,
+                    opts.fmt.offset_underline,
+                );
+                if self.caret == row_start {
+                    cur_hex = Some((self.byte_hex_x(0), y_top));
+                    cur_text = Some((self.byte_text_x(0), y_top));
+                }
+                continue;
+            }
             let infos = if vis > 0 && vis_start <= self.len() {
                 self.doc.read_range_info(vis_start, vis).unwrap_or_default()
             } else {
@@ -1685,13 +1719,13 @@ impl Editor {
 
         // Inspector byte-range highlight: blue outline around the
         // selected row's bytes, segmented per row (both columns).
-        if let Some((hstart, hlen)) = highlight.filter(|_| !self.doc.is_ram()) {
+        if let Some((hstart, hlen)) = highlight {
             let hend = hstart + hlen;
             ctx.set_source_rgb(61.0 / 255.0, 174.0 / 255.0, 233.0 / 255.0);
             ctx.set_line_width(1.5);
             for r in 0..rows {
                 let row_idx = self.scroll_row + r;
-                let row_start = row_idx * bpr;
+                let row_start = self.va_row_start(row_idx);
                 let vis_start = row_start + hs;
                 let row_end = vis_start + vis;
                 if row_end <= hstart || vis_start >= hend || vis == 0 {
@@ -8974,7 +9008,7 @@ impl App {
                 *scroll = scroll.clamp(0.0, max_first as f64);
                 let mut sb_dragging = false;
                 if total > vis {
-                    let sb_rect = Rect::new(list_rect.right() - 12.0, list_rect.y, 12.0, list_rect.h);
+                    let sb_rect = Rect::new(list_rect.right() - 16.0, list_rect.y, 16.0, list_rect.h);
                     if let Some((px, py)) = ui.st.press {
                         if sb_rect.contains(px, py) {
                             let ratio = ((py - sb_rect.y) / sb_rect.h.max(1.0)).clamp(0.0, 1.0);
@@ -9184,7 +9218,7 @@ impl App {
                 // a drag doesn't also select rows on release.
                 let mut sb_dragging = false;
                 if total > vis {
-                    let sb_rect = Rect::new(list_rect.right() - 12.0, list_rect.y, 12.0, list_rect.h);
+                    let sb_rect = Rect::new(list_rect.right() - 16.0, list_rect.y, 16.0, list_rect.h);
                     // Jump on the press itself: with press+release
                     // batched into one frame, h_splitter clears its
                     // active state and returns None without applying.

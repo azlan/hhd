@@ -625,44 +625,78 @@ impl HexDocument {
         out
     }
 
-    /// Number of display rows (VA-aligned `bpr` rows intersecting
-    /// defined ranges) — RAM-view folding skips undefined rows.
+    /// Pieces merged into alternating defined/undefined runs:
+    /// `(start, len, defined)`. Basis of the display-row mapping.
+    fn display_runs(&self) -> Vec<(Offset, u64, bool)> {
+        let mut runs: Vec<(Offset, u64, bool)> = Vec::new();
+        let mut cur: u64 = 0;
+        for p in &self.pieces {
+            if p.len == 0 {
+                continue;
+            }
+            let defined = !p.undefined;
+            match runs.last_mut() {
+                Some(last) if last.2 == defined && last.0 + last.1 == cur => last.1 += p.len,
+                _ => runs.push((cur, p.len, defined)),
+            }
+            cur += p.len;
+        }
+        runs
+    }
+
+    /// Number of display rows under RAM folding: VA-aligned `bpr`
+    /// rows for defined ranges plus ONE header row per undefined
+    /// run (HxD's folded-range row).
     pub fn display_row_count(&self, bpr: u64) -> u64 {
         let bpr = bpr.max(1);
-        self.defined_ranges()
+        self.display_runs()
             .iter()
-            .map(|(s, l)| (s + l - 1) / bpr - s / bpr + 1)
+            .map(|(s, l, def)| {
+                if *def {
+                    (s + l - 1) / bpr - s / bpr + 1
+                } else {
+                    1
+                }
+            })
             .sum()
     }
 
-    /// VA start of display row `disp_row` (see `display_row_count`).
+    /// VA start of display row `disp_row` (see `display_row_count`);
+    /// header rows map to their undefined range's start.
     pub fn display_row_offset(&self, bpr: u64, disp_row: u64) -> Option<Offset> {
         let bpr = bpr.max(1);
         let mut acc: u64 = 0;
-        for (s, l) in self.defined_ranges() {
-            let rows = (s + l - 1) / bpr - s / bpr + 1;
-            if disp_row < acc + rows {
-                return Some((s / bpr + (disp_row - acc)) * bpr);
+        for (s, l, def) in self.display_runs() {
+            if def {
+                let rows = (s + l - 1) / bpr - s / bpr + 1;
+                if disp_row < acc + rows {
+                    return Some((s / bpr + (disp_row - acc)) * bpr);
+                }
+                acc += rows;
+            } else {
+                if disp_row == acc {
+                    return Some(s);
+                }
+                acc += 1;
             }
-            acc += rows;
         }
         None
     }
 
-    /// Display row containing `offset`; offsets in undefined gaps map
-    /// to the next defined row (or the last row past the end).
+    /// Display row containing `offset`; offsets inside an undefined
+    /// run map to that run's header row.
     pub fn offset_display_row(&self, bpr: u64, offset: Offset) -> u64 {
         let bpr = bpr.max(1);
         let mut acc: u64 = 0;
-        for (s, l) in self.defined_ranges() {
+        for (s, l, def) in self.display_runs() {
             let e = s + l;
             if offset < e {
-                if offset >= s {
+                if def && offset >= s {
                     return acc + (offset / bpr - s / bpr);
                 }
                 return acc;
             }
-            acc += (e - 1) / bpr - s / bpr + 1;
+            acc += if def { (e - 1) / bpr - s / bpr + 1 } else { 1 };
         }
         acc.saturating_sub(1)
     }
@@ -1300,14 +1334,17 @@ mod tests {
             (0x100, b"CD".to_vec()),
         ]);
         assert_eq!(d.defined_ranges(), vec![(0, 2), (0x100, 2)]);
-        assert_eq!(d.display_row_count(16), 2);
+        // Display rows: defined @0, ONE header row for the gap @2,
+        // defined @0x100.
+        assert_eq!(d.display_row_count(16), 3);
         assert_eq!(d.display_row_offset(16, 0), Some(0));
-        assert_eq!(d.display_row_offset(16, 1), Some(0x100));
-        assert_eq!(d.display_row_offset(16, 2), None);
+        assert_eq!(d.display_row_offset(16, 1), Some(2));
+        assert_eq!(d.display_row_offset(16, 2), Some(0x100));
+        assert_eq!(d.display_row_offset(16, 3), None);
         assert_eq!(d.offset_display_row(16, 0), 0);
-        assert_eq!(d.offset_display_row(16, 0x50), 1); // gap -> next defined row
-        assert_eq!(d.offset_display_row(16, 0x105), 1);
-        assert_eq!(d.offset_display_row(16, 0x9999), 1); // past end -> last row
+        assert_eq!(d.offset_display_row(16, 0x50), 1); // gap -> its header row
+        assert_eq!(d.offset_display_row(16, 0x105), 2);
+        assert_eq!(d.offset_display_row(16, 0x9999), 2); // past end -> last row
     }
 
     #[test]
