@@ -267,7 +267,19 @@ Pinned deps (do not casually upgrade): `rfd` 0.15, `iced-x86` 1.21+,
   `DISPLAY=:0` in the daemon env or its absolute device size is
   wrong) for typing/keys (evdev codes: Up103 Down108 Home102
   End107 Return28 Delete111 Ctrl29 A30 — one `type` call per field,
-  no portal reconnects). Wrap every wdotool call in `timeout 20`
+  no portal reconnects). **Drags (button held across moves):**
+  wdotool `mousedown`/`mousemove`/`mouseup` in separate invocations
+  does NOT hold a drag (fresh libei device per call; the app sees
+  press+release, so only press-jump fires). For real drags use
+  **python-evdev** (`sudo dnf install python3-evdev` — dnf is in the
+  passwordless scope; guest user is in the `input` group): one
+  python process creates a `UInput` absolute pointer (ABS_X
+  0..1919, ABS_Y 0..1079 for this VM's 1920x1080 logical screen,
+  BTN_LEFT), then move/press/step-move/release with `syn()` between
+  steps — button state persists within the process. Proven
+  2026-12-13 for the scrollbar thumb-drag test (press thumb, steps
+  to y=540, release → view scrolled proportionally, persisted).
+  Wrap every wdotool call in `timeout 20`
   and `pkill -x wdotool` between phases: repeated invocations can
   stall on portal reconnects and leave zombie wdotool processes
   that wedge later calls; keep chains short (one action +
