@@ -1222,6 +1222,11 @@ impl App {
                 let txt = self.effective_bpr_pub().to_string();
                 let w = wide(&txt);
                 SendMessageW(self.bpr_combo, WM_SETTEXT, 0, w.as_ptr() as isize);
+                // WM_SETTEXT leaves the combo edit text selected
+                // (the "16" highlighted on startup); collapse the
+                // selection to the end. 0x00B1 = EM_SETSEL.
+                let len = txt.len();
+                SendMessageW(self.bpr_combo, 0x00B1, len, len as isize);
             }
             if !self.charset_combo.is_null() {
                 let sel = hhd_core::encoding::TextCharset::ALL.iter().position(|c| *c == self.charset).unwrap_or(0);
@@ -1717,15 +1722,15 @@ impl App {
             let cy = s(5);
             let tb_center = by + btn_h / 2;
             if !self.bpr_combo.is_null() {
-                place_combo_centered(self.bpr_combo, x, s(58), tb_center, combo_h, cy);
+                place_combo_centered(self.bpr_combo, x, s(58), tb_center, combo_h, cy, self.ui_font);
                 x += s(62);
             }
             if !self.charset_combo.is_null() {
-                place_combo_centered(self.charset_combo, x, s(170), tb_center, combo_h, cy);
+                place_combo_centered(self.charset_combo, x, s(170), tb_center, combo_h, cy, self.ui_font);
                 x += s(174);
             }
             if !self.base_combo.is_null() {
-                place_combo_centered(self.base_combo, x, s(62), tb_center, combo_h, cy);
+                place_combo_centered(self.base_combo, x, s(62), tb_center, combo_h, cy, self.ui_font);
             }
 
             // results pane
@@ -1754,7 +1759,7 @@ impl App {
                 vis(self.res_expected_label, exp_visible);
                 if is_check {
                     if !self.res_doc.is_null() {
-                        place_combo_centered(self.res_doc, s(8), (w - s(92)).max(s(60)), row_y + s(12), s(22), row_y);
+                        place_combo_centered(self.res_doc, s(8), (w - s(92)).max(s(60)), row_y + s(12), s(22), row_y, self.ui_font);
                     }
                     if !self.res_refresh.is_null() {
                         MoveWindow(self.res_refresh, w - s(84), row_y, s(76), s(24), 1);
@@ -1861,16 +1866,65 @@ pub fn create_child(parent: HWND, class: &str, text: &str, style: WINDOW_STYLE, 
 /// on `center_y`: comctl ignores the requested height, so measure
 /// the real rect after a provisional move and re-centre.
 #[cfg(windows)]
-fn place_combo_centered(hwnd: HWND, x: i32, w: i32, center_y: i32, req_h: i32, top_y: i32) {
+fn place_combo_centered(hwnd: HWND, x: i32, w: i32, center_y: i32, req_h: i32, top_y: i32, font: HFONT) {
     unsafe {
         if hwnd.is_null() {
             return;
         }
-        MoveWindow(hwnd, x, top_y, w, req_h, 1);
+        // Toolbar combos 6px taller: comctl derives the window
+        // height from the edit-box item height (itemheight+6)
+        // and resets it on MoveWindow, so re-apply every layout.
+        // Never MoveWindow(req_h) here: at >100% DPI req_h
+        // exceeds the derived height and comctl honors it,
+        // leaving dead space under the top-anchored button.
+        // Target item height comes from font metrics (native
+        // item height = tmHeight+2, measured; reading
+        // CB_GETITEMHEIGHT is unreliable: owner-drawn combos
+        // report their creation-height-derived value instead).
+        // GWLP_USERDATA caches the computed base (unused
+        // otherwise on these controls).
+        // (+6 rather than +4: the first extra pixels land below
+        // the text; +6 puts a pixel above it too.)
+        let _ = (req_h, top_y);
+        let mut base = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+        if base == 0 {
+            if !font.is_null() {
+                let dc = GetDC(hwnd);
+                if !dc.is_null() {
+                    let old = SelectObject(dc, font as HGDIOBJ);
+                    let mut tm = std::mem::zeroed::<TEXTMETRICW>();
+                    if GetTextMetricsW(dc, &mut tm) != 0 && tm.tmHeight > 2 {
+                        // Native item height = tmHeight + 2 (measured).
+                        base = tm.tmHeight as isize + 2;
+                    }
+                    SelectObject(dc, old);
+                    ReleaseDC(hwnd, dc);
+                }
+            }
+            if base > 0 {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, base);
+                // List items get a moderately taller height
+                // (base+2; their font-default height reads cramped
+                // against the taller selection field, full +6 was
+                // too airy).
+                let count = SendMessageW(hwnd, CB_GETCOUNT, 0, 0).max(0);
+                for i in 0..count {
+                    SendMessageW(hwnd, CB_SETITEMHEIGHT, i as usize, base + 2);
+                }
+            }
+        }
+        if base > 0 {
+            SendMessageW(hwnd, CB_SETITEMHEIGHT, usize::MAX, base + 6);
+        }
         let mut r = std::mem::zeroed::<RECT>();
         GetWindowRect(hwnd, &mut r);
         let hh = (r.bottom - r.top).max(1);
-        MoveWindow(hwnd, x, center_y - hh / 2, w, hh, 1);
+        // 1px below exact center: native combo text is anchored
+        // to the edit-box top (pad invariant), so this is what
+        // puts a pixel above the text relative to the buttons.
+        MoveWindow(hwnd, x, center_y - hh / 2 + 1, w, hh, 1);
+        // (Editable bpr combo text centering is handled by the
+        // edit-child paint subclass, not here.)
     }
 }
 
@@ -1914,20 +1968,21 @@ fn build_children(app: &mut App, parent: HWND) {
         subclass_toolbar_button(app.adapt_btn);
         add_tooltip(parent, app.adapt_btn, "Adapt to window width");
         // combos
-        app.bpr_combo = create_child(parent, "COMBOBOX", &app.bytes_per_row.to_string(), 0x0002 | WS_TABSTOP | WS_VSCROLL, s(300), s(5), s(58), s(22), IDC_BPR_COMBO, WS_EX_CLIENTEDGE, uif);
+        app.bpr_combo = create_child(parent, "COMBOBOX", &app.bytes_per_row.to_string(), 0x0012 | WS_TABSTOP | WS_VSCROLL, s(300), s(5), s(58), s(22), IDC_BPR_COMBO, WS_EX_CLIENTEDGE, uif); // DROPDOWN|OWNERDRAWFIXED
         for it in ["8", "16", "32", "48", "64", "128"] {
             let wbuf = wide(it);
             SendMessageW(app.bpr_combo, CB_ADDSTRING, 0, wbuf.as_ptr() as isize);
         }
         add_tooltip(parent, app.bpr_combo, "Bytes per row");
+        subclass_bpr_edit(app.bpr_combo);
         let cs_labels: Vec<&str> = hhd_core::encoding::TextCharset::ALL.iter().map(|c| c.label()).collect();
-        app.charset_combo = create_child(parent, "COMBOBOX", "", 0x0003 | WS_TABSTOP | WS_VSCROLL, s(400), s(5), s(170), s(22), IDC_CHARSET_COMBO, WS_EX_CLIENTEDGE, uif);
+        app.charset_combo = create_child(parent, "COMBOBOX", "", 0x0013 | WS_TABSTOP | WS_VSCROLL, s(400), s(5), s(170), s(22), IDC_CHARSET_COMBO, WS_EX_CLIENTEDGE, uif); // DROPDOWNLIST|OWNERDRAWFIXED
         for it in &cs_labels {
             let wbuf = wide(it);
             SendMessageW(app.charset_combo, CB_ADDSTRING, 0, wbuf.as_ptr() as isize);
         }
         add_tooltip(parent, app.charset_combo, "Text encoding");
-        app.base_combo = create_child(parent, "COMBOBOX", "", 0x0003 | WS_TABSTOP | WS_VSCROLL, s(600), s(5), s(62), s(22), IDC_BASE_COMBO, WS_EX_CLIENTEDGE, uif);
+        app.base_combo = create_child(parent, "COMBOBOX", "", 0x0013 | WS_TABSTOP | WS_VSCROLL, s(600), s(5), s(62), s(22), IDC_BASE_COMBO, WS_EX_CLIENTEDGE, uif); // DROPDOWNLIST|OWNERDRAWFIXED
         for it in ["hex", "dec", "oct"] {
             let wbuf = wide(it);
             SendMessageW(app.base_combo, CB_ADDSTRING, 0, wbuf.as_ptr() as isize);
@@ -2896,9 +2951,270 @@ fn subclass_tabs(hwnd: HWND) {
     }
 }
 
+/// Custom paint for the editable bpr combo's edit child: native
+/// EDIT text is top-anchored, so draw bg + text (with selection)
+/// shifted down 1 logical px to match the owner-drawn combos'
+/// centered text. The system caret is hidden while focused; we
+/// draw a static caret at the (shifted) text position instead.
+#[cfg(windows)]
+unsafe extern "system" fn bpr_edit_subclass_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize, _id: usize, _data: usize) -> LRESULT {
+    unsafe {
+        const WM_PAINT: u32 = 0x000F;
+        const WM_SETFOCUS: u32 = 0x0007;
+        const EM_GETSEL: u32 = 0x00B0;
+        if msg == WM_SETFOCUS {
+            let r = DefSubclassProc(hwnd, msg, wp, lp);
+            HideCaret(hwnd);
+            return r;
+        }
+        if msg == WM_PAINT {
+            let parent = GetParent(hwnd);
+            let grand = if parent.is_null() { hwnd } else { GetParent(parent) };
+            let app_ptr = GetWindowLongPtrW(grand, GWLP_USERDATA) as *mut App;
+            let dpi = if app_ptr.is_null() { 96 } else { (*app_ptr).dpi.max(96) };
+            let dy = crate::dialogs::scale(1, dpi);
+            let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !hdc.is_null() {
+                let mut rc = std::mem::zeroed::<RECT>();
+                GetClientRect(hwnd, &mut rc);
+                let brush = CreateSolidBrush(GetSysColor(COLOR_WINDOW));
+                let mut bg = rc;
+                FillRect(hdc, &mut bg, brush);
+                DeleteObject(brush as HGDIOBJ);
+                let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
+                let old_font = if font.is_null() {
+                    0 as HFONT
+                } else {
+                    SelectObject(hdc, font as HGDIOBJ) as HFONT
+                };
+                let mut tm = std::mem::zeroed::<TEXTMETRICW>();
+                GetTextMetricsW(hdc, &mut tm);
+                let mut buf = vec![0u16; 256];
+                let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), 256).max(0) as usize;
+                let (sel_start, sel_end) = {
+                    let mut a: i32 = 0;
+                    let mut b: i32 = 0;
+                    SendMessageW(hwnd, EM_GETSEL, &mut a as *mut i32 as usize, &mut b as *mut i32 as isize);
+                    (a.max(0) as usize, b.max(0) as usize)
+                };
+                let focused = GetFocus() == hwnd;
+                let x0 = crate::dialogs::scale(2, dpi);
+                let y0 = crate::dialogs::scale(1, dpi) + dy;
+                let text_w = |hdc: HDC, s: &[u16]| -> i32 {
+                    let mut sz = std::mem::zeroed::<SIZE>();
+                    if !s.is_empty() {
+                        GetTextExtentPoint32W(hdc, s.as_ptr(), s.len() as i32, &mut sz);
+                    }
+                    sz.cx
+                };
+                SetBkMode(hdc, TRANSPARENT as i32);
+                // pre-selection segment
+                SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
+                if sel_start > 0 {
+                    TextOutW(hdc, x0, y0, buf.as_ptr(), sel_start as i32);
+                }
+                // selected segment
+                let mut x = x0 + text_w(hdc, &buf[..sel_start.min(n)]);
+                if sel_end > sel_start {
+                    let w = text_w(hdc, &buf[sel_start..sel_end.min(n)]);
+                    let mut sr = RECT {
+                        left: x,
+                        top: 0,
+                        right: x + w,
+                        bottom: rc.bottom,
+                    };
+                    let hb = CreateSolidBrush(GetSysColor(COLOR_HIGHLIGHT));
+                    FillRect(hdc, &mut sr, hb);
+                    DeleteObject(hb as HGDIOBJ);
+                    SetTextColor(hdc, GetSysColor(COLOR_HIGHLIGHTTEXT));
+                    TextOutW(hdc, x, y0, buf.as_ptr().add(sel_start), (sel_end - sel_start) as i32);
+                    x += w;
+                }
+                // post-selection segment
+                SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
+                if sel_end < n {
+                    TextOutW(hdc, x, y0, buf.as_ptr().add(sel_end), (n - sel_end) as i32);
+                }
+                // static caret at the shifted caret position
+                if focused {
+                    let caret_pos = sel_end.min(n);
+                    let cx = x0 + text_w(hdc, &buf[..caret_pos]);
+                    let pen = CreatePen(PS_SOLID, 1, GetSysColor(COLOR_WINDOWTEXT));
+                    let oldp = SelectObject(hdc, pen as HGDIOBJ);
+                    let nb = GetStockObject(NULL_BRUSH);
+                    let oldb = SelectObject(hdc, nb);
+                    Rectangle(hdc, cx, y0, cx + 1, y0 + tm.tmHeight);
+                    SelectObject(hdc, oldb);
+                    SelectObject(hdc, oldp);
+                    DeleteObject(pen as HGDIOBJ);
+                }
+                if !font.is_null() {
+                    SelectObject(hdc, old_font as HGDIOBJ);
+                }
+                EndPaint(hwnd, &mut ps);
+                return 0;
+            }
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
+
+static mut FOUND_EDIT: HWND = 0 as HWND;
+
+#[cfg(windows)]
+unsafe extern "system" fn find_edit_cb(hwnd: HWND, _lp: isize) -> i32 {
+    unsafe {
+        let mut cls = [0u16; 16];
+        let n = GetClassNameW(hwnd, cls.as_mut_ptr(), 16);
+        if n == 4 && &cls[..4] == [b'E' as u16, b'd' as u16, b'i' as u16, b't' as u16] {
+            FOUND_EDIT = hwnd;
+            return 0;
+        }
+        1
+    }
+}
+
+#[cfg(windows)]
+fn subclass_bpr_edit(combo: HWND) {
+    unsafe {
+        FOUND_EDIT = 0 as HWND;
+        EnumChildWindows(combo, Some(find_edit_cb), 0);
+        if !FOUND_EDIT.is_null() {
+            SetWindowSubclass(FOUND_EDIT, bpr_edit_subclass_proc as *const () as isize, 1, 0);
+        }
+    }
+}
+
+#[cfg(windows)]
+/// Owner-drawn toolbar combos: native combo text is
+/// top-anchored, so we draw the selection field and list
+/// items with vertically centered text instead.
+#[cfg(windows)]
+fn draw_combo_item(app: &App, dis: &DRAWITEMSTRUCT) {
+    unsafe {
+        let hdc = dis.hDC;
+        let rc = dis.rcItem;
+        let hwnd = dis.hwndItem;
+        // WM_GETFONT on the combo proved unreliable here (null ->
+        // stock-font garbage); the toolbar font is ours anyway.
+        let combo_font = app.ui_font;
+        let old_font = if combo_font.is_null() {
+            0 as HFONT
+        } else {
+            SelectObject(hdc, combo_font as HGDIOBJ) as HFONT
+        };
+        SetBkMode(hdc, TRANSPARENT as i32);
+        // Known item labels (CB_GETLBTEXT proved unreliable on
+        // owner-drawn combos here). Field draws are inset by the
+        // client edge (rc.left > 0); list items start at left=0.
+        // Both carry itemID = the item index (field: current sel).
+        let item_text: Vec<u16> = match dis.CtlID as i32 {
+            IDC_CHARSET_COMBO => hhd_core::encoding::TextCharset::ALL
+                .get(dis.itemID as usize)
+                .map(|c| wide(c.label()))
+                .unwrap_or_default(),
+            IDC_BASE_COMBO => ["hex", "dec", "oct"]
+                .get(dis.itemID as usize)
+                .map(|s| wide(s))
+                .unwrap_or_default(),
+            IDC_BPR_COMBO => ["8", "16", "32", "48", "64", "128"]
+                .get(dis.itemID as usize)
+                .map(|s| wide(s))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let item_len = item_text.len().saturating_sub(1) as i32;
+        if rc.left == 0 {
+            // Dropdown list item.
+            let selected = (dis.itemState & ODS_SELECTED) != 0;
+            let disabled = (dis.itemState & ODS_DISABLED) != 0;
+            let bg = if selected {
+                GetSysColor(COLOR_HIGHLIGHT)
+            } else {
+                GetSysColor(COLOR_WINDOW)
+            };
+            let brush = CreateSolidBrush(bg);
+            let mut r2 = rc;
+            FillRect(hdc, &mut r2, brush);
+            DeleteObject(brush as HGDIOBJ);
+            let fg = if disabled {
+                GetSysColor(COLOR_GRAYTEXT)
+            } else if selected {
+                GetSysColor(COLOR_HIGHLIGHTTEXT)
+            } else {
+                GetSysColor(COLOR_WINDOWTEXT)
+            };
+            SetTextColor(hdc, fg);
+            let mut tr = rc;
+            tr.left += crate::dialogs::scale(3, app.dpi);
+            DrawTextW(
+                hdc,
+                item_text.as_ptr(),
+                item_len,
+                &mut tr,
+                DT_VCENTER | DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS,
+            );
+            if (dis.itemState & ODS_FOCUS) != 0 {
+                let mut fr = rc;
+                fr.left += 1;
+                fr.top += 1;
+                fr.right -= 1;
+                fr.bottom -= 1;
+                DrawFocusRect(hdc, &mut fr);
+            }
+        } else {
+            // Selection field: white field + centered text. The
+            // dropdown button is NOT part of rcItem (the combo
+            // paints it natively outside the client-edge inset),
+            // so owner-draw must not draw a button here.
+            let disabled = (dis.itemState & ODS_DISABLED) != 0;
+            let brush = CreateSolidBrush(GetSysColor(COLOR_WINDOW));
+            let mut field = rc;
+            FillRect(hdc, &mut field, brush);
+            DeleteObject(brush as HGDIOBJ);
+            SetTextColor(
+                hdc,
+                if disabled {
+                    GetSysColor(COLOR_GRAYTEXT)
+                } else {
+                    GetSysColor(COLOR_WINDOWTEXT)
+                },
+            );
+            // Editable bpr combo: field text is the typed value,
+            // not the item label.
+            let mut field_text = item_text.clone();
+            if dis.CtlID as i32 == IDC_BPR_COMBO {
+                let mut buf = vec![0u16; 64];
+                let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), 64).max(0) as usize;
+                buf.truncate(n);
+                buf.push(0);
+                field_text = buf;
+            }
+            let field_len = field_text.len().saturating_sub(1) as i32;
+            let mut tr = field;
+            tr.left += crate::dialogs::scale(3, app.dpi);
+            DrawTextW(
+                hdc,
+                field_text.as_ptr(),
+                field_len,
+                &mut tr,
+                DT_VCENTER | DT_SINGLELINE | DT_LEFT | DT_END_ELLIPSIS,
+            );
+        }
+        if !combo_font.is_null() {
+            SelectObject(hdc, old_font as HGDIOBJ);
+        }
+    }
+}
+
 #[cfg(windows)]
 fn draw_item(app: &App, dis: &DRAWITEMSTRUCT) {
     unsafe {
+        if dis.CtlType == ODT_COMBOBOX as u32 {
+            draw_combo_item(app, dis);
+            return;
+        }
         let hdc = dis.hDC;
         let rc = &dis.rcItem;
         let pressed = (dis.itemState & ODS_SELECTED) != 0;

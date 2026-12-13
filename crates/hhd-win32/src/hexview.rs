@@ -465,7 +465,7 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
                 let old = SelectObject(hdc, pen as HGDIOBJ);
                 let brush = GetStockObject(NULL_BRUSH);
                 let oldb = SelectObject(hdc, brush);
-                Rectangle(hdc, bx, y + 1, bx + cw, y + row_h - 1);
+                Rectangle(hdc, bx, y + 3, bx + cw, y + row_h - 3);
                 SelectObject(hdc, oldb);
                 SelectObject(hdc, old);
                 DeleteObject(pen as HGDIOBJ);
