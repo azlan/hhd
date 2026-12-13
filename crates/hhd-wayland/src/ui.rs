@@ -1008,8 +1008,8 @@ impl<'a> Ui<'a> {
         let ax = r.right() - 14.0;
         let ay = r.y + r.h / 2.0;
         self.ctx.set_source_rgb(self.st.palette.text_dim.0, self.st.palette.text_dim.1, self.st.palette.text_dim.2);
-        self.ctx.move_to(ax - 4.0, ay - 2.5);
-        self.ctx.line_to(ax + 4.0, ay - 2.5);
+        self.ctx.move_to(ax - 4.0, ay - 3.0);
+        self.ctx.line_to(ax + 4.0, ay - 3.0);
         self.ctx.line_to(ax, ay + 3.0);
         self.ctx.close_path();
         let _ = self.ctx.fill();
@@ -1257,12 +1257,12 @@ impl<'a> Ui<'a> {
                     let fg = if self.st.open_submenu.as_deref() == Some(id.as_str()) { self.st.palette.on_accent } else { self.st.palette.text };
                     self.text(ix + 24.0, self.line_top(Rect::new(ix, iy, iw, ITEM_H), 13.0), label, FontKind::Sans, 13.0, fg);
                     // submenu arrow (drawn; ▶ may be missing in some fonts)
-                    let ax = ix + iw - 13.0;
-                    let ay = iy + ITEM_H / 2.0;
+                    let tip_x = ix + iw + pad - 12.0;
+                    let ay = iy + ITEM_H / 2.0 + 0.5;
                     self.ctx.set_source_rgb(fg.0, fg.1, fg.2);
-                    self.ctx.move_to(ax - 3.0, ay - 4.0);
-                    self.ctx.line_to(ax - 3.0, ay + 4.0);
-                    self.ctx.line_to(ax + 3.5, ay);
+                    self.ctx.move_to(tip_x - 7.0, ay - 4.5);
+                    self.ctx.line_to(tip_x - 7.0, ay + 4.5);
+                    self.ctx.line_to(tip_x, ay);
                     self.ctx.close_path();
                     let _ = self.ctx.fill();
                     if self.st.open_submenu.as_deref() == Some(id.as_str()) {
