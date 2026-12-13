@@ -488,6 +488,7 @@ pub unsafe extern "system" fn inspector_wndproc(hwnd: HWND, msg: u32, wp: usize,
                                     tab.move_to(target, bpr, false);
                                 }
                                 app.reset_blink();
+                                app.update_status();
                                 app.invalidate_all();
                                 return 0;
                             }

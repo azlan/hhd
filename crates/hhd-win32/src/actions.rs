@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::Controls::Dialogs::*;
+use windows_sys::Win32::UI::Controls::{TCIF_TEXT, TCITEMW, TCM_SETITEMW, TCM_SETCURSEL};
 use windows_sys::Win32::UI::Controls::NMHDR;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -1094,6 +1095,20 @@ impl App {
             }
         }
         self.find_status = format!("{} hit(s)", self.search_results.len());
+        // Sync the dock tab control + list with the new state (mirrors the
+        // View-menu pane toggle; without this the dock keeps painting the
+        // stale Checksum tab with the old hit count).
+        if !self.res_tab_hwnd.is_null() {
+            unsafe {
+                SendMessageW(self.res_tab_hwnd, TCM_SETCURSEL, 1, 0);
+                let lbl = format!("Search ({} hits)", self.search_results.len());
+                let buf = wide(&lbl);
+                let mut tc = TCITEMW { mask: TCIF_TEXT, dwState: 0, dwStateMask: 0, pszText: buf.as_ptr() as *mut u16, cchTextMax: 0, iImage: -1, lParam: 0 };
+                SendMessageW(self.res_tab_hwnd, TCM_SETITEMW, 1, &mut tc as *mut _ as isize);
+            }
+        }
+        self.layout_all(parent);
+        self.refresh_results_list();
     }
 
     fn apply_replace_range(&mut self, parent: HWND, s: Offset, e: Offset, repl: Vec<u8>) {

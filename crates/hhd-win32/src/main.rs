@@ -3669,17 +3669,16 @@ impl App {
                 true
             }
             0x30..=0x39 if ctrl => {
-                // bookmarks Ctrl+0-9 set, Ctrl+Shift+0-9 go
+                // bookmarks Ctrl+Shift+0-9 set, Ctrl+0-9 go (HxD convention)
                 let d = (vk - 0x30) as usize;
                 if shift {
-                    let target = self.active_tab().and_then(|t| t.bookmarks[d]);
-                    if let Some(off) = target {
-                        if let Some(t) = self.active_tab_mut() {
-                            t.move_to(off, bpr, false);
-                        }
+                    if let Some(t) = self.active_tab_mut() {
+                        t.bookmarks[d] = Some(t.caret);
                     }
-                } else if let Some(t) = self.active_tab_mut() {
-                    t.bookmarks[d] = Some(t.caret);
+                } else if let Some(off) = self.active_tab().and_then(|t| t.bookmarks[d]) {
+                    if let Some(t) = self.active_tab_mut() {
+                        t.move_to(off, bpr, false);
+                    }
                 }
                 self.update_status();
                 true
