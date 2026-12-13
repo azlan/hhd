@@ -233,7 +233,9 @@ pub fn encode_int_patterns(
     }
 }
 
-/// Encode a decimal float search value into its byte pattern.
+/// Encode a decimal float search value into its byte pattern. (HxD's
+/// float search always encodes little-endian, ignoring its byte-order
+/// setting; frontends here pass the numeric-search byte order instead.)
 pub fn encode_float_pattern(
     kind: FloatKind,
     text: &str,
@@ -279,9 +281,10 @@ fn frexp_norm(v: f64) -> (f64, i32) {
 
 /// Turbo Pascal / Delphi 48-bit Real (little-endian bit layout): mantissa
 /// 39 bits (integer bit explicit), exponent 8 bits at bit 39 (bias 129),
-/// sign at bit 47. Note: HxD's Real search did not match these standard
-/// bytes in probing (nor standard x87 for Extended); encodings kept
-/// standard as the best available approximation.
+/// sign at bit 47. Deliberately NOT HxD-compatible: live-probed HxD 2.5
+/// Real search emits [exp8][mantissa52>>13 LE] with the implicit bit
+/// dropped ("1.5" -> 81 00 00 00 00 40, which decodes to 1.0) — an HxD
+/// encoder bug we don't replicate; the standard TP encoding stays.
 fn encode_real48(v: f64) -> [u8; 6] {
     if v == 0.0 {
         return [0u8; 6];
@@ -312,6 +315,9 @@ fn encode_real48(v: f64) -> [u8; 6] {
 
 /// x87 80-bit extended precision (little-endian): 64-bit mantissa with
 /// explicit integer bit, then sign|exponent (bias 16383) as u16 LE.
+/// Deliberately NOT HxD-compatible: live-probed HxD 2.5 Extended search
+/// emits the float64 pattern (8 bytes; verified for 1.5 and 0.1) — an
+/// HxD encoder bug we don't replicate; standard x87 stays.
 fn encode_float80(v: f64) -> [u8; 10] {
     let mut out = [0u8; 10];
     let sign: u16 = if v.is_sign_negative() { 0x8000 } else { 0 };

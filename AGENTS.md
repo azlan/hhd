@@ -392,9 +392,11 @@ Known approximations: adapt-width formula includes text column width
 (HxD appears to overflow text under the inspector at 44 cols);
 double-click word = identifier run in text column only (one HxD probe
 had a left boundary one byte later than the identifier rule predicts);
-float Extended/Real search uses standard x87/TP encodings — HxD 2.5
-matched neither standard encoding in probing (Single/Double verified
-byte-exact).
+float search deliberately uses standard x87/TP encodings: HxD 2.5's
+Extended search emits the float64 pattern and its Real search emits an
+exp-first, implicit-bit-dropped pattern that decodes to wrong values
+(both live-probed in the Win10 VM; Single/Double verified byte-exact,
+and HxD float search always encodes little-endian).
 
 ## Conventions
 
