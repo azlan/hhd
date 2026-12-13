@@ -197,7 +197,7 @@ impl Default for WSettings {
             fmt_data_fg: [0, 0, 0, 255],
             fmt_data_odd_fg: [128, 96, 96, 255],
             fmt_modified_fg: [200, 0, 0, 255],
-            fmt_sel_bg: [66, 140, 255, 255],
+            fmt_sel_bg: [61, 174, 233, 255],
             fmt_sel_fg: [255, 255, 255, 255],
             fmt_offset_bg: [0, 0, 0, 0],
             fmt_data_bg: [0, 0, 0, 0],
@@ -1311,7 +1311,7 @@ impl Editor {
 
         // Background only inside our area (menu/toolbar/tabs are
         // painted before us and must not be erased).
-        ctx.set_source_rgb(1.0, 1.0, 1.0);
+        ctx.set_source_rgb(252.0 / 255.0, 252.0 / 255.0, 252.0 / 255.0);
         ctx.rectangle(area.x, area.y, area.w, area.h);
         let _ = ctx.fill();
 
@@ -1346,7 +1346,7 @@ impl Editor {
         if opts.show_text {
             draw_str(ctx, self.byte_text_x(0), hy, "Decoded text", cols, opts.font_size, family, opts.font_face.as_ref(), opts.fmt.offset_bold, opts.fmt.offset_italic, opts.fmt.offset_underline);
         }
-        ctx.set_source_rgb(0.75, 0.75, 0.75);
+        ctx.set_source_rgb(212.0 / 255.0, 215.0 / 255.0, 218.0 / 255.0);
         ctx.set_line_width(1.0);
         ctx.move_to(area.x, area.y + header_h);
         ctx.line_to(area.right(), area.y + header_h);
@@ -1392,7 +1392,7 @@ impl Editor {
                 let tx = self.byte_text_x(i as u64);
                 // Per-element background (under the selection
                 // colours), then selection fill (HxD model).
-                let idle_sel: Rgb = (190.0 / 255.0, 210.0 / 255.0, 240.0 / 255.0);
+                let idle_sel: Rgb = (216.0 / 255.0, 222.0 / 255.0, 227.0 / 255.0);
                 if !selected {
                     let cell_bg = if info.modified {
                         opts.fmt.bg_modified
@@ -1495,7 +1495,7 @@ impl Editor {
         // selected row's bytes, segmented per row (both columns).
         if let Some((hstart, hlen)) = highlight {
             let hend = hstart + hlen;
-            ctx.set_source_rgb(30.0 / 255.0, 100.0 / 255.0, 200.0 / 255.0);
+            ctx.set_source_rgb(61.0 / 255.0, 174.0 / 255.0, 233.0 / 255.0);
             ctx.set_line_width(1.5);
             for r in 0..rows {
                 let row_idx = self.scroll_row + r;
@@ -1567,9 +1567,7 @@ impl Editor {
         {
             let sb = self.metrics.sb_rect;
             if sb.h > 0.0 {
-                ctx.set_source_rgb(0.87, 0.87, 0.87);
-                ctx.rectangle(sb.x, sb.y, sb.w, sb.h);
-                let _ = ctx.fill();
+                fill_rounded_ctx(ctx, Rect::new(sb.x + 1.0, sb.y + 2.0, sb.w - 2.0, (sb.h - 4.0).max(0.0)), 4.0, (233.0 / 255.0, 238.0 / 255.0, 241.0 / 255.0));
                 let total_rows = (self.len() / bpr).saturating_add(1);
                 let max_scroll = total_rows.saturating_sub(rows);
                 let thumb_h = if total_rows > 0 {
@@ -1582,18 +1580,40 @@ impl Editor {
                 } else {
                     sb.y
                 };
-                ctx.set_source_rgb(0.55, 0.55, 0.55);
-                ctx.rectangle(sb.x + 1.0, thumb_y, sb.w - 2.0, thumb_h);
-                let _ = ctx.fill();
+                if thumb_h < sb.h - 2.0 {
+                    fill_rounded_ctx(ctx, Rect::new(sb.x + 3.0, thumb_y + 1.0, sb.w - 6.0, thumb_h - 2.0), 4.0, (150.0 / 255.0, 156.0 / 255.0, 161.0 / 255.0));
+                }
             }
         }
     }
 }
 
+fn rounded_path(ctx: &cairo::Context, r: Rect, radius: f64) {
+    let rad = radius.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
+    let (x, y, w, h) = (r.x, r.y, r.w, r.h);
+    ctx.new_path();
+    ctx.move_to(x + rad, y);
+    ctx.line_to(x + w - rad, y);
+    ctx.arc(x + w - rad, y + rad, rad, -std::f64::consts::FRAC_PI_2, 0.0);
+    ctx.line_to(x + w, y + h - rad);
+    ctx.arc(x + w - rad, y + h - rad, rad, 0.0, std::f64::consts::FRAC_PI_2);
+    ctx.line_to(x + rad, y + h);
+    ctx.arc(x + rad, y + h - rad, rad, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+    ctx.line_to(x, y + rad);
+    ctx.arc(x + rad, y + rad, rad, std::f64::consts::PI, std::f64::consts::TAU);
+    ctx.close_path();
+}
+
+fn fill_rounded_ctx(ctx: &cairo::Context, r: Rect, radius: f64, rgb: (f64, f64, f64)) {
+    ctx.set_source_rgb(rgb.0, rgb.1, rgb.2);
+    rounded_path(ctx, r, radius);
+    let _ = ctx.fill();
+}
+
 fn draw_focus_outline(ctx: &cairo::Context, r: Rect, color: (f64, f64, f64)) {
     ctx.set_source_rgb(color.0, color.1, color.2);
     ctx.set_line_width(2.0);
-    ctx.rectangle(r.x + 1.0, r.y + 1.0, (r.w - 2.0).max(0.0), (r.h - 2.0).max(0.0));
+    rounded_path(ctx, r.inset(1.0), 6.0);
     let _ = ctx.stroke();
 }
 
@@ -2032,6 +2052,7 @@ struct CursorDevice {
 enum CursorShape {
     Arrow,
     Text,
+    Pointer,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -3904,8 +3925,11 @@ impl App {
     ) {
         let (x, y) = self.ui.pointer;
         let in_text = self.ui.text_rects.iter().any(|r| r.contains(x, y));
+        let in_click = self.ui.click_rects.iter().any(|r| r.contains(x, y));
         let desired = if in_text || (self.dialog.is_none() && self.editor_rect.contains(x, y)) {
             CursorShape::Text
+        } else if in_click {
+            CursorShape::Pointer
         } else {
             CursorShape::Arrow
         };
@@ -3928,6 +3952,7 @@ impl App {
                 let shape = match desired {
                     CursorShape::Arrow => CursorShapeEnum::Default,
                     CursorShape::Text => CursorShapeEnum::Text,
+                    CursorShape::Pointer => CursorShapeEnum::Pointer,
                 };
                 d.device.set_shape(d.enter_serial, shape);
                 d.shape = Some(desired);
@@ -3965,6 +3990,7 @@ impl App {
         let name = match desired {
             CursorShape::Arrow => "left_ptr",
             CursorShape::Text => "xterm",
+            CursorShape::Pointer => "pointer",
         };
         let mut grabbed = theme.get_cursor(name).map(|c| {
             let img = &c[0];
@@ -5071,20 +5097,23 @@ impl App {
             .iter()
             .map(|it| if matches!(it, CtxItem::Sep) { 9.0 } else { item_h })
             .sum();
-        let x = ctx.x.min((win_w - width - 4.0).max(0.0));
-        let y = ctx.y.min((win_h - height - 4.0).max(0.0));
-        let rect = Rect::new(x, y, width, height);
+        let x = ctx.x.min((win_w - width - 12.0).max(0.0));
+        let y = ctx.y.min((win_h - height - 12.0).max(0.0));
+        let rect = Rect::new(x, y, width + 8.0, height + 8.0);
         ui.block_press(rect);
-        ui.fill(rect, ui.st.palette.surface);
-        ui.stroke(rect, ui.st.palette.border_strong, 1.2);
+        ui.panel_shadow(rect, 6.0);
+        ui.fill_rrect(rect, 6.0, ui.st.palette.surface);
+        ui.stroke_rrect(rect, 6.0, ui.st.palette.border, 1.0);
+        let ix = x + 4.0;
+        let iw = width;
         let saved = ui.st.claim_priority;
         ui.st.claim_priority = true;
         let mut chosen: Option<CtxAct> = None;
-        let mut iy = y;
+        let mut iy = y + 4.0;
         for (idx, item) in ctx.items.iter().enumerate() {
             match item {
                 CtxItem::Sep => {
-                    ui.hline(x + 8.0, x + width - 8.0, iy + 4.5, ui.st.palette.border);
+                    ui.hline(ix + 8.0, ix + iw - 8.0, iy + 4.5, ui.st.palette.border);
                     iy += 9.0;
                 }
                 CtxItem::Act {
@@ -5093,20 +5122,20 @@ impl App {
                     enabled,
                     act,
                 } => {
-                    let r = Rect::new(x, iy, width, item_h);
+                    let r = Rect::new(ix, iy, iw, item_h);
                     if ui.hovered(r) {
                         ctx.highlight = Some(idx);
                     }
-                    if ctx.highlight == Some(idx) {
-                        ui.fill(r, ui.st.palette.button_hover);
-                        ui.stroke(r, ui.st.palette.accent, 1.2);
+                    if *enabled { ui.st.click_rects.push(r); }
+                    if ctx.highlight == Some(idx) && *enabled {
+                        ui.fill_rrect(Rect::new(r.x, r.y + 1.0, r.w, r.h - 2.0), 4.0, ui.st.palette.sel_bg);
                     }
-                    let fg = if *enabled { ui.st.palette.text } else { ui.st.palette.text_dim };
-                    ui.text(x + 10.0, iy + (item_h - 16.0) / 2.0, label, FontKind::Sans, 13.0, fg);
+                    let fg = if !*enabled { ui.st.palette.text_dim } else if ctx.highlight == Some(idx) { ui.st.palette.on_accent } else { ui.st.palette.text };
+                    ui.text(r.x + 6.0, iy + (item_h - 16.0) / 2.0, label, FontKind::Sans, 13.0, fg);
                     if !shortcut.is_empty() {
                         let sw = ui.measure(shortcut, FontKind::Sans, 13.0);
                         ui.text(
-                            x + width - sw - 10.0,
+                            ix + iw - sw - 8.0,
                             iy + (item_h - 16.0) / 2.0,
                             shortcut,
                             FontKind::Sans,
@@ -5564,7 +5593,7 @@ impl App {
             let tw = ui.measure(label, FontKind::Sans, 13.0) + 20.0;
             let r = Rect::new(*tx, y + 3.0, tw, 24.0);
             *tx += tw + 4.0;
-            ui.button(id, r, label, enabled)
+            ui.tool_button(id, r, label, enabled)
         };
         let can_undo = self.editor().doc.can_undo();
         let can_redo = self.editor().doc.can_redo();
@@ -5572,10 +5601,12 @@ impl App {
         if btn(&mut ui, &mut tx, y, "tb_open", "Open", true) { self.actions.push(Action::Open); }
         if btn(&mut ui, &mut tx, y, "tb_save", "Save", true) { self.actions.push(Action::Save); }
         if btn(&mut ui, &mut tx, y, "tb_saveas", "Save As", true) { self.actions.push(Action::SaveAs); }
-        tx += 6.0;
+        ui.fill(Rect::new(tx + 2.0, y + 6.0, 1.0, 18.0), ui.st.palette.border);
+        tx += 10.0;
         if btn(&mut ui, &mut tx, y, "tb_undo", "Undo", can_undo) { self.actions.push(Action::Undo); }
         if btn(&mut ui, &mut tx, y, "tb_redo", "Redo", can_redo) { self.actions.push(Action::Redo); }
-        tx += 6.0;
+        ui.fill(Rect::new(tx + 2.0, y + 6.0, 1.0, 18.0), ui.st.palette.border);
+        tx += 10.0;
         ui.text(tx, y + 8.0, "Bytes/row:", FontKind::Sans, 13.0, ui.st.palette.text);
         tx += ui.measure("Bytes/row:", FontKind::Sans, 13.0) + 4.0;
         let bpr_opts: Vec<String> = [8usize, 16, 32, 48, 64, 128].iter().map(|v| v.to_string()).collect();
@@ -5597,6 +5628,7 @@ impl App {
         tx += ob_w + 4.0;
         if btn(&mut ui, &mut tx, y, "tb_find", "Find", true) { self.actions.push(Action::FindOpen); }
         if btn(&mut ui, &mut tx, y, "tb_goto", "Go to", true) { self.actions.push(Action::Goto); }
+        ui.fill(Rect::new(tx + 1.0, y + 6.0, 1.0, 18.0), ui.st.palette.border);
         let mut show_insp = self.settings.show_inspector;
         if ui.checkbox("tb_inspector", Rect::new(tx + 4.0, y + 3.0, 110.0, 24.0), "Inspector", &mut show_insp) {
             self.settings.show_inspector = show_insp;
@@ -5611,24 +5643,31 @@ impl App {
 
         // tabs
         let tab_h = 28.0;
+        ui.fill(Rect::new(0.0, y, w, tab_h), ui.st.palette.button_hover);
         let mut tx = 4.0;
         let titles: Vec<String> = self.tabs.iter().map(|t| t.title()).collect();
         for (i, title) in titles.iter().enumerate() {
             let tw = (ui.measure(title, FontKind::Sans, 13.0) + 40.0).clamp(110.0, 230.0);
             let r = Rect::new(tx, y + 2.0, tw, tab_h - 2.0);
             let active_tab = i == self.active;
-            ui.fill(r, if active_tab { ui.st.palette.surface } else { ui.st.palette.button });
-            ui.stroke(r, ui.st.palette.border, 1.0);
+            let pill = Rect::new(r.x, y + 3.0, tw, tab_h - 6.0);
+            if active_tab {
+                ui.fill_rrect(pill, 6.0, ui.st.palette.surface);
+                ui.stroke_rrect(pill, 6.0, ui.st.palette.border, 1.0);
+                ui.fill_rrect(Rect::new(pill.x + 8.0, pill.bottom() - 4.0, pill.w - 16.0, 2.5), 1.5, ui.st.palette.accent);
+            } else if ui.hovered(r) {
+                ui.fill_rrect(pill, 6.0, ui.st.palette.button);
+            }
             let fg = if active_tab { ui.st.palette.text } else { ui.st.palette.text_dim };
             // clip long titles
             let mut shown = title.clone();
             while ui.measure(&shown, FontKind::Sans, 13.0) > tw - 36.0 && shown.len() > 1 {
                 shown.pop();
             }
-            ui.text(r.x + 8.0, r.y + (r.h - 16.0) / 2.0, &shown, FontKind::Sans, 13.0, fg);
+            ui.text(pill.x + 8.0, pill.y + (pill.h - 16.0) / 2.0, &shown, FontKind::Sans, 13.0, fg);
             // The × must claim the press before the whole-tab
             // clickable (first claimant wins; see ui.rs claim_press).
-            let xr = Rect::new(r.right() - 22.0, r.y + 3.0, 18.0, r.h - 6.0);
+            let xr = Rect::new(pill.right() - 22.0, pill.y + 2.0, 18.0, pill.h - 4.0);
             if ui.button(&format!("tabx_{i}"), xr, "×", true) {
                 self.actions.push(Action::CloseTab(i));
             }
@@ -5720,9 +5759,9 @@ impl App {
                     self.tabs[tab].draw(ctx, rect, &opts, show_caret, blink_on, hl);
                 }
                 if cmp.vertical {
-                    ui.fill(Rect::new(ra.right() - 1.0, main_y, 2.0, main_h), ui.st.palette.border_strong);
+                    ui.fill(Rect::new(ra.right() - 0.5, main_y, 1.0, main_h), ui.st.palette.border);
                 } else {
-                    ui.fill(Rect::new(0.0, ra.bottom() - 1.0, editor_w, 2.0), ui.st.palette.border_strong);
+                    ui.fill(Rect::new(0.0, ra.bottom() - 0.5, editor_w, 1.0), ui.st.palette.border);
                 }
             } else {
                 self.compare_panes = None;
@@ -5733,7 +5772,11 @@ impl App {
         if self.settings.show_inspector {
             let split_x = editor_w;
             let sr = Rect::new(split_x - 3.0, main_y, 6.0, main_h);
-            ui.fill(sr, ui.st.palette.border);
+            if ui.hovered(sr) || ui.st.active.as_deref() == Some("insp_splitter") {
+                ui.fill(Rect::new(split_x - 1.5, main_y, 3.0, main_h), ui.st.palette.accent);
+            } else {
+                ui.fill(Rect::new(split_x - 0.5, main_y, 1.0, main_h), ui.st.palette.border);
+            }
             if let Some(nx) = ui.v_splitter("insp_splitter", sr) {
                 self.inspector.width = (w - nx).clamp(180.0, 650.0);
                 self.settings.inspector_w = self.inspector.width as i32;
@@ -5753,7 +5796,11 @@ impl App {
         if self.search_dock_open {
             let dy = main_y + main_h;
             let sr = Rect::new(0.0, dy - 3.0, w, 6.0);
-            ui.fill(sr, ui.st.palette.border);
+            if ui.hovered(sr) || ui.st.active.as_deref() == Some("search_splitter") {
+                ui.fill(Rect::new(0.0, dy - 1.5, w, 3.0), ui.st.palette.accent);
+            } else {
+                ui.fill(Rect::new(0.0, dy - 0.5, w, 1.0), ui.st.palette.border);
+            }
             if let Some(ny) = ui.h_splitter("search_splitter", sr) {
                 self.search_dock_h = (h - status_h - ny).clamp(90.0, (h * 0.6).max(120.0));
                 self.settings.results_h = self.search_dock_h as i32;
@@ -5769,7 +5816,7 @@ impl App {
 
         // status bar
         let sy = h - status_h;
-        ui.fill(Rect::new(0.0, sy, w, status_h), ui.st.palette.panel);
+        ui.fill(Rect::new(0.0, sy, w, status_h), ui.st.palette.window);
         ui.hline(0.0, w, sy + 0.5, ui.st.palette.border);
         let ed = &self.tabs[self.active];
         let base_letter = match self.settings.offset_base {
@@ -5779,11 +5826,14 @@ impl App {
         };
         let off_label = format!("Offset({base_letter}): {}", fmt_offset_case(ed.caret, self.settings.offset_base, self.settings.hex_upper));
         let ow = ui.measure(&off_label, FontKind::Sans, 13.0) + 16.0;
-        if ui.clickable("status_offset", Rect::new(4.0, sy + 2.0, ow, status_h - 4.0)) {
+        let off_r = Rect::new(4.0, sy + 2.0, ow, status_h - 4.0);
+        if ui.hovered(off_r) { ui.fill_rrect(off_r, 4.0, ui.st.palette.button_hover); }
+        if ui.clickable("status_offset", off_r) {
             self.actions.push(Action::Goto);
         }
         ui.text(8.0, sy + 5.0, &off_label, FontKind::Sans, 13.0, ui.st.palette.text);
         let mut sx = 8.0 + ow + 10.0;
+        ui.fill(Rect::new(sx - 5.0, sy + 4.0, 1.0, status_h - 8.0), ui.st.palette.border);
         if let Some((bs, be)) = ed.selection_bytes() {
             let bl = format!(
                 "Block({base_letter}): {}-{}",
@@ -5791,18 +5841,23 @@ impl App {
                 fmt_offset_case(be.saturating_sub(1), self.settings.offset_base, self.settings.hex_upper)
             );
             let bw2 = ui.measure(&bl, FontKind::Sans, 13.0) + 16.0;
-            if ui.clickable("status_block", Rect::new(sx, sy + 2.0, bw2, status_h - 4.0)) {
+            let blk_r = Rect::new(sx, sy + 2.0, bw2, status_h - 4.0);
+            if ui.hovered(blk_r) { ui.fill_rrect(blk_r, 4.0, ui.st.palette.button_hover); }
+            if ui.clickable("status_block", blk_r) {
                 self.actions.push(Action::SelectBlock);
             }
             ui.text(sx + 4.0, sy + 5.0, &bl, FontKind::Sans, 13.0, ui.st.palette.text);
             sx += bw2;
             let ll = format!("Length({base_letter}): {}", fmt_offset_case(be - bs, self.settings.offset_base, self.settings.hex_upper));
             let lw = ui.measure(&ll, FontKind::Sans, 13.0) + 16.0;
-            if ui.clickable("status_length", Rect::new(sx, sy + 2.0, lw, status_h - 4.0)) {
+            let len_r = Rect::new(sx, sy + 2.0, lw, status_h - 4.0);
+            if ui.hovered(len_r) { ui.fill_rrect(len_r, 4.0, ui.st.palette.button_hover); }
+            if ui.clickable("status_length", len_r) {
                 self.actions.push(Action::SelectBlock);
             }
             ui.text(sx + 4.0, sy + 5.0, &ll, FontKind::Sans, 13.0, ui.st.palette.text);
             sx += lw + 6.0;
+            ui.fill(Rect::new(sx - 3.0, sy + 4.0, 1.0, status_h - 8.0), ui.st.palette.border);
         }
         if ed.doc.is_modified() {
             ui.text(sx + 4.0, sy + 5.0, "* Modified *", FontKind::Sans, 13.0, ui.st.palette.text);
@@ -5812,7 +5867,9 @@ impl App {
         // double-click toggles (HxD/canon semantics).
         let mode = if ed.insert_mode { "Insert" } else { "Overwrite" };
         let mw = ui.measure(mode, FontKind::Sans, 13.0) + 16.0;
-        if ui.clickable("status_mode", Rect::new(sx, sy + 2.0, mw, status_h - 4.0)) {
+        let mode_r = Rect::new(sx, sy + 2.0, mw, status_h - 4.0);
+        if ui.hovered(mode_r) { ui.fill_rrect(mode_r, 4.0, ui.st.palette.button_hover); }
+        if ui.clickable("status_mode", mode_r) {
             let now = Instant::now();
             let dbl = self
                 .last_mode_click
@@ -5824,6 +5881,7 @@ impl App {
         }
         ui.text(sx + 4.0, sy + 5.0, mode, FontKind::Sans, 13.0, ui.st.palette.text);
         sx += mw + 6.0;
+        ui.fill(Rect::new(sx - 3.0, sy + 4.0, 1.0, status_h - 8.0), ui.st.palette.border);
         let col = if ed.text_col { "Text" } else { "Hex" };
         let mut st = format!("{col} | {cs}", cs = self.settings.charset.label());
         if let Some(msg) = &self.status_msg {
@@ -6270,7 +6328,7 @@ impl App {
     }
 
     fn draw_search_dock(&mut self, ui: &mut Ui, rect: Rect) {
-        ui.fill(rect, ui.st.palette.panel);
+        ui.fill(rect, ui.st.palette.window);
         ui.register_scroll("search_dock", rect);
         ui.hline(rect.x, rect.right(), rect.y + 0.5, ui.st.palette.border);
         let hy = rect.y + 4.0;
@@ -6283,9 +6341,11 @@ impl App {
             let tw = ui.measure(label, FontKind::Sans, 13.0) + 16.0;
             let r = Rect::new(tx, hy, tw, 22.0);
             if self.search_dock_tab == i {
-                ui.fill(r, ui.st.palette.button_hover);
+                ui.fill_rrect(r, 6.0, ui.st.palette.button_hover);
+            } else if ui.hovered(r) {
+                ui.fill_rrect(r, 6.0, ui.st.palette.button);
             }
-            ui.text(r.x + 8.0, hy + 3.0, label, FontKind::Sans, 13.0, ui.st.palette.text);
+            ui.text(r.x + 8.0, hy + 3.0, label, FontKind::Sans, 13.0, if self.search_dock_tab == i { ui.st.palette.text } else { ui.st.palette.text_dim });
             if ui.clickable(&format!("dock_tab_{i}"), r) {
                 self.search_dock_tab = i;
                 if i == 0 && self.checksum_results.is_empty() && self.checksum_rx.is_none() {
@@ -6294,7 +6354,7 @@ impl App {
             }
             tx += tw + 2.0;
         }
-        if ui.button("dock_close_x", Rect::new(rect.right() - 30.0, hy, 24.0, 22.0), "x", true) {
+        if ui.button("dock_close_x", Rect::new(rect.right() - 30.0, hy, 24.0, 22.0), "×", true) {
             self.search_dock_open = false;
             self.settings.show_results = false;
             save_settings(&self.settings);
@@ -6408,7 +6468,7 @@ impl App {
                 let ry = y + vi as f64 * row_h;
                 let r = Rect::new(rect.x + 2.0, ry - 2.0, rect.w - 4.0, row_h);
                 if self.search_selected_row == Some(idx) {
-                    ui.fill(r, ui.st.palette.button_hover);
+                    ui.fill_rrect(r, 4.0, ui.st.palette.button_hover);
                 }
                 let (hit, plen) = results[idx];
                 let off = fmt_offset_case(hit, self.settings.offset_base, self.settings.hex_upper);
@@ -6433,7 +6493,7 @@ impl App {
     }
 
     fn draw_inspector(&mut self, ui: &mut Ui, rect: Rect) {
-        ui.fill(rect, ui.st.palette.panel);
+        ui.fill(rect, ui.st.palette.window);
         ui.register_scroll("inspector", rect);
         let ed = &self.tabs[self.active];
         let caret = ed.caret.min(ed.len());
@@ -6484,19 +6544,20 @@ impl App {
         let ctrl_y = rect.bottom() - 54.0;
         ui.hline(rect.x, rect.right(), ctrl_y, ui.st.palette.border);
         let le_r = Rect::new(rect.right() - 86.0, ctrl_y + 4.0, 40.0, 20.0);
-        if ui.button("insp_le", le_r, "LE", true) {
+        let be_r = Rect::new(rect.right() - 44.0, ctrl_y + 4.0, 40.0, 20.0);
+        // Segmented LE/BE toggle (Breeze style): recessed
+        // container, active segment filled accent-blue.
+        ui.fill_rrect(Rect::new(le_r.x - 2.0, le_r.y - 2.0, be_r.right() - le_r.x + 4.0, le_r.h + 4.0), 6.0, ui.st.palette.button_hover);
+        if ui.segmented_button("insp_le", le_r, "LE", self.inspector.endian == Endian::Little) {
             self.inspector.endian = Endian::Little;
             self.settings.endian = Endian::Little;
             self.dirty = true;
         }
-        let be_r = Rect::new(rect.right() - 44.0, ctrl_y + 4.0, 40.0, 20.0);
-        if ui.button("insp_be", be_r, "BE", true) {
+        if ui.segmented_button("insp_be", be_r, "BE", self.inspector.endian == Endian::Big) {
             self.inspector.endian = Endian::Big;
             self.settings.endian = Endian::Big;
             self.dirty = true;
         }
-        let cur = if self.inspector.endian == Endian::Little { le_r } else { be_r };
-        ui.fill(Rect::new(cur.x + 4.0, cur.bottom() - 4.0, cur.w - 8.0, 3.0), ui.st.palette.accent);
         ui.text(rect.x + 8.0, ctrl_y + 6.0, "Byte order", FontKind::Sans, 12.0, ui.st.palette.text);
         let mut hex_on = self.inspector.hex_basis;
         if ui.checkbox("insp_hexbasis", Rect::new(rect.x + 8.0, ctrl_y + 28.0, 200.0, 20.0), "Hex basis", &mut hex_on) {
@@ -6515,7 +6576,10 @@ impl App {
             let rr = Rect::new(rect.x + 2.0, ry, rect.w - 4.0, row_h - 2.0);
             let selected = self.inspector.selected == Some(i);
             if selected {
-                ui.fill(rr, ui.st.palette.button_hover);
+                ui.fill_rrect(rr, 4.0, ui.st.palette.button_hover);
+                ui.fill_rrect(Rect::new(rr.x + 1.0, rr.y + 2.0, 3.0, rr.h - 4.0), 1.5, ui.st.palette.accent);
+            } else if ui.hovered(rr) {
+                ui.fill_rrect(rr, 4.0, ui.st.palette.button_hover);
             }
             let dim = row.display == "Invalid";
             let fg = if dim { ui.st.palette.text_dim } else { ui.st.palette.text };
@@ -6735,7 +6799,7 @@ impl App {
                 for i in 0..passes.len().min(max_rows) {
                     let r = Rect::new(content.x, list_y + i as f64 * row_h, list_w, row_h);
                     if *selected == Some(i) {
-                        ui.fill(r, ui.st.palette.button_hover);
+                        ui.fill_rrect(r, 4.0, ui.st.palette.button_hover);
                     }
                     ui.text(r.x + 6.0, r.y + 3.0, &format!("{}. pass", i + 1), FontKind::Sans, 13.0, ui.st.palette.text);
                     if ui.clickable(&format!("fill_pass_{i}"), r) {
@@ -6776,7 +6840,7 @@ impl App {
                 let gx = content.x + list_w + 16.0;
                 let gw = content.w - list_w - 16.0;
                 let mut gy = content.y;
-                ui.stroke(Rect::new(gx - 6.0, gy - 4.0, gw + 12.0, 118.0), ui.st.palette.border, 1.0);
+                ui.stroke_rrect(Rect::new(gx - 6.0, gy - 4.0, gw + 12.0, 118.0), 6.0, ui.st.palette.border, 1.0);
                 ui.text(gx, gy, "Fill pattern of pass", FontKind::Sans, 13.0, ui.st.palette.text);
                 gy += 24.0;
                 let mut fields_changed = false;
@@ -6813,7 +6877,7 @@ impl App {
 
                 // Presets.
                 let py = content.y + 150.0;
-                ui.stroke(Rect::new(content.x - 4.0, py - 4.0, content.w + 8.0, 52.0), ui.st.palette.border, 1.0);
+                ui.stroke_rrect(Rect::new(content.x - 4.0, py - 4.0, content.w + 8.0, 52.0), 6.0, ui.st.palette.border, 1.0);
                 ui.text(content.x, py, "Preset deletion methods", FontKind::Sans, 13.0, ui.st.palette.text);
                 if ui.button("fill_preset_zero", Rect::new(content.x, py + 20.0, 100.0, 24.0), "Zerobytes", true) {
                     *passes = fill_preset_passes(false);
@@ -7079,8 +7143,8 @@ impl App {
                     y += 24.0;
                     // Histogram: one bar per byte value (HxD layout).
                     let hist = Rect::new(content.x, y, content.w, 150.0);
-                    ui.fill(hist, ui.st.palette.surface);
-                    ui.stroke(hist, ui.st.palette.border, 1.0);
+                    ui.fill_rrect(hist, 6.0, ui.st.palette.surface);
+                    ui.stroke_rrect(hist, 6.0, ui.st.palette.border, 1.0);
                     let maxf = freq.iter().copied().max().unwrap_or(0).max(1) as f64;
                     let bw = hist.w / 256.0;
                     for i in 0..256 {
@@ -7090,7 +7154,7 @@ impl App {
                         let bh = (freq[i] as f64 / maxf) * (hist.h - 4.0);
                         ui.fill(
                             Rect::new(hist.x + i as f64 * bw, hist.bottom() - 2.0 - bh, bw.max(1.0), bh),
-                            (40.0 / 255.0, 90.0 / 255.0, 200.0 / 255.0),
+                            (61.0 / 255.0, 174.0 / 255.0, 233.0 / 255.0),
                         );
                     }
                     y += 162.0;
@@ -7145,10 +7209,13 @@ impl App {
                     let tw = ui.measure(t, FontKind::Sans, 13.0) + 20.0;
                     let r = Rect::new(tx, y, tw, 26.0);
                     if *page == i {
-                        ui.fill(r, ui.st.palette.button_hover);
+                        ui.fill_rrect(r, 6.0, ui.st.palette.surface);
+                        ui.stroke_rrect(r, 6.0, ui.st.palette.border, 1.0);
+                        ui.fill_rrect(Rect::new(r.x + 8.0, r.bottom() - 4.0, r.w - 16.0, 2.5), 1.5, ui.st.palette.accent);
+                    } else if ui.hovered(r) {
+                        ui.fill_rrect(r, 6.0, ui.st.palette.button_hover);
                     }
-                    ui.stroke(r, ui.st.palette.border, 1.0);
-                    ui.text(r.x + 10.0, y + 5.0, t, FontKind::Sans, 13.0, ui.st.palette.text);
+                    ui.text(r.x + 10.0, y + 5.0, t, FontKind::Sans, 13.0, if *page == i { ui.st.palette.text } else { ui.st.palette.text_dim });
                     if ui.clickable(&format!("opt_tab_{i}"), r) {
                         *page = i;
                         *scroll = 0.0;
@@ -7541,7 +7608,7 @@ impl App {
                     }
                 }
                 y += 38.0;
-                ui.stroke(Rect::new(content.x - 4.0, y - 4.0, content.w + 8.0, 74.0), ui.st.palette.border, 1.0);
+                ui.stroke_rrect(Rect::new(content.x - 4.0, y - 4.0, content.w + 8.0, 74.0), 6.0, ui.st.palette.border, 1.0);
                 ui.text(content.x, y, "Naming pattern for partial files", FontKind::Sans, 13.0, ui.st.palette.text);
                 y += 20.0;
                 if ui.radio("split_num", Rect::new(content.x, y, 220.0, 22.0), "Number consecutively", *numbered) {
@@ -7552,7 +7619,7 @@ impl App {
                     *numbered = false;
                 }
                 y += 38.0;
-                ui.stroke(Rect::new(content.x - 4.0, y - 4.0, content.w + 8.0, 86.0), ui.st.palette.border, 1.0);
+                ui.stroke_rrect(Rect::new(content.x - 4.0, y - 4.0, content.w + 8.0, 86.0), 6.0, ui.st.palette.border, 1.0);
                 ui.text(content.x, y, "Size of partial files", FontKind::Sans, 13.0, ui.st.palette.text);
                 y += 22.0;
                 let preset_labels: Vec<String> = std::iter::once("Custom".to_string())
@@ -7659,11 +7726,11 @@ impl App {
                 let row_h = 20.0;
                 let skip = (*scroll / row_h) as usize;
                 let visible = (list_h / row_h) as usize;
-                ui.stroke(Rect::new(content.x, y, 300.0, list_h), ui.st.palette.border, 1.0);
+                ui.stroke_rrect(Rect::new(content.x, y, 300.0, list_h), 6.0, ui.st.palette.border, 1.0);
                 for (vi, i) in (skip..files.len()).take(visible).enumerate() {
                     let r = Rect::new(content.x + 2.0, y + 2.0 + vi as f64 * row_h, 296.0, row_h - 2.0);
                     if *selected == Some(i) {
-                        ui.fill(r, ui.st.palette.button_hover);
+                        ui.fill_rrect(r, 4.0, ui.st.palette.button_hover);
                     }
                     let mut lbl = files[i].display().to_string();
                     while ui.measure(&lbl, FontKind::Mono, 12.0) > 290.0 && lbl.len() > 4 {
@@ -7766,7 +7833,7 @@ impl App {
                     };
                     let r = Rect::new(content.x, list_y + i as f64 * row_h, list_w, row_h);
                     if *selected == Some(i) {
-                        ui.fill(r, ui.st.palette.button_hover);
+                        ui.fill_rrect(r, 4.0, ui.st.palette.button_hover);
                     }
                     ui.text(r.x + 6.0, r.y + 3.0, &label, FontKind::Sans, 13.0, ui.st.palette.text);
                     if ui.clickable(&format!("wipe_pass_{i}"), r) {
@@ -7809,7 +7876,7 @@ impl App {
                 let gx = content.x + list_w + 16.0;
                 let gw = content.w - list_w - 16.0;
                 let mut gy = content.y;
-                ui.stroke(Rect::new(gx - 6.0, gy - 4.0, gw + 12.0, 118.0), ui.st.palette.border, 1.0);
+                ui.stroke_rrect(Rect::new(gx - 6.0, gy - 4.0, gw + 12.0, 118.0), 6.0, ui.st.palette.border, 1.0);
                 ui.text(gx, gy, "Fill pattern of pass", FontKind::Sans, 13.0, ui.st.palette.text);
                 gy += 24.0;
                 if ui.radio("wipe_rhex", Rect::new(gx, gy, 140.0, 22.0), "Hex-values:", !*random) {
@@ -8106,8 +8173,13 @@ impl App {
             let tw = ui.measure(t, FontKind::Sans, 13.0) + 24.0;
             let r = Rect::new(tx, y, tw, 26.0);
             let active = state.tab as usize == i;
-            ui.fill(r, if active { ui.st.palette.surface } else { ui.st.palette.button });
-            ui.stroke(r, ui.st.palette.border, 1.0);
+            if active {
+                ui.fill_rrect(r, 6.0, ui.st.palette.surface);
+                ui.stroke_rrect(r, 6.0, ui.st.palette.border, 1.0);
+                ui.fill_rrect(Rect::new(r.x + 8.0, r.bottom() - 4.0, r.w - 16.0, 2.5), 1.5, ui.st.palette.accent);
+            } else if ui.hovered(r) {
+                ui.fill_rrect(r, 6.0, ui.st.palette.button_hover);
+            }
             ui.text(r.x + 12.0, y + 5.0, t, FontKind::Sans, 13.0, if active { ui.st.palette.text } else { ui.st.palette.text_dim });
             if ui.clickable(&format!("findtab_{i}"), r) {
                 state.tab = match i { 0 => FindTab::Text, 1 => FindTab::Hex, 2 => FindTab::Integer, _ => FindTab::Float };

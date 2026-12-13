@@ -41,8 +41,10 @@ impl Rect {
     }
 }
 
-// Theme palettes (light = egui defaults; dark selectable in
-// Options > General, like the Windows build's theme setting).
+// Theme palettes: KDE Breeze (Plasma 6) colours — light window
+// #eff0f1 / view #fcfcfc / text #232629 / accent #3daee9, dark
+// window #232629 / panel+button #31363b. Dark selectable in
+// Options > General, like the Windows build's theme setting.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Palette {
     pub window: Rgb,
@@ -63,39 +65,39 @@ pub struct Palette {
 }
 
 pub const PALETTE_LIGHT: Palette = Palette {
-    window: (0.945, 0.945, 0.945),
-    panel: (0.98, 0.98, 0.98),
-    button: (0.98, 0.98, 0.98),
-    button_hover: (0.90, 0.93, 0.98),
-    button_down: (0.78, 0.85, 0.95),
-    border: (0.65, 0.65, 0.68),
-    border_strong: (0.45, 0.45, 0.5),
-    text: (0.05, 0.05, 0.05),
-    text_dim: (0.45, 0.45, 0.48),
-    accent: (0.25, 0.55, 0.95),
-    sel_bg: (66.0 / 255.0, 140.0 / 255.0, 1.0),
-    surface: (1.0, 1.0, 1.0),
+    window: (239.0 / 255.0, 240.0 / 255.0, 241.0 / 255.0),
+    panel: (252.0 / 255.0, 252.0 / 255.0, 252.0 / 255.0),
+    button: (252.0 / 255.0, 252.0 / 255.0, 252.0 / 255.0),
+    button_hover: (233.0 / 255.0, 238.0 / 255.0, 241.0 / 255.0),
+    button_down: (185.0 / 255.0, 217.0 / 255.0, 238.0 / 255.0),
+    border: (188.0 / 255.0, 192.0 / 255.0, 196.0 / 255.0),
+    border_strong: (140.0 / 255.0, 145.0 / 255.0, 150.0 / 255.0),
+    text: (35.0 / 255.0, 38.0 / 255.0, 41.0 / 255.0),
+    text_dim: (118.0 / 255.0, 125.0 / 255.0, 128.0 / 255.0),
+    accent: (61.0 / 255.0, 174.0 / 255.0, 233.0 / 255.0),
+    sel_bg: (61.0 / 255.0, 174.0 / 255.0, 233.0 / 255.0),
+    surface: (252.0 / 255.0, 252.0 / 255.0, 252.0 / 255.0),
     on_accent: (1.0, 1.0, 1.0),
     field_bg: (1.0, 1.0, 1.0),
-    field_disabled: (0.92, 0.92, 0.92),
+    field_disabled: (239.0 / 255.0, 240.0 / 255.0, 241.0 / 255.0),
 };
 
 pub const PALETTE_DARK: Palette = Palette {
-    window: (0.16, 0.16, 0.18),
-    panel: (0.20, 0.20, 0.22),
-    button: (0.24, 0.24, 0.27),
-    button_hover: (0.32, 0.36, 0.44),
-    button_down: (0.30, 0.38, 0.55),
-    border: (0.35, 0.35, 0.38),
-    border_strong: (0.55, 0.55, 0.60),
-    text: (0.92, 0.92, 0.92),
-    text_dim: (0.62, 0.62, 0.62),
-    accent: (0.35, 0.60, 0.98),
-    sel_bg: (66.0 / 255.0, 140.0 / 255.0, 1.0),
-    surface: (0.25, 0.25, 0.28),
+    window: (35.0 / 255.0, 38.0 / 255.0, 41.0 / 255.0),
+    panel: (49.0 / 255.0, 54.0 / 255.0, 59.0 / 255.0),
+    button: (49.0 / 255.0, 54.0 / 255.0, 59.0 / 255.0),
+    button_hover: (61.0 / 255.0, 68.0 / 255.0, 76.0 / 255.0),
+    button_down: (38.0 / 255.0, 92.0 / 255.0, 122.0 / 255.0),
+    border: (77.0 / 255.0, 84.0 / 255.0, 92.0 / 255.0),
+    border_strong: (97.0 / 255.0, 104.0 / 255.0, 114.0 / 255.0),
+    text: (239.0 / 255.0, 240.0 / 255.0, 241.0 / 255.0),
+    text_dim: (127.0 / 255.0, 140.0 / 255.0, 141.0 / 255.0),
+    accent: (61.0 / 255.0, 174.0 / 255.0, 233.0 / 255.0),
+    sel_bg: (61.0 / 255.0, 174.0 / 255.0, 233.0 / 255.0),
+    surface: (51.0 / 255.0, 56.0 / 255.0, 60.0 / 255.0),
     on_accent: (1.0, 1.0, 1.0),
-    field_bg: (0.14, 0.14, 0.16),
-    field_disabled: (0.20, 0.20, 0.22),
+    field_bg: (35.0 / 255.0, 38.0 / 255.0, 41.0 / 255.0),
+    field_disabled: (49.0 / 255.0, 54.0 / 255.0, 59.0 / 255.0),
 };
 
 impl Default for Palette {
@@ -153,6 +155,8 @@ pub struct UiState {
     pub block_rects: Vec<Rect>,
     /// Text-field rects drawn this frame (pointer cursor shape).
     pub text_rects: Vec<Rect>,
+    /// Clickable widget rects drawn this frame (hand cursor).
+    pub click_rects: Vec<Rect>,
     pub scroll_regions: Vec<(String, Rect)>,
     pub palette: Palette,
     /// Editor font family override (empty = "Monospace").
@@ -311,6 +315,7 @@ impl<'a> Ui<'a> {
         self.st.block_rects.clear();
         self.st.scroll_regions.clear();
         self.st.text_rects.clear();
+        self.st.click_rects.clear();
         self.st.press_claimed = false;
         self.st.claim_priority = false;
     }
@@ -394,11 +399,66 @@ impl<'a> Ui<'a> {
         let _ = self.ctx.fill();
     }
 
+    #[allow(dead_code)]
     pub fn stroke(&self, r: Rect, rgb: Rgb, width: f64) {
         self.ctx.set_source_rgb(rgb.0, rgb.1, rgb.2);
         self.ctx.set_line_width(width);
         self.ctx.rectangle(r.x + width / 2.0, r.y + width / 2.0, (r.w - width).max(0.0), (r.h - width).max(0.0));
         let _ = self.ctx.stroke();
+    }
+
+    /// Rounded-rect path (Breeze corners: buttons/fields 4px,
+    /// menus 6px, dialogs 8px).
+    pub fn rrect_path(&self, r: Rect, radius: f64) {
+        let rad = radius.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
+        let (x, y, w, h) = (r.x, r.y, r.w, r.h);
+        self.ctx.new_path();
+        self.ctx.move_to(x + rad, y);
+        self.ctx.line_to(x + w - rad, y);
+        self.ctx.arc(x + w - rad, y + rad, rad, -std::f64::consts::FRAC_PI_2, 0.0);
+        self.ctx.line_to(x + w, y + h - rad);
+        self.ctx.arc(x + w - rad, y + h - rad, rad, 0.0, std::f64::consts::FRAC_PI_2);
+        self.ctx.line_to(x + rad, y + h);
+        self.ctx.arc(x + rad, y + h - rad, rad, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+        self.ctx.line_to(x, y + rad);
+        self.ctx.arc(x + rad, y + rad, rad, std::f64::consts::PI, std::f64::consts::TAU);
+        self.ctx.close_path();
+    }
+
+    pub fn fill_rrect(&self, r: Rect, radius: f64, rgb: Rgb) {
+        self.ctx.set_source_rgb(rgb.0, rgb.1, rgb.2);
+        self.rrect_path(r, radius);
+        let _ = self.ctx.fill();
+    }
+
+    pub fn fill_rrect_rgba(&self, r: Rect, radius: f64, rgba: (f64, f64, f64, f64)) {
+        self.ctx.set_source_rgba(rgba.0, rgba.1, rgba.2, rgba.3);
+        self.rrect_path(r, radius);
+        let _ = self.ctx.fill();
+    }
+
+    pub fn stroke_rrect(&self, r: Rect, radius: f64, rgb: Rgb, width: f64) {
+        self.ctx.set_source_rgb(rgb.0, rgb.1, rgb.2);
+        self.ctx.set_line_width(width);
+        self.rrect_path(r.inset(width / 2.0), radius);
+        let _ = self.ctx.stroke();
+    }
+
+    pub fn stroke_rrect_rgba(&self, r: Rect, radius: f64, rgba: (f64, f64, f64, f64), width: f64) {
+        self.ctx.set_source_rgba(rgba.0, rgba.1, rgba.2, rgba.3);
+        self.ctx.set_line_width(width);
+        self.rrect_path(r.inset(width / 2.0), radius);
+        let _ = self.ctx.stroke();
+    }
+
+    /// Soft drop shadow for floating panels (menus, dialogs,
+    /// combo lists): layered translucent rounded rects peeking
+    /// out below the panel. Draw before the panel fill.
+    pub fn panel_shadow(&self, r: Rect, radius: f64) {
+        for (grow, dy, a) in [(3.0, 4.0, 0.05), (2.0, 2.5, 0.07), (1.0, 1.5, 0.09)] {
+            let sr = Rect::new(r.x - grow, r.y - grow + dy, r.w + 2.0 * grow, r.h + 2.0 * grow);
+            self.fill_rrect_rgba(sr, radius + grow, (0.0, 0.0, 0.0, a));
+        }
     }
 
     pub fn hline(&self, x0: f64, x1: f64, y: f64, rgb: Rgb) {
@@ -451,6 +511,7 @@ impl<'a> Ui<'a> {
     /// Invisible clickable area; returns true on click (release).
     pub fn clickable(&mut self, id: &str, r: Rect) -> bool {
         self.claim_press(id, r);
+        self.st.click_rects.push(r);
         if self.released_inside(id, r) {
             self.st.active = None;
             return true;
@@ -473,25 +534,58 @@ impl<'a> Ui<'a> {
     // ---- widgets ----
 
     pub fn button(&mut self, id: &str, r: Rect, label: &str, enabled: bool) -> bool {
+        self.button_styled(id, r, label, enabled, false)
+    }
+
+    /// Flat toolbar button (Breeze tool buttons: transparent,
+    /// raised rounded fill only on hover/press).
+    pub fn tool_button(&mut self, id: &str, r: Rect, label: &str, enabled: bool) -> bool {
+        self.button_styled(id, r, label, enabled, true)
+    }
+
+    fn button_styled(&mut self, id: &str, r: Rect, label: &str, enabled: bool, ghost: bool) -> bool {
         let hovered = enabled && self.hovered(r);
         let pressed = enabled && self.st.active.as_deref() == Some(id);
         let claimed = enabled && self.claim_press(id, r);
         let _ = claimed;
-        let bg = if !enabled {
-            self.st.palette.button
-        } else if pressed {
-            self.st.palette.button_down
-        } else if hovered {
-            self.st.palette.button_hover
+        if enabled {
+            self.st.click_rects.push(r);
+        }
+        // Close glyphs (tab ×, dialog ×) are ghost buttons in
+        // Breeze: no face, rounded hover wash only.
+        let is_close = label == "×";
+        if is_close || ghost {
+            if pressed {
+                self.fill_rrect(r, 4.0, self.st.palette.button_down);
+            } else if hovered {
+                self.fill_rrect(r, 4.0, self.st.palette.button_hover);
+            }
+            if ghost && !is_close && hovered {
+                self.stroke_rrect(r, 4.0, self.st.palette.border, 1.0);
+            }
         } else {
-            self.st.palette.button
+            let bg = if !enabled {
+                self.st.palette.field_disabled
+            } else if pressed {
+                self.st.palette.button_down
+            } else if hovered {
+                self.st.palette.button_hover
+            } else {
+                self.st.palette.button
+            };
+            self.fill_rrect(r, 4.0, bg);
+            self.stroke_rrect(r, 4.0, if hovered { self.st.palette.border_strong } else { self.st.palette.border }, 1.0);
+        }
+        let fg = if !enabled {
+            self.st.palette.text_dim
+        } else if is_close && !hovered && !pressed {
+            self.st.palette.text_dim
+        } else {
+            self.st.palette.text
         };
-        self.fill(r, bg);
-        self.stroke(r, self.st.palette.border, 1.0);
-        let fg = if enabled { self.st.palette.text } else { self.st.palette.text_dim };
-        // Close glyphs (tab ×, dialog ×): larger, and centred on
-        // the ink box rather than the generic 16px label shift.
-        let (fs, ty) = if label == "×" {
+        // Close glyphs: larger, and centred on the ink box
+        // rather than the generic 16px label shift.
+        let (fs, ty) = if is_close {
             let fs = 17.0;
             self.set_font(FontKind::Sans, fs);
             let fh = self.ctx.font_extents().map(|e| e.height()).unwrap_or(fs * 1.2);
@@ -514,22 +608,56 @@ impl<'a> Ui<'a> {
         false
     }
 
+    /// Segmented-toggle button (e.g. inspector LE/BE): the
+    /// active segment is filled accent-blue with white text.
+    pub fn segmented_button(&mut self, id: &str, r: Rect, label: &str, active: bool) -> bool {
+        let claimed = self.claim_press(id, r);
+        let _ = claimed;
+        self.st.click_rects.push(r);
+        let hovered = self.hovered(r);
+        let pressed = self.st.active.as_deref() == Some(id);
+        let fg = if active {
+            self.fill_rrect(r, 4.0, self.st.palette.accent);
+            self.st.palette.on_accent
+        } else {
+            if pressed {
+                self.fill_rrect(r, 4.0, self.st.palette.button_down);
+            } else if hovered {
+                self.fill_rrect(r, 4.0, self.st.palette.button_hover);
+            }
+            self.st.palette.text
+        };
+        let tw = self.measure(label, FontKind::Sans, 13.0);
+        self.text(r.x + (r.w - tw) / 2.0, r.y + (r.h - 16.0) / 2.0, label, FontKind::Sans, 13.0, fg);
+        if self.released_inside(id, r) {
+            self.st.active = None;
+            return true;
+        }
+        false
+    }
+
     pub fn checkbox(&mut self, id: &str, r: Rect, label: &str, value: &mut bool) -> bool {
         // Claim the press (sets active); the click fires on
         // release-inside in a later frame, like buttons. Gating
         // on this frame's claim broke slow (human) clicks.
         self.claim_press(id, r);
-        let box_r = Rect::new(r.x + 1.0, r.y + (r.h - 14.0) / 2.0, 14.0, 14.0);
-        self.fill(box_r, self.st.palette.surface);
-        self.stroke(box_r, self.st.palette.border_strong, 1.0);
+        self.st.click_rects.push(r);
+        // Breeze checkbox: rounded box, accent-filled with a
+        // white tick when checked; accent border on hover.
+        let box_r = Rect::new(r.x + 1.0, r.y + (r.h - 16.0) / 2.0, 16.0, 16.0);
+        let hov = self.hovered(r);
         if *value {
-            let c = self.st.palette.text;
+            self.fill_rrect(box_r, 3.5, self.st.palette.accent);
+            let c = self.st.palette.on_accent;
             self.ctx.set_source_rgb(c.0, c.1, c.2);
-            self.ctx.set_line_width(1.6);
-            self.ctx.move_to(box_r.x + 3.0, box_r.y + 7.0);
-            self.ctx.line_to(box_r.x + 6.0, box_r.y + 10.0);
-            self.ctx.line_to(box_r.x + 11.0, box_r.y + 3.5);
+            self.ctx.set_line_width(1.8);
+            self.ctx.move_to(box_r.x + 3.5, box_r.y + 8.5);
+            self.ctx.line_to(box_r.x + 6.5, box_r.y + 11.5);
+            self.ctx.line_to(box_r.x + 12.5, box_r.y + 4.0);
             let _ = self.ctx.stroke();
+        } else {
+            self.fill_rrect(box_r, 3.5, self.st.palette.field_bg);
+            self.stroke_rrect(box_r, 3.5, if hov { self.st.palette.accent } else { self.st.palette.border_strong }, 1.0);
         }
         self.text(r.x + 20.0, r.y + (r.h - 16.0) / 2.0, label, FontKind::Sans, 13.0, self.st.palette.text);
         let clicked = self.released_inside(id, r);
@@ -544,8 +672,9 @@ impl<'a> Ui<'a> {
     pub fn radio(&mut self, id: &str, r: Rect, label: &str, selected: bool) -> bool {
         // Fire on release-inside (see checkbox note).
         self.claim_press(id, r);
+        self.st.click_rects.push(r);
         let c = (r.x + 8.0, r.y + r.h / 2.0);
-        let surf = self.st.palette.surface;
+        let surf = self.st.palette.field_bg;
         self.ctx.set_source_rgb(surf.0, surf.1, surf.2);
         self.ctx.arc(c.0, c.1, 7.0, 0.0, std::f64::consts::TAU);
         let _ = self.ctx.fill();
@@ -554,7 +683,7 @@ impl<'a> Ui<'a> {
         self.ctx.arc(c.0, c.1, 7.0, 0.0, std::f64::consts::TAU);
         let _ = self.ctx.stroke();
         if selected {
-            let tc = self.st.palette.text;
+            let tc = self.st.palette.accent;
             self.ctx.set_source_rgb(tc.0, tc.1, tc.2);
             self.ctx.arc(c.0, c.1, 3.2, 0.0, std::f64::consts::TAU);
             let _ = self.ctx.fill();
@@ -607,8 +736,13 @@ impl<'a> Ui<'a> {
         }
         let focused = enabled && self.st.focus.as_deref() == Some(id);
         let bg = if enabled { self.st.palette.field_bg } else { self.st.palette.field_disabled };
-        self.fill(r, bg);
-        self.stroke(r, if focused { self.st.palette.accent } else { self.st.palette.border }, if focused { 1.6 } else { 1.0 });
+        // Breeze field: rounded, accent border + soft glow when focused.
+        if focused {
+            let a = self.st.palette.accent;
+            self.stroke_rrect_rgba(r.inset(-1.5), 5.5, (a.0, a.1, a.2, 0.35), 1.5);
+        }
+        self.fill_rrect(r, 4.0, bg);
+        self.stroke_rrect(r, 4.0, if focused { self.st.palette.accent } else { self.st.palette.border }, if focused { 1.6 } else { 1.0 });
 
         let mut outcome = FieldOutcome::None;
         if focused {
@@ -804,7 +938,7 @@ impl<'a> Ui<'a> {
             if lo < hi {
                 let x0 = r.x + 5.0 + self.measure(&value[..lo], FontKind::Sans, 13.0) + dx;
                 let x1 = r.x + 5.0 + self.measure(&value[..hi], FontKind::Sans, 13.0) + dx;
-                self.fill(Rect::new(x0.max(r.x + 1.0), r.y + 2.0, (x1 - x0.max(r.x + 1.0)).max(0.0), r.h - 4.0), self.st.palette.sel_bg);
+                self.fill_rrect(Rect::new(x0.max(r.x + 1.0), r.y + 2.0, (x1 - x0.max(r.x + 1.0)).max(0.0), r.h - 4.0), 2.0, self.st.palette.sel_bg);
             }
         }
         let _ = self.ctx.save();
@@ -814,7 +948,8 @@ impl<'a> Ui<'a> {
         self.text(r.x + 5.0 + dx, r.y + (r.h - 16.0) / 2.0, value, FontKind::Sans, 13.0, fg);
         if focused {
             let cx = r.x + 5.0 + w_before + dx;
-            self.ctx.set_source_rgb(0.1, 0.1, 0.1);
+            let cc = self.st.palette.text;
+            self.ctx.set_source_rgb(cc.0, cc.1, cc.2);
             self.ctx.set_line_width(1.2);
             self.ctx.move_to(cx, r.y + 4.0);
             self.ctx.line_to(cx, r.bottom() - 4.0);
@@ -840,9 +975,11 @@ impl<'a> Ui<'a> {
     /// selection is reported by `combo_overlay` as (id, index).
     pub fn combo(&mut self, id: &str, r: Rect, current: &str, options: &[String]) {
         let _ = self.claim_press(id, r);
+        self.st.click_rects.push(r);
         let hovered = self.hovered(r);
-        self.fill(r, if hovered { self.st.palette.button_hover } else { self.st.palette.button });
-        self.stroke(r, self.st.palette.border, 1.0);
+        let is_open = self.st.open_combo.as_deref() == Some(id);
+        self.fill_rrect(r, 4.0, if hovered || is_open { self.st.palette.button_hover } else { self.st.palette.button });
+        self.stroke_rrect(r, 4.0, if is_open { self.st.palette.accent } else if hovered { self.st.palette.border_strong } else { self.st.palette.border }, 1.0);
         self.text(r.x + 6.0, r.y + (r.h - 16.0) / 2.0, current, FontKind::Sans, 13.0, self.st.palette.text);
         // drawn dropdown arrow (the ▾ glyph is missing in some fonts)
         let ax = r.right() - 14.0;
@@ -854,7 +991,6 @@ impl<'a> Ui<'a> {
         self.ctx.close_path();
         let _ = self.ctx.fill();
 
-        let is_open = self.st.open_combo.as_deref() == Some(id);
         if self.released_inside(id, r) {
             self.st.active = None;
             self.st.open_combo = if is_open { None } else { Some(id.to_string()) };
@@ -878,22 +1014,26 @@ impl<'a> Ui<'a> {
         }
         let item_h = 23.0;
         let list_w = r.w.max(options.iter().map(|o| self.measure(o, FontKind::Sans, 13.0)).fold(0.0f64, f64::max) + 24.0);
-        let list = Rect::new(r.x, r.bottom() + 1.0, list_w, item_h * options.len() as f64);
+        // Floating Breeze list: padded, rounded, shadowed panel
+        // with rounded hover rows (pad 3px around the items).
+        let list = Rect::new(r.x, r.bottom() + 2.0, list_w, item_h * options.len() as f64 + 6.0);
         self.block_press(list);
-        self.fill(list, self.st.palette.panel);
-        self.stroke(list, self.st.palette.border_strong, 1.2);
+        self.panel_shadow(list, 6.0);
+        self.fill_rrect(list, 6.0, self.st.palette.surface);
+        self.stroke_rrect(list, 6.0, self.st.palette.border, 1.0);
         let saved_priority = self.st.claim_priority;
         self.st.claim_priority = true;
         let mut chosen = None;
         for (i, opt) in options.iter().enumerate() {
-            let ir = Rect::new(list.x, list.y + i as f64 * item_h, list.w, item_h);
+            let ir = Rect::new(list.x + 3.0, list.y + 3.0 + i as f64 * item_h, list.w - 6.0, item_h - 2.0);
+            self.st.click_rects.push(ir);
             let hov = self.hovered(ir);
             if hov {
-                self.fill(ir, self.st.palette.sel_bg);
+                self.fill_rrect(ir, 4.0, self.st.palette.sel_bg);
             }
             let fg = if hov { self.st.palette.on_accent } else { self.st.palette.text };
             if *opt == current {
-                self.draw_check(ir.x + 5.0, ir.y + ir.h / 2.0, fg);
+                self.draw_check(ir.x + 6.0, ir.y + ir.h / 2.0, fg);
             }
             self.text(ir.x + 16.0, ir.y + (ir.h - 16.0) / 2.0, opt, FontKind::Sans, 13.0, fg);
             if self.claim_press(&format!("{id}#{i}"), ir) {
@@ -913,7 +1053,7 @@ impl<'a> Ui<'a> {
     /// toolbar/editor (menus are drawn after everything else).
     pub fn menu_bar(&mut self, x: f64, y: f64, w: f64, menus: &[MenuDef]) -> Option<MenuHit> {
         let bar_h = 26.0;
-        self.fill(Rect::new(x, y, w, bar_h), self.st.palette.panel);
+        self.fill(Rect::new(x, y, w, bar_h), self.st.palette.window);
         self.hline(x, x + w, y + bar_h - 0.5, self.st.palette.border);
         let hit: Option<MenuHit> = None;
         let mut cx = x + 4.0;
@@ -922,8 +1062,12 @@ impl<'a> Ui<'a> {
             let tw = self.measure(menu.label, FontKind::Sans, 13.0) + 16.0;
             let r = Rect::new(cx, y, tw, bar_h);
             let is_open = open_title.as_deref() == Some(menu.label);
+            self.st.click_rects.push(r);
+            let pill = Rect::new(r.x + 2.0, y + 3.0, tw - 4.0, bar_h - 6.0);
             if is_open {
-                self.fill(r, self.st.palette.button_hover);
+                self.fill_rrect(pill, 5.0, self.st.palette.button_down);
+            } else if self.hovered(r) {
+                self.fill_rrect(pill, 5.0, self.st.palette.button_hover);
             }
             // hover-switch while a menu is open
             if open_title.is_some() && !is_open && self.hovered(r) {
@@ -991,24 +1135,33 @@ impl<'a> Ui<'a> {
         // Start 1px above `y` so the top edge sits on (and
         // covers) the menu-bar underline: a single normal
         // top line instead of a doubled one.
-        let rect = Rect::new(x, y - 1.0, width, height + 1.0);
+        // Padded floating panel (Breeze menu): 4px insets,
+        // rows highlight as rounded pills. Top still starts
+        // 1px above `y` so the menu-bar underline reads as
+        // one line.
+        let pad = 4.0;
+        let rect = Rect::new(x, y - 1.0, width + 2.0 * pad, height + 1.0 + 2.0 * pad);
         self.block_press(rect);
-        self.fill(rect, self.st.palette.surface);
-        self.stroke(rect, self.st.palette.border_strong, 1.2);
+        self.panel_shadow(rect, 6.0);
+        self.fill_rrect(rect, 6.0, self.st.palette.surface);
+        self.stroke_rrect(rect, 6.0, self.st.palette.border, 1.0);
+        let ix = x + pad;
+        let iw = width;
 
         let mut hit = None;
-        let mut iy = y;
+        let mut iy = y - 1.0 + pad;
         for item in items {
             match item {
                 MenuItem::Separator => {
-                    self.hline(x + 8.0, x + width - 8.0, iy + 4.5, self.st.palette.border);
+                    self.hline(ix + 8.0, ix + iw - 8.0, iy + 4.5, self.st.palette.border);
                     iy += 9.0;
                 }
                 MenuItem::Action { label, shortcut, enabled, check } => {
-                    let r = Rect::new(x, iy, width, ITEM_H);
+                    let r = Rect::new(ix, iy, iw, ITEM_H);
+                    self.st.click_rects.push(r);
                     let hov = *enabled && self.hovered(r);
                     if hov {
-                        self.fill(r, self.st.palette.sel_bg);
+                        self.fill_rrect(Rect::new(r.x, r.y + 1.0, r.w, r.h - 2.0), 4.0, self.st.palette.sel_bg);
                     }
                     let fg = if !enabled {
                         self.st.palette.text_dim
@@ -1019,13 +1172,13 @@ impl<'a> Ui<'a> {
                     };
                     if let Some(on) = check {
                         if *on {
-                            self.draw_check(x + 7.0, iy + ITEM_H / 2.0, fg);
+                            self.draw_check(ix + 3.0, iy + ITEM_H / 2.0, fg);
                         }
                     }
-                    self.text(x + 28.0, iy + (ITEM_H - 16.0) / 2.0, label, FontKind::Sans, 13.0, fg);
+                    self.text(ix + 24.0, iy + (ITEM_H - 16.0) / 2.0, label, FontKind::Sans, 13.0, fg);
                     if !shortcut.is_empty() {
                         let sw = self.measure(shortcut, FontKind::Sans, 13.0);
-                        self.text(x + width - sw - 10.0, iy + (ITEM_H - 16.0) / 2.0, shortcut, FontKind::Sans, 13.0, fg);
+                        self.text(ix + iw - sw - 10.0, iy + (ITEM_H - 16.0) / 2.0, shortcut, FontKind::Sans, 13.0, fg);
                     }
                     if *enabled {
                         if let Some((px, py)) = self.st.press {
@@ -1041,19 +1194,20 @@ impl<'a> Ui<'a> {
                     iy += ITEM_H;
                 }
                 MenuItem::Submenu { label, items: sub } => {
-                    let r = Rect::new(x, iy, width, ITEM_H);
+                    let r = Rect::new(ix, iy, iw, ITEM_H);
                     let id = format!("{}/{}", path.join("/"), label);
+                    self.st.click_rects.push(r);
                     let hov = self.hovered(r);
                     if hov && self.st.open_submenu.as_deref() != Some(id.as_str()) {
                         self.st.open_submenu = Some(id.clone());
                     }
                     if self.st.open_submenu.as_deref() == Some(id.as_str()) {
-                        self.fill(r, self.st.palette.sel_bg);
+                        self.fill_rrect(Rect::new(r.x, r.y + 1.0, r.w, r.h - 2.0), 4.0, self.st.palette.sel_bg);
                     }
                     let fg = if self.st.open_submenu.as_deref() == Some(id.as_str()) { self.st.palette.on_accent } else { self.st.palette.text };
-                    self.text(x + 28.0, iy + (ITEM_H - 16.0) / 2.0, label, FontKind::Sans, 13.0, fg);
+                    self.text(ix + 24.0, iy + (ITEM_H - 16.0) / 2.0, label, FontKind::Sans, 13.0, fg);
                     // submenu arrow (drawn; ▶ may be missing in some fonts)
-                    let ax = x + width - 13.0;
+                    let ax = ix + iw - 13.0;
                     let ay = iy + ITEM_H / 2.0;
                     self.ctx.set_source_rgb(fg.0, fg.1, fg.2);
                     self.ctx.move_to(ax - 3.0, ay - 4.0);
@@ -1064,7 +1218,7 @@ impl<'a> Ui<'a> {
                     if self.st.open_submenu.as_deref() == Some(id.as_str()) {
                         let mut p = path.clone();
                         p.push(label.clone());
-                        if let Some(h) = self.draw_menu_items(x + width, iy, sub, p) {
+                        if let Some(h) = self.draw_menu_items(ix + iw, iy - 3.0, sub, p) {
                             hit = Some(h);
                         }
                     }
@@ -1136,21 +1290,23 @@ impl<'a> Ui<'a> {
     pub fn dialog(&mut self, win: Rect, title: &str, w: f64, h: f64) -> (Rect, bool) {
         self.st.claim_priority = true;
         self.block_press(win);
-        self.fill_rgba(win, (0.0, 0.0, 0.0, 0.32));
+        self.fill_rgba(win, (0.0, 0.0, 0.0, 0.25));
         let panel = Rect::new(
             win.x + ((win.w - w) / 2.0).max(0.0),
             win.y + ((win.h - h) / 2.0).max(0.0),
             w.min(win.w),
             h.min(win.h),
         );
-        self.fill(panel, self.st.palette.panel);
-        self.stroke(panel, self.st.palette.border_strong, 1.4);
+        // Breeze dialog: shadowed rounded panel on the window
+        // background, borderless title row (bold title + ghost
+        // close), no header strip or rule line.
+        self.panel_shadow(panel, 8.0);
+        self.fill_rrect(panel, 8.0, self.st.palette.window);
+        self.stroke_rrect(panel, 8.0, self.st.palette.border, 1.0);
         let title_h = 28.0;
-        self.fill(Rect::new(panel.x, panel.y, panel.w, title_h), self.st.palette.button_hover);
-        self.text(panel.x + 10.0, panel.y + (title_h - 16.0) / 2.0 + 1.0, title, FontKind::SansBold, 13.0, self.st.palette.text);
+        self.text(panel.x + 12.0, panel.y + (title_h - 16.0) / 2.0 + 1.0, title, FontKind::SansBold, 13.0, self.st.palette.text);
         let close_r = Rect::new(panel.right() - 30.0, panel.y + 3.0, 24.0, 22.0);
         let closed = self.button("__dialog_close", close_r, "×", true);
-        self.hline(panel.x, panel.right(), panel.y + title_h, self.st.palette.border);
         (panel.inset(12.0).with_top(panel.y + title_h + 10.0), closed)
     }
 }
