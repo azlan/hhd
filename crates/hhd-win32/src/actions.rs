@@ -348,7 +348,7 @@ impl App {
     pub fn open_memory_sections(&mut self, parent: HWND) {
         let Some(tab) = self.active_tab() else { return };
         if !tab.doc.is_ram() {
-            dialogs::info_box(
+            info_box(
                 parent,
                 "HHD Hex Editor",
                 "Memory sections are available in RAM documents only.\nOpen main memory first (Tools > Open main memory...).",
