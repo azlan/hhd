@@ -1001,6 +1001,8 @@ struct Editor {
     text_col: bool,
     insert_mode: bool,
     anchor: Option<u64>,
+    /// RAM folding: undefined-run starts the user has unfolded.
+    expanded_gaps: Vec<u64>,
     scroll_row: u64,
     hscroll_bytes: i64,
     readonly: bool,
@@ -1020,6 +1022,7 @@ impl Editor {
             text_col: false,
             insert_mode: false,
             anchor: None,
+            expanded_gaps: Vec::new(),
             scroll_row: 0,
             hscroll_bytes: 0,
             readonly: false,
@@ -1094,11 +1097,12 @@ impl Editor {
         Some((lo / 2, ((hi + 1) / 2).min(self.len())))
     }
 
-    /// Display-row helpers for RAM folding (undefined rows skipped).
+    /// Display-row helpers for RAM folding (collapsed undefined
+    /// runs are single header rows; expanded ones show data rows).
     fn disp_row_of(&self, off: u64) -> u64 {
         let bpr = self.metrics.bpr.max(1);
         if self.doc.is_ram() {
-            self.doc.offset_display_row(bpr, off)
+            self.doc.offset_display_row_exp(bpr, off, &self.expanded_gaps)
         } else {
             off / bpr
         }
@@ -1107,7 +1111,9 @@ impl Editor {
     fn va_row_start(&self, disp_row: u64) -> u64 {
         let bpr = self.metrics.bpr.max(1);
         if self.doc.is_ram() {
-            self.doc.display_row_offset(bpr, disp_row).unwrap_or(self.len())
+            self.doc
+                .display_row_offset_exp(bpr, disp_row, &self.expanded_gaps)
+                .unwrap_or(self.len())
         } else {
             disp_row * bpr
         }
@@ -1116,7 +1122,7 @@ impl Editor {
     fn disp_total_rows(&self) -> u64 {
         let bpr = self.metrics.bpr.max(1);
         if self.doc.is_ram() {
-            self.doc.display_row_count(bpr)
+            self.doc.display_row_count_exp(bpr, &self.expanded_gaps)
         } else if self.len() == 0 {
             1
         } else {
@@ -1124,11 +1130,79 @@ impl Editor {
         }
     }
 
+    fn is_header_row(&self, disp_row: u64) -> bool {
+        let bpr = self.metrics.bpr.max(1);
+        self.doc.is_ram()
+            && self
+                .doc
+                .display_row_is_header_exp(bpr, disp_row, &self.expanded_gaps)
+    }
+
+    fn gap_expanded(&self, run_start: u64) -> bool {
+        self.expanded_gaps.contains(&run_start)
+    }
+
+    /// True for bytes inside a COLLAPSED undefined run (arrow
+    /// movement skips these; expanded gaps walk normally).
+    fn ram_skipped(&self, pos: u64) -> bool {
+        if self.expanded_gaps.is_empty() {
+            return self.doc.is_undefined(pos);
+        }
+        match self.doc.undefined_range_at(pos) {
+            Some((s, _)) => !self.expanded_gaps.contains(&s),
+            None => false,
+        }
+    }
+
+    /// Toggle one undefined run expanded/collapsed (`pos` anywhere
+    /// inside the run). Returns true when toggled.
+    fn toggle_gap_at(&mut self, pos: u64) -> bool {
+        let Some((s, _)) = self.doc.undefined_range_at(pos) else {
+            return false;
+        };
+        if let Some(i) = self.expanded_gaps.iter().position(|&g| g == s) {
+            self.expanded_gaps.remove(i);
+        } else {
+            self.expanded_gaps.push(s);
+            self.expanded_gaps.sort_unstable();
+        }
+        let total = self.disp_total_rows();
+        let max_scroll = total.saturating_sub(self.metrics.rows.max(1));
+        if self.scroll_row > max_scroll {
+            self.scroll_row = max_scroll;
+        }
+        self.ensure_visible();
+        true
+    }
+
+    /// Click test for a folded header's [+]/[-] marker (drawn at
+    /// the hex column start): run start when hit.
+    fn header_toggle_at(&self, x: f64, y: f64) -> Option<u64> {
+        let m = &self.metrics;
+        if y < m.oy + m.header_h {
+            return None;
+        }
+        let rowf = (y - m.oy - m.header_h) / m.row_h;
+        if rowf < 0.0 {
+            return None;
+        }
+        let row = self.scroll_row + rowf.floor() as u64;
+        if !self.is_header_row(row) {
+            return None;
+        }
+        let x0 = self.byte_hex_x(0);
+        if x >= x0 && x < x0 + 3.0 * m.cw {
+            Some(self.va_row_start(row))
+        } else {
+            None
+        }
+    }
+
     fn move_plain(&mut self, delta: i64) {
         if self.doc.is_ram() {
             if delta >= 0 {
                 let mut t = self.caret + 1;
-                while t < self.len() && self.doc.is_undefined(t) {
+                while t < self.len() && self.ram_skipped(t) {
                     t += 1;
                 }
                 self.caret = t.min(self.len());
@@ -1139,7 +1213,7 @@ impl Editor {
                 let mut t = self.caret;
                 while t > 0 {
                     t -= 1;
-                    if !self.doc.is_undefined(t) {
+                    if !self.ram_skipped(t) {
                         break;
                     }
                 }
@@ -1172,7 +1246,7 @@ impl Editor {
             let len2 = (self.len() * 2) as i64;
             let mut g = (self.caret_g() as i64 + delta).clamp(0, len2);
             let step = delta.signum();
-            while g > 0 && g < len2 && self.doc.is_undefined((g / 2) as u64) {
+            while g > 0 && g < len2 && self.ram_skipped((g / 2) as u64) {
                 g += step;
             }
             self.set_caret_g(g as u64);
@@ -1515,7 +1589,10 @@ impl Editor {
         for r in 0..rows {
             let row_idx = self.scroll_row + r;
             let row_start = if self.doc.is_ram() {
-                match self.doc.display_row_offset(bpr, row_idx) {
+                match self
+                    .doc
+                    .display_row_offset_exp(bpr, row_idx, &self.expanded_gaps)
+                {
                     Some(va) => va,
                     None => break,
                 }
@@ -1555,20 +1632,21 @@ impl Editor {
                     let _ = ctx.fill();
                 }
             }
-            // Folded header row (RAM): one "<start> - <end>" row per
-            // unreadable range instead of byte cells.
-            if self.doc.is_ram() && self.doc.is_undefined(row_start) {
-                let gap_end = self
+            // Folded header row (RAM): one "[-] <start> - <end>" row
+            // per unreadable range instead of byte cells; the
+            // marker is the fold/unfold click target. Data rows of
+            // an expanded gap paint normally ("--").
+            if self.is_header_row(row_idx) {
+                let (gs, gl) = self
                     .doc
-                    .defined_ranges()
-                    .into_iter()
-                    .map(|(s, _)| s)
-                    .find(|s| *s > row_start)
-                    .unwrap_or(self.len());
+                    .undefined_range_at(row_start)
+                    .unwrap_or((row_start, 0));
+                let marker = if self.gap_expanded(gs) { "[-]" } else { "[+]" };
                 let label = format!(
-                    "{} - {}",
+                    "{} {} - {}",
+                    marker,
                     fmt_offset_case(row_start, opts.offset_base, opts.hex_upper),
-                    fmt_offset_case(gap_end.saturating_sub(1), opts.offset_base, opts.hex_upper)
+                    fmt_offset_case((gs + gl).saturating_sub(1), opts.offset_base, opts.hex_upper)
                 );
                 draw_str(
                     ctx,
@@ -5311,6 +5389,11 @@ impl App {
                     self.open_editor_ctx(x, y, inside);
                 }
             }
+            s if s == KEY_Return || s == KEY_KP_Enter => {
+                // RAM folding: Enter on/inside a gap folds/unfolds it.
+                let c = self.editor().caret;
+                self.active_editor().toggle_gap_at(c);
+            }
             _ => {
                 if let Some(c) = utf8.chars().next() {
                     let ed = &mut self.tabs[self.active];
@@ -5379,7 +5462,10 @@ impl App {
                 let cur = ed.disp_row_of(ed.caret);
                 let target_disp =
                     (cur as i64 + delta).clamp(0, total.saturating_sub(1) as i64) as u64;
-                if let Some(row_start) = ed.doc.display_row_offset(bpr, target_disp) {
+                if let Some(row_start) =
+                    ed.doc
+                        .display_row_offset_exp(bpr, target_disp, &ed.expanded_gaps)
+                {
                     let col = ed.caret % bpr;
                     let mut target = row_start + col;
                     if let Some((s, l)) = ed
@@ -6956,7 +7042,17 @@ impl App {
                         self.scroll_from_sb(tab, py);
                         self.dirty = true;
                     } else if pane_tab.is_some() {
-                        if let Some((byte, slot, col)) = self.tabs[self.active].caret_at(px, py) {
+                        // Folded-header marker click folds/unfolds
+                        // the RAM range instead of placing the caret.
+                        let toggle_start = if self.shift_down {
+                            None
+                        } else {
+                            self.tabs[self.active].header_toggle_at(px, py)
+                        };
+                        if let Some(run_start) = toggle_start {
+                            self.tabs[self.active].toggle_gap_at(run_start);
+                            self.dirty = true;
+                        } else if let Some((byte, slot, col)) = self.tabs[self.active].caret_at(px, py) {
                         let is_double = self.last_click.is_some_and(|(t, (lx, ly))| {
                             t.elapsed() < Duration::from_millis(400)
                                 && (px - lx).abs() < 8.0
@@ -9697,7 +9793,11 @@ impl App {
             self.dirty = true;
         } else if close {
             self.dialog = None;
-            self.ui.focus = None;
+            // Not self.ui: during draw_frame our UiState is taken
+            // out into the local `ui`, so clearing self.ui (the
+            // empty placeholder) would leave a stale dialog focus
+            // id that routes all editor keys to a dead text field.
+            ui.st.focus = None;
             self.dirty = true;
         } else {
             self.dialog = Some(dialog);

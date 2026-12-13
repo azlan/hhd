@@ -24,6 +24,9 @@ pub struct Tab {
     /// A doc undo group is open for the nibble pair being typed.
     pub edit_group_open: bool,
     pub column: Column,
+    /// RAM folding: undefined-run starts the user has unfolded
+    /// (their VA data rows show after the [-] header row).
+    pub expanded_gaps: Vec<Offset>,
     pub scroll_row: u64,
     pub visible_rows: u64,
     pub hscroll_bytes: i64,
@@ -48,6 +51,7 @@ impl Tab {
             nibble_pos: 0,
             edit_group_open: false,
             column: Column::Hex,
+            expanded_gaps: Vec::new(),
             scroll_row: 0,
             visible_rows: 24,
             hscroll_bytes: 0,
@@ -191,11 +195,48 @@ impl Tab {
         self.scroll_row = row.saturating_sub(vis / 2).min(max_scroll);
     }
 
-    // RAM folding helpers: next/prev defined byte (slot 0).
+    // RAM folding helpers: next/prev byte that is not inside a
+    // COLLAPSED undefined run (expanded gaps are walked normally).
+    fn ram_skipped(&self, pos: Offset) -> bool {
+        if self.expanded_gaps.is_empty() {
+            return self.doc.is_undefined(pos);
+        }
+        match self.doc.undefined_range_at(pos) {
+            Some((s, _)) => !self.expanded_gaps.contains(&s),
+            None => false,
+        }
+    }
+
+    pub fn gap_expanded(&self, run_start: Offset) -> bool {
+        self.expanded_gaps.contains(&run_start)
+    }
+
+    /// Toggle one undefined run expanded/collapsed. `pos` may be
+    /// any offset inside the run. Returns true when toggled.
+    pub fn toggle_gap_at(&mut self, pos: Offset, bpr: usize) -> bool {
+        let Some((s, _)) = self.doc.undefined_range_at(pos) else {
+            return false;
+        };
+        if let Some(i) = self.expanded_gaps.iter().position(|&g| g == s) {
+            self.expanded_gaps.remove(i);
+        } else {
+            self.expanded_gaps.push(s);
+            self.expanded_gaps.sort_unstable();
+        }
+        // Collapsing can shrink the total below the scroll row.
+        let total = self.disp_total_rows(bpr);
+        let max_scroll = total.saturating_sub(self.visible_rows.max(1));
+        if self.scroll_row > max_scroll {
+            self.scroll_row = max_scroll;
+        }
+        self.ensure_visible(bpr);
+        true
+    }
+
     fn ram_next_defined(&self, from: Offset) -> Offset {
         let len = self.doc.len();
         let mut t = from.saturating_add(1);
-        while t < len && self.doc.is_undefined(t) {
+        while t < len && self.ram_skipped(t) {
             t += 1;
         }
         t
@@ -205,7 +246,7 @@ impl Tab {
         let mut t = from;
         while t > 0 {
             t -= 1;
-            if !self.doc.is_undefined(t) {
+            if !self.ram_skipped(t) {
                 return t;
             }
         }
@@ -240,7 +281,7 @@ impl Tab {
 
     pub fn ctrl_right(&mut self, bpr: usize, extend: bool) {
         if self.doc.is_ram() {
-            if self.nibble_pos == 0 && !self.doc.is_undefined(self.caret) {
+            if self.nibble_pos == 0 && !self.ram_skipped(self.caret) {
                 self.apply_slot_move(self.caret, 1, extend, bpr);
             } else {
                 let t = self.ram_next_defined(self.caret);
@@ -266,16 +307,17 @@ impl Tab {
         self.set_slot(s, extend, bpr);
     }
 
-    /// RAM folding: move by display rows (undefined VA rows skipped).
+    /// RAM folding: move by display rows (collapsed VA rows skipped;
+    /// expanded gaps participate like defined rows).
     fn ram_move_display_rows(&mut self, delta_rows: i64, bpr: usize, extend: bool) {
         let bpru = bpr.max(1) as u64;
-        let total = self.doc.display_row_count(bpru);
+        let total = self.disp_total_rows(bpr);
         if total == 0 {
             return;
         }
-        let cur = self.doc.offset_display_row(bpru, self.caret);
+        let cur = self.disp_row_of(bpr, self.caret);
         let target_disp = (cur as i64 + delta_rows).clamp(0, total.saturating_sub(1) as i64) as u64;
-        if let Some(row_start) = self.doc.display_row_offset(bpru, target_disp) {
+        if let Some(row_start) = self.doc.display_row_offset_exp(bpru, target_disp, &self.expanded_gaps) {
             let col = self.caret % bpru;
             let mut target = row_start + col;
             // Clamp into the defined range overlapping this row.
@@ -363,7 +405,8 @@ impl Tab {
     /// display rows count defined VA rows only; file docs: VA row).
     pub fn disp_row_of(&self, bpr: usize, off: Offset) -> u64 {
         if self.doc.is_ram() {
-            self.doc.offset_display_row(bpr.max(1) as u64, off)
+            self.doc
+                .offset_display_row_exp(bpr.max(1) as u64, off, &self.expanded_gaps)
         } else {
             off / bpr.max(1) as u64
         }
@@ -373,16 +416,25 @@ impl Tab {
     pub fn va_row_start(&self, bpr: usize, disp_row: u64) -> Offset {
         if self.doc.is_ram() {
             self.doc
-                .display_row_offset(bpr.max(1) as u64, disp_row)
+                .display_row_offset_exp(bpr.max(1) as u64, disp_row, &self.expanded_gaps)
                 .unwrap_or(self.doc.len())
         } else {
             disp_row * bpr.max(1) as u64
         }
     }
 
+    /// True when display row `disp_row` is a folded-range header.
+    pub fn is_header_row(&self, bpr: usize, disp_row: u64) -> bool {
+        self.doc.is_ram()
+            && self
+                .doc
+                .display_row_is_header_exp(bpr.max(1) as u64, disp_row, &self.expanded_gaps)
+    }
+
     pub fn disp_total_rows(&self, bpr: usize) -> u64 {
         if self.doc.is_ram() {
-            self.doc.display_row_count(bpr.max(1) as u64)
+            self.doc
+                .display_row_count_exp(bpr.max(1) as u64, &self.expanded_gaps)
         } else if self.doc.len() == 0 {
             1
         } else {

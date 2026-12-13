@@ -7,7 +7,7 @@
 
 use crate::actions::*;
 use crate::dialogs::{pcw, wide};
-use crate::hexview::{paint as hex_paint, pos_to_offset, word_range_at};
+use crate::hexview::{header_toggle_at, paint as hex_paint, pos_to_offset, word_range_at};
 use crate::tab::Column;
 use crate::App;
 use hhd_core::inspector::ValueKind;
@@ -112,6 +112,24 @@ pub unsafe extern "system" fn hex_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: i
                 let y = ((lp >> 16) & 0xFFFF) as i32;
                 let shift = key_down(VK_SHIFT);
                 let bpr = app.effective_bpr(app.hex_client_w);
+                // Folded-header marker click folds/unfolds the RAM
+                // range instead of placing the caret (Shift+click
+                // still extends the selection onto the row).
+                if !shift {
+                    let toggle_at = app
+                        .active_tab()
+                        .and_then(|t| header_toggle_at(app, t, x, y, bpr));
+                    if let Some(run_start) = toggle_at {
+                        if let Some(tab) = app.active_tab_mut() {
+                            tab.toggle_gap_at(run_start, bpr);
+                        }
+                        app.update_hex_scrollbar();
+                        app.reset_blink();
+                        app.update_status();
+                        app.invalidate_all();
+                        return 0;
+                    }
+                }
                 let hit = app
                     .active_tab()
                     .and_then(|t| pos_to_offset(app, t, x, y, bpr, app.hex_client_w));

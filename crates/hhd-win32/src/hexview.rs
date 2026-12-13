@@ -138,6 +138,28 @@ pub fn pos_to_offset(
     Some(((slot / 2) as u64, (slot % 2) as u8, column))
 }
 
+/// Click test for a folded-range header's fold/unfold marker
+/// ([+] collapsed / [-] expanded, drawn at the hex column start):
+/// returns the undefined run's start when (x, y) is on the marker
+/// of a RAM header row.
+pub fn header_toggle_at(app: &App, tab: &Tab, x: i32, y: i32, bpr: usize) -> Option<u64> {
+    let row_h = app.row_h.max(1);
+    if y < row_h {
+        return None;
+    }
+    let row = tab.scroll_row + ((y - row_h) / row_h) as u64;
+    if !tab.is_header_row(bpr, row) {
+        return None;
+    }
+    let g = geom(app, bpr);
+    let cw = app.char_w.max(1);
+    if x >= g.hex_x && x < g.hex_x + 3 * cw {
+        Some(tab.va_row_start(bpr, row))
+    } else {
+        None
+    }
+}
+
 /// Expand a double-click word (text column only, printable run).
 pub fn word_range_at(tab: &Tab, off: u64, charset: hhd_core::encoding::TextCharset) -> (u64, u64) {
     use hhd_core::encoding::decode_char;
@@ -322,7 +344,10 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
             let mut v: Vec<hhd_core::document::ByteInfo> = Vec::new();
             let mut fo: u64 = tab.va_row_start(bpr, tab.scroll_row);
             for r in 0..visible_rows {
-                let va = match tab.doc.display_row_offset(bpr as u64, tab.scroll_row + r) {
+                let va = match tab
+                    .doc
+                    .display_row_offset_exp(bpr as u64, tab.scroll_row + r, &tab.expanded_gaps)
+                {
                     Some(va) => va,
                     None => break,
                 };
@@ -356,7 +381,10 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
                 break;
             }
             let row_off = if tab.doc.is_ram() {
-                match tab.doc.display_row_offset(bpr as u64, tab.scroll_row + r) {
+                match tab
+                    .doc
+                    .display_row_offset_exp(bpr as u64, tab.scroll_row + r, &tab.expanded_gaps)
+                {
                     Some(va) => va,
                     None => break,
                 }
@@ -408,16 +436,13 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
                 }
                 text_out(hdc, g.offset_x, y + 2, &off_text, col_offset, f_offset);
             }
-            // Folded header row (RAM): one "<start> - <end>" row per
-            // unreadable range instead of byte cells.
-            if tab.doc.is_ram() && tab.doc.is_undefined(row_off) {
-                let gap_end = tab
-                    .doc
-                    .defined_ranges()
-                    .into_iter()
-                    .map(|(s, _)| s)
-                    .find(|s| *s > row_off)
-                    .unwrap_or(doc_len);
+            // Folded header row (RAM): one "[-] <start> - <end>" row
+            // per unreadable range instead of byte cells. The
+            // marker is the click target that folds/unfolds it;
+            // data rows of an expanded gap paint normally ("--").
+            if tab.is_header_row(bpr, tab.scroll_row + r) {
+                let (gs, gl) = tab.doc.undefined_range_at(row_off).unwrap_or((row_off, 0));
+                let gap_end = gs + gl;
                 let digits = app.offset_width();
                 let fmt_off = |v: u64| -> String {
                     match app.offset_base {
@@ -432,8 +457,10 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
                         OffsetBase::Octal => format!("{v:0digits$o}"),
                     }
                 };
+                let marker = if tab.gap_expanded(gs) { "[-]" } else { "[+]" };
                 let label = format!(
-                    "{} - {}",
+                    "{} {} - {}",
+                    marker,
                     fmt_off(row_off),
                     fmt_off(gap_end.saturating_sub(1))
                 );
