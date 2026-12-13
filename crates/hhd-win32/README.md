@@ -14,7 +14,8 @@ combos, document tabs, blue offset + header columns, red modified
 bytes, mauve odd columns, decoded-text column, nibble caret bar
 with dashed ghost, right-hand "Special editors" data inspector
 (`go to:` links, byte-order radios, hex-basis), bottom Results
-pane (Checksum / Search tabs, expected-result check), and the
+pane (Checksum / Search tabs; checksums generated on demand via
+Analysis > Checksums...), and the
 segmented status bar (Offset / Block / Length / * Modified * /
 Overwrite|Insert / column+charset), whose panels are clickable
 like HxD's.
@@ -42,8 +43,12 @@ full HxD-layout menus, Find (Text/Hex/Integer/Float tabs,
 directions, case-insensitive, UTF-16LE) + Replace (prompt-on-
 replace, replace-all) + Search-all results, Go to, Select block,
 Insert bytes, multi-pass Fill, data inspector (string-navigate
-buttons, double-click inline value editing), Checksums pane
-(background thread, expected-result matching), Statistics dialog,
+buttons, double-click inline value editing), Generate checksums
+dialog (Analysis > Checksums...: 17 algorithms incl. custom
+checksum/CRC sub-dialogs, All/Selected scope, optional compare)
++ Checksums pane (per-document combo, single result row with
+check/cross icon + Usage, Refresh, read-only Expected result),
+Statistics dialog,
 Options dialog, import/export (Intel HEX / S-Record / ETL / C
 array), save selection, file tools (Split / Concatenate /
 Shredder), data comparison (diff cycling with F6/Shift+F6),

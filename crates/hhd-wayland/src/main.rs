@@ -7,7 +7,7 @@
 //! toolkit (`ui.rs`) mirroring the HxD menus,
 //! dialogs and editing model. See README.md in this crate.
 
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 
 mod ui;
 
@@ -140,6 +140,17 @@ struct WSettings {
     export_src_chars_mode: bool,
     export_src_chars: usize,
     export_src_bytes: usize,
+    // Generate-checksums dialog state (shared keys with hhd-win32).
+    checksum_algo: i32,
+    checksum_result_bits: u32,
+    checksum_addend_bits: u32,
+    checksum_big_endian: bool,
+    checksum_crc_width: u32,
+    checksum_crc_poly: u32,
+    checksum_crc_init: u32,
+    checksum_crc_refin: bool,
+    checksum_crc_refout: bool,
+    checksum_crc_xorout: u32,
 }
 
 impl Default for WSettings {
@@ -221,6 +232,16 @@ impl Default for WSettings {
             export_src_chars_mode: true,
             export_src_chars: 80,
             export_src_bytes: 16,
+            checksum_algo: -1,
+            checksum_result_bits: 64,
+            checksum_addend_bits: 8,
+            checksum_big_endian: true,
+            checksum_crc_width: 32,
+            checksum_crc_poly: 0,
+            checksum_crc_init: 0,
+            checksum_crc_refin: false,
+            checksum_crc_refout: false,
+            checksum_crc_xorout: 0,
         }
     }
 }
@@ -562,6 +583,45 @@ fn load_settings() -> WSettings {
             s.export_src_bytes = n as usize;
         }
     }
+    if let Some(n) = get("checksum_algo").and_then(|x| x.as_i64()) {
+        if (-1..=16).contains(&n) {
+            s.checksum_algo = n as i32;
+        }
+    }
+    if let Some(n) = get("checksum_result_bits").and_then(|x| x.as_u64()) {
+        if [8, 16, 32, 64].contains(&n) {
+            s.checksum_result_bits = n as u32;
+        }
+    }
+    if let Some(n) = get("checksum_addend_bits").and_then(|x| x.as_u64()) {
+        if [8, 16, 32, 64].contains(&n) {
+            s.checksum_addend_bits = n as u32;
+        }
+    }
+    if let Some(b) = get("checksum_big_endian").and_then(|x| x.as_bool()) {
+        s.checksum_big_endian = b;
+    }
+    if let Some(n) = get("checksum_crc_width").and_then(|x| x.as_u64()) {
+        if [8, 16, 24, 32].contains(&n) {
+            s.checksum_crc_width = n as u32;
+        }
+    }
+    let crc_mask: u32 = if s.checksum_crc_width >= 32 { u32::MAX } else { (1u32 << s.checksum_crc_width) - 1 };
+    if let Some(n) = get("checksum_crc_poly").and_then(|x| x.as_u64()) {
+        s.checksum_crc_poly = (n as u32) & crc_mask;
+    }
+    if let Some(n) = get("checksum_crc_init").and_then(|x| x.as_u64()) {
+        s.checksum_crc_init = (n as u32) & crc_mask;
+    }
+    if let Some(n) = get("checksum_crc_xorout").and_then(|x| x.as_u64()) {
+        s.checksum_crc_xorout = (n as u32) & crc_mask;
+    }
+    if let Some(b) = get("checksum_crc_refin").and_then(|x| x.as_bool()) {
+        s.checksum_crc_refin = b;
+    }
+    if let Some(b) = get("checksum_crc_refout").and_then(|x| x.as_bool()) {
+        s.checksum_crc_refout = b;
+    }
     s
 }
 
@@ -665,6 +725,16 @@ fn save_settings(s: &WSettings) {
         "export_src_chars_mode": s.export_src_chars_mode,
         "export_src_chars_per_line": s.export_src_chars,
         "export_src_bytes_per_line": s.export_src_bytes,
+        "checksum_algo": s.checksum_algo,
+        "checksum_result_bits": s.checksum_result_bits,
+        "checksum_addend_bits": s.checksum_addend_bits,
+        "checksum_big_endian": s.checksum_big_endian,
+        "checksum_crc_width": s.checksum_crc_width,
+        "checksum_crc_poly": s.checksum_crc_poly,
+        "checksum_crc_init": s.checksum_crc_init,
+        "checksum_crc_refin": s.checksum_crc_refin,
+        "checksum_crc_refout": s.checksum_crc_refout,
+        "checksum_crc_xorout": s.checksum_crc_xorout,
     });
     let body = serde_json::to_string_pretty(&v).unwrap_or_default();
     let _ = std::fs::write(&path, format!("// HHD settings (JSONC: comments and trailing commas are OK)\n{body}"));
@@ -1782,6 +1852,108 @@ enum GotoRel {
     End,
 }
 
+#[derive(Clone, PartialEq)]
+struct CustomChecksumParams {
+    result_bits: u32,
+    addend_bits: u32,
+    big_endian: bool,
+}
+
+impl Default for CustomChecksumParams {
+    fn default() -> Self {
+        Self { result_bits: 64, addend_bits: 8, big_endian: true }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct CustomCrcParams {
+    width: u32,
+    poly: u32,
+    init: u32,
+    refin: bool,
+    refout: bool,
+    xorout: u32,
+}
+
+impl Default for CustomCrcParams {
+    fn default() -> Self {
+        Self { width: 32, poly: 0, init: 0, refin: false, refout: false, xorout: 0 }
+    }
+}
+
+fn custom_checksum_algo(p: &CustomChecksumParams) -> hhd_core::checksum::ChecksumAlgo {
+    hhd_core::checksum::ChecksumAlgo::Custom {
+        result_bits: p.result_bits,
+        addend_bits: p.addend_bits,
+        big_endian: p.big_endian,
+    }
+}
+
+fn custom_crc_algo(p: &CustomCrcParams) -> hhd_core::checksum::ChecksumAlgo {
+    hhd_core::checksum::ChecksumAlgo::CustomCrc {
+        width: p.width,
+        poly: p.poly,
+        init: p.init,
+        refin: p.refin,
+        refout: p.refout,
+        xorout: p.xorout,
+    }
+}
+
+/// Session-persistent Generate-dialog state (mirrors hhd-win32).
+#[derive(Clone, PartialEq)]
+struct GenerateState {
+    algo_sel: Option<usize>,
+    compare_checked: bool,
+    compare_text: String,
+    custom_checksum: CustomChecksumParams,
+    custom_crc: CustomCrcParams,
+}
+
+impl Default for GenerateState {
+    fn default() -> Self {
+        Self {
+            algo_sel: None,
+            compare_checked: false,
+            compare_text: String::new(),
+            custom_checksum: CustomChecksumParams::default(),
+            custom_crc: CustomCrcParams::default(),
+        }
+    }
+}
+
+/// One displayed Generate-checksums result row.
+#[derive(Clone)]
+struct ChecksumRow {
+    algo_label: String,
+    value: String,
+    usage: String,
+    expected: Option<String>,
+}
+
+fn crc_mask(width: u32) -> u32 {
+    if width >= 32 { u32::MAX } else { (1u32 << width) - 1 }
+}
+
+fn clamp_hex_field(s: &mut String, max: u32) {
+    if let Ok(v) = u64::from_str_radix(s.trim(), 16) {
+        if v > max as u64 {
+            *s = format!("{max:X}");
+        }
+    }
+}
+
+fn parse_hex_clamped(text: &str, max: u32) -> u32 {
+    let t = text.trim();
+    if t.is_empty() {
+        return 0;
+    }
+    match u64::from_str_radix(t, 16) {
+        Ok(v) => v.min(max as u64) as u32,
+        Err(_) => 0,
+    }
+}
+
 enum Dialog {
     Goto {
         input: String,
@@ -1904,6 +2076,26 @@ enum Dialog {
         lo: String,
         hi: String,
     },
+    GenerateChecksums {
+        sel: Option<usize>,
+        scroll: f64,
+        scope_selected: bool,
+        compare: bool,
+        compare_text: String,
+    },
+    CustomChecksum {
+        result_bits: u32,
+        addend_bits: u32,
+        big_endian: bool,
+    },
+    CustomCrc {
+        width: u32,
+        poly: String,
+        init: String,
+        xorout: String,
+        refin: bool,
+        refout: bool,
+    },
 }
 
 const DISK_RAM_TEXT: &str = "Disk and RAM editors are not part of this frontend (out of scope). File editing is fully supported.";
@@ -1948,7 +2140,9 @@ enum Action {
     FindPrev,
     Goto,
     GotoOffset(u64),
-    Checksums,
+    GenerateChecksums,
+    CopyChecksum,
+    DeleteChecksumRow,
     Statistics,
     CompareOpen,
     SplitOpen,
@@ -2009,6 +2203,7 @@ struct Kbd {
 enum CtxKind {
     Editor,
     Inspector,
+    ChecksumRow,
 }
 
 #[derive(Clone, Copy)]
@@ -2024,6 +2219,9 @@ enum CtxAct {
     SelectAll,
     CopyOffset,
     Options,
+    CopyChecksum,
+    CopyChecksumDetails,
+    DeleteChecksumRow,
 }
 
 #[derive(Clone)]
@@ -2122,14 +2320,22 @@ struct App {
     search_dock_h: f64,
     search_selected_row: Option<usize>,
     search_scroll: f64,
-    checksum_scroll: f64,
     last_row_click: Option<(Instant, usize)>,
     last_mode_click: Option<Instant>,
-    checksum_results: Vec<(String, String)>,
-    checksum_scope: String,
-    last_checksum_tab: u64,
-    checksum_rx: Option<std::sync::mpsc::Receiver<Result<Vec<(String, String)>, String>>>,
-    checksum_expected: String,
+    // Generate-checksums pane (HxD model, mirrors hhd-win32):
+    // documents a checksum was generated for + last-used settings;
+    // one recomputed row for the combo-selected document.
+    checksum_docs: Vec<u64>,
+    checksum_doc_sel: usize,
+    checksum_algo: Option<hhd_core::checksum::ChecksumAlgo>,
+    checksum_scope_selected: bool,
+    checksum_compare: Option<String>,
+    checksum_row: Option<ChecksumRow>,
+    checksum_row_selected: bool,
+    checksum_row_rect: Rect,
+    checksum_expected_visible: bool,
+    checksum_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    generate_state: GenerateState,
     stats_freq: Option<[u64; 256]>,
     stats_scope: String,
     stats_rx: Option<std::sync::mpsc::Receiver<[u64; 256]>>,
@@ -2276,6 +2482,7 @@ impl App {
         } else if idx < self.active {
             self.active -= 1;
         }
+        self.purge_checksum_docs();
         self.dirty = true;
     }
 
@@ -3121,35 +3328,145 @@ impl App {
         }
     }
 
-    /// Active document changed: checksum results/scope are a
-    /// snapshot of the previous tab, so drop them (and any
-    /// in-flight computation, whose send now fails on the
-    /// dropped receiver) and respawn if the pane is showing
-    /// its Checksum tab.
-    fn on_tab_switched(&mut self) {
-        self.checksum_results.clear();
-        self.checksum_scope.clear();
-        self.checksum_rx = None;
-        self.checksum_scroll = 0.0;
-        if self.search_dock_open && self.search_dock_tab == 0 {
-            self.spawn_checksums();
+    fn checksum_range(tab: &Editor, scope_selected: bool) -> (u64, u64) {
+        if scope_selected {
+            if let Some((s, e)) = tab.selection_bytes() {
+                return (s, e - s);
+            }
+        }
+        (0, tab.doc.len())
+    }
+
+    /// Drop combo entries whose document was closed (HxD removes
+    /// the entry with the document), keeping the selection valid
+    /// and recomputing if the displayed document changed.
+    fn purge_checksum_docs(&mut self) {
+        let before = self.checksum_docs.clone();
+        self.checksum_docs.retain(|id| self.tabs.iter().any(|t| t.id == *id));
+        if self.checksum_docs.len() == before.len() {
+            return;
+        }
+        let old_sel_doc = before.get(self.checksum_doc_sel).copied();
+        if self.checksum_docs.is_empty() {
+            self.checksum_doc_sel = 0;
+            self.checksum_row = None;
+            self.checksum_row_selected = false;
+            self.checksum_rx = None;
+        } else {
+            self.checksum_doc_sel = self.checksum_doc_sel.min(self.checksum_docs.len() - 1);
+            if old_sel_doc != self.checksum_docs.get(self.checksum_doc_sel).copied() {
+                self.spawn_checksum_compute();
+            }
         }
         self.dirty = true;
     }
 
-    fn spawn_checksums(&mut self) {
-        let (s, l, scope) = self.ops_range();
-        let snapshot = self.editor().doc.clone();
-        self.checksum_scope = scope;
-        self.checksum_results.clear();
+    fn ensure_checksum_doc(&mut self, tab_id: u64) -> usize {
+        if let Some(i) = self.checksum_docs.iter().position(|&id| id == tab_id) {
+            i
+        } else {
+            self.checksum_docs.push(tab_id);
+            self.checksum_docs.len() - 1
+        }
+    }
+
+    /// (Re)compute the pane row for the combo-selected document
+    /// with the last-used algorithm/scope/compare settings.
+    fn spawn_checksum_compute(&mut self) {
+        let Some(algo) = self.checksum_algo else { return };
+        let Some(&doc_id) = self.checksum_docs.get(self.checksum_doc_sel) else { return };
+        let Some(tab) = self.tabs.iter().find(|t| t.id == doc_id) else { return };
+        let (s, l) = Self::checksum_range(tab, self.checksum_scope_selected);
+        let snapshot = tab.doc.clone();
+        self.checksum_row = None;
+        self.checksum_row_selected = false;
         let (tx, rx) = std::sync::mpsc::channel();
         self.checksum_rx = Some(rx);
         std::thread::spawn(move || {
             let _ = tx.send(
-                hhd_core::checksum::compute_all(&snapshot, s, l)
+                hhd_core::checksum::compute(&snapshot, s, l, algo)
+                    .map(|v| v.to_ascii_uppercase())
                     .map_err(|e| e.to_string()),
             );
         });
+    }
+
+    fn sync_generate_to_settings(&mut self) {
+        let gs = &self.generate_state;
+        self.settings.checksum_algo = gs.algo_sel.map(|s| s as i32).unwrap_or(-1);
+        self.settings.checksum_result_bits = gs.custom_checksum.result_bits;
+        self.settings.checksum_addend_bits = gs.custom_checksum.addend_bits;
+        self.settings.checksum_big_endian = gs.custom_checksum.big_endian;
+        self.settings.checksum_crc_width = gs.custom_crc.width;
+        self.settings.checksum_crc_poly = gs.custom_crc.poly;
+        self.settings.checksum_crc_init = gs.custom_crc.init;
+        self.settings.checksum_crc_refin = gs.custom_crc.refin;
+        self.settings.checksum_crc_refout = gs.custom_crc.refout;
+        self.settings.checksum_crc_xorout = gs.custom_crc.xorout;
+    }
+
+    /// Reopen the Generate dialog from session state (after a
+    /// custom-params sub-dialog closes, by OK or Cancel alike).
+    fn restore_generate_dialog(&mut self) {
+        self.dialog = Some(Dialog::GenerateChecksums {
+            sel: self.generate_state.algo_sel,
+            scroll: 0.0,
+            scope_selected: self.editor().selection_bytes().is_some(),
+            compare: self.generate_state.compare_checked,
+            compare_text: self.generate_state.compare_text.clone(),
+        });
+    }
+
+    fn open_generate_dialog(&mut self) {
+        let has_sel = self.editor().selection_bytes().is_some();
+        self.dialog = Some(Dialog::GenerateChecksums {
+            sel: self.generate_state.algo_sel,
+            scroll: 0.0,
+            scope_selected: has_sel,
+            compare: self.generate_state.compare_checked,
+            compare_text: self.generate_state.compare_text.clone(),
+        });
+        self.dirty = true;
+    }
+
+    /// Generate dialog OK: settings become current, the active
+    /// document joins the pane combo, and its row is computed.
+    fn generate_ok(&mut self, sel: usize, scope_selected: bool) {
+        let algos = hhd_core::checksum::ChecksumAlgo::dialog_list(
+            custom_checksum_algo(&self.generate_state.custom_checksum),
+            custom_crc_algo(&self.generate_state.custom_crc),
+        );
+        let Some(algo) = algos.get(sel).copied() else { return };
+        self.checksum_algo = Some(algo);
+        self.checksum_scope_selected = scope_selected;
+        self.checksum_compare = if self.generate_state.compare_checked {
+            Some(self.generate_state.compare_text.clone())
+        } else {
+            None
+        };
+        self.checksum_expected_visible = self.generate_state.compare_checked;
+        let id = self.editor().id;
+        self.checksum_doc_sel = self.ensure_checksum_doc(id);
+        self.search_dock_open = true;
+        self.search_dock_tab = 0;
+        self.settings.show_results = true;
+        self.sync_generate_to_settings();
+        save_settings(&self.settings);
+        self.spawn_checksum_compute();
+        self.dirty = true;
+    }
+
+    fn copy_checksum_row(&mut self, qh: &QueueHandle<Self>) {
+        if let Some(row) = &self.checksum_row {
+            let v = row.value.clone();
+            self.set_clipboard(qh, v);
+        }
+    }
+
+    fn delete_checksum_row(&mut self) {
+        self.checksum_row = None;
+        self.checksum_row_selected = false;
+        self.dirty = true;
     }
 
     fn spawn_stats(&mut self) {
@@ -3171,9 +3488,18 @@ impl App {
         let mut ready = false;
         if let Some(rx) = &self.checksum_rx {
             match rx.try_recv() {
-                Ok(Ok(res)) => {
-                    self.checksum_results = res;
+                Ok(Ok(value)) => {
                     self.checksum_rx = None;
+                    if let Some(algo) = self.checksum_algo {
+                        self.checksum_row = Some(ChecksumRow {
+                            algo_label: algo.label(),
+                            value,
+                            usage: algo.usage().to_string(),
+                            expected: self.checksum_compare.clone(),
+                        });
+                        self.checksum_expected_visible = self.checksum_compare.is_some();
+                        self.checksum_row_selected = false;
+                    }
                     ready = true;
                 }
                 Ok(Err(e)) => {
@@ -3718,10 +4044,12 @@ impl App {
             }
             Action::FindNext => self.do_find_next(true),
             Action::FindPrev => self.do_find_next(false),
-            Action::Checksums => {
-                // Canon: Analysis > Checksums only shows the pane.
-                self.toggle_results_pane(0, true);
+            Action::GenerateChecksums => {
+                // Analysis > Checksums... opens the Generate dialog.
+                self.open_generate_dialog();
             }
+            Action::CopyChecksum => self.copy_checksum_row(qh),
+            Action::DeleteChecksumRow => self.delete_checksum_row(),
             Action::Statistics => {
                 if self.stats_freq.is_none() && self.stats_rx.is_none() {
                     self.spawn_stats();
@@ -4096,7 +4424,7 @@ impl App {
             && self
                 .ctx_menu
                 .as_ref()
-                .is_some_and(|c| c.kind == CtxKind::Editor)
+                .is_some_and(|c| matches!(c.kind, CtxKind::Editor | CtxKind::ChecksumRow))
         {
             use xkbcommon::xkb::keysyms::*;
             match sym {
@@ -4218,7 +4546,19 @@ impl App {
                 s if s == KEY_z && !shift => self.actions.push(Action::Undo),
                 s if s == KEY_y || (s == KEY_z && shift) => self.actions.push(Action::Redo),
                 s if s == KEY_a => self.actions.push(Action::SelectAll),
-                s if s == KEY_c => self.copy_selection(qh),
+                s if s == KEY_c => {
+                    // Results focus on the Checksum tab copies the
+                    // checksum row (HxD), not the editor selection.
+                    if self.tool_focus == ToolFocus::Results
+                        && self.search_dock_tab == 0
+                        && self.checksum_row.is_some()
+                        && self.checksum_row_selected
+                    {
+                        self.copy_checksum_row(qh);
+                    } else {
+                        self.copy_selection(qh);
+                    }
+                }
                 s if s == KEY_x => {
                     self.copy_selection(qh);
                     let ed = &mut self.tabs[self.active];
@@ -4301,7 +4641,13 @@ impl App {
                     }
                 }
                 ToolFocus::Results => {
-                    if self.search_dock_tab == 1 && !self.search_results.is_empty() {
+                    if self.search_dock_tab == 0
+                        && sym == KEY_Delete
+                        && self.checksum_row.is_some()
+                        && self.checksum_row_selected
+                    {
+                        self.delete_checksum_row();
+                    } else if self.search_dock_tab == 1 && !self.search_results.is_empty() {
                         let rows = self.search_results.len();
                         let cur = self.search_selected_row.unwrap_or(0).min(rows - 1);
                         match sym {
@@ -4843,6 +5189,24 @@ impl FillRng {
 
 /// Excerpt segments (hex before/hit/after, text before/hit/after)
 /// for a search hit, hit centred in a 32-byte window (HxD model).
+/// Truncate `s` to fit `max_w` (HxD listview ellipsis behaviour).
+fn fit_text(ui: &Ui, s: &str, kind: FontKind, size: f64, max_w: f64) -> String {
+    if ui.measure(s, kind, size) <= max_w {
+        return s.to_string();
+    }
+    let avail = (max_w - ui.measure("...", kind, size)).max(0.0);
+    let mut out = String::new();
+    for ch in s.chars() {
+        let next = format!("{out}{ch}");
+        if ui.measure(&next, kind, size) > avail {
+            break;
+        }
+        out = next;
+    }
+    out.push_str("...");
+    out
+}
+
 fn search_excerpt(
     doc: &HexDocument,
     hit: u64,
@@ -4960,6 +5324,22 @@ impl App {
         self.dirty = true;
     }
 
+    fn open_checksum_ctx(&mut self, x: f64, y: f64) {
+        self.checksum_row_selected = true;
+        self.ctx_menu = Some(CtxMenu {
+            kind: CtxKind::ChecksumRow,
+            x,
+            y,
+            items: vec![
+                CtxItem::Act { label: "Copy", shortcut: "Ctrl+C", enabled: true, act: CtxAct::CopyChecksum },
+                CtxItem::Act { label: "Copy with details", shortcut: "", enabled: true, act: CtxAct::CopyChecksumDetails },
+                CtxItem::Act { label: "Delete", shortcut: "Del", enabled: true, act: CtxAct::DeleteChecksumRow },
+            ],
+            highlight: None,
+        });
+        self.dirty = true;
+    }
+
     fn open_inspector_ctx(&mut self, x: f64, y: f64) {
         self.ctx_menu = Some(CtxMenu {
             kind: CtxKind::Inspector,
@@ -4989,6 +5369,8 @@ impl App {
             CtxAct::SelectAll => Action::SelectAll,
             CtxAct::CopyOffset => Action::CopyOffset,
             CtxAct::Options => Action::OptionsInspectorPage,
+            CtxAct::CopyChecksum | CtxAct::CopyChecksumDetails => Action::CopyChecksum,
+            CtxAct::DeleteChecksumRow => Action::DeleteChecksumRow,
         };
         self.actions.push(a);
     }
@@ -5542,7 +5924,7 @@ impl App {
             ["View", "Refresh"] => Some(Action::Refresh),
             ["View", "Bytes per row..."] => Some(Action::BytesPerRowOpen),
             ["Analysis", "Statistics"] => Some(Action::Statistics),
-            ["Analysis", "Checksums..."] => Some(Action::Checksums),
+            ["Analysis", "Checksums..."] => Some(Action::GenerateChecksums),
             ["Analysis", "Data comparison", "Compare two files..."] => Some(Action::CompareOpen),
             ["Analysis", "Data comparison", "End data comparison"] => Some(Action::EndCompare),
             ["Tools", "Open main memory..."] => Some(Action::Info(DISK_RAM_TEXT)),
@@ -5586,11 +5968,9 @@ impl App {
             }
         }
         {
-            let aid = self.tabs[self.active].id;
-            if aid != self.last_checksum_tab {
-                self.last_checksum_tab = aid;
-                self.on_tab_switched();
-            }
+            // Closed documents drop out of the checksum combo on
+            // every activation path (idempotent when nothing closed).
+            self.purge_checksum_docs();
         }
         let menus = self.build_menus();
         let win = Rect::new(0.0, 0.0, w, h);
@@ -6064,7 +6444,15 @@ impl App {
         // Right-button press opens context menus (editor/inspector).
         if let Some((px, py)) = ui.st.right_press {
             if self.dialog.is_none() {
-                if self.settings.show_inspector && self.inspector_rect.contains(px, py) {
+                if self.search_dock_open
+                    && self.search_dock_tab == 0
+                    && self.checksum_row.is_some()
+                    && self.checksum_row_rect.contains(px, py)
+                {
+                    ui.close_menus();
+                    ui.close_combo();
+                    self.open_checksum_ctx(px, py);
+                } else if self.settings.show_inspector && self.inspector_rect.contains(px, py) {
                     ui.close_menus();
                     self.open_inspector_ctx(px, py);
                 } else if editor_rect.contains(px, py) {
@@ -6100,7 +6488,7 @@ impl App {
         if ui.st.wheel != 0 {
             let steps = ui.st.wheel;
             if std::env::var_os("HHD_SCROLL_DEBUG").is_some() {
-                eprintln!("wheel steps={steps} ptr=({:.0},{:.0}) region={:?} docktab={} cksum_scroll={} search_scroll={}", ui.st.pointer.0, ui.st.pointer.1, ui.st.scroll_region_at_pointer(), self.search_dock_tab, self.checksum_scroll, self.search_scroll);
+                eprintln!("wheel steps={steps} ptr=({:.0},{:.0}) region={:?} docktab={} search_scroll={}", ui.st.pointer.0, ui.st.pointer.1, ui.st.scroll_region_at_pointer(), self.search_dock_tab, self.search_scroll);
             }
             if self.dialog.is_some() {
                 self.dialog_wheel(steps);
@@ -6108,12 +6496,8 @@ impl App {
                 if id == "inspector" {
                     self.inspector.scroll = (self.inspector.scroll + steps as f64 * 30.0).max(0.0);
                     self.dirty = true;
-                } else if id == "search_dock" {
-                    if self.search_dock_tab == 0 {
-                        self.checksum_scroll = (self.checksum_scroll + steps as f64 * 30.0).clamp(0.0, self.checksum_results.len() as f64 * 20.0);
-                    } else {
-                        self.search_scroll = (self.search_scroll + steps as f64 * 30.0).clamp(0.0, self.search_results.len() as f64 * 20.0);
-                    }
+                } else if id == "search_dock" && self.search_dock_tab == 1 {
+                    self.search_scroll = (self.search_scroll + steps as f64 * 30.0).clamp(0.0, self.search_results.len() as f64 * 20.0);
                     self.dirty = true;
                 }
             } else if editor_rect.contains(ui.st.pointer.0, ui.st.pointer.1) {
@@ -6254,6 +6638,15 @@ impl App {
                 }
                 return;
             }
+            "dock_doc" => {
+                // Checksums-pane document combo: recompute the row
+                // for the newly selected document.
+                if idx != self.checksum_doc_sel && idx < self.checksum_docs.len() {
+                    self.checksum_doc_sel = idx;
+                    self.spawn_checksum_compute();
+                }
+                return;
+            }
             _ => return,
         }
         self.dirty = true;
@@ -6265,6 +6658,11 @@ impl App {
             | Some(Dialog::Concat { scroll, .. })
             | Some(Dialog::Options { scroll, .. }) => {
                 *scroll = (*scroll + steps as f64 * 36.0).max(0.0);
+                self.dirty = true;
+            }
+            Some(Dialog::GenerateChecksums { scroll, .. }) => {
+                // Scroll is in rows (17 entries, ~7 visible).
+                *scroll = (*scroll + steps as f64).clamp(0.0, 10.0);
                 self.dirty = true;
             }
             _ => {}
@@ -6342,17 +6740,15 @@ impl App {
     }
 
     /// Results-pane toggle (canon): View/Ctrl+Alt entries hide the
-    /// pane when its tab is already showing; Analysis > Checksums
-    /// (show_only) only shows. Persists `show_results`.
+    /// pane when its tab is already showing; show_only only shows.
+    /// Persists `show_results`. Checksums are generated on demand
+    /// (Analysis > Checksums...), never auto-spawned here.
     fn toggle_results_pane(&mut self, tab: usize, show_only: bool) {
         if !show_only && self.search_dock_open && self.search_dock_tab == tab {
             self.search_dock_open = false;
         } else {
             self.search_dock_open = true;
             self.search_dock_tab = tab;
-            if tab == 0 && self.checksum_results.is_empty() && self.checksum_rx.is_none() {
-                self.spawn_checksums();
-            }
         }
         self.settings.show_results = self.search_dock_open;
         save_settings(&self.settings);
@@ -6380,9 +6776,6 @@ impl App {
             ui.text(r.x + 8.0, ui.line_top(r, 13.0), label, FontKind::Sans, 13.0, if self.search_dock_tab == i || ui.hovered(r) { ui.st.palette.text } else { ui.st.palette.text_dim });
             if ui.pressed(&format!("dock_tab_{i}"), r) {
                 self.search_dock_tab = i;
-                if i == 0 && self.checksum_results.is_empty() && self.checksum_rx.is_none() {
-                    self.spawn_checksums();
-                }
             }
             tx += tw + 2.0;
         }
@@ -6394,60 +6787,58 @@ impl App {
         }
         let by = hy + 28.0;
         if self.search_dock_tab == 0 {
-            // Checksum tab.
-            let scope_label = if self.checksum_scope.is_empty() {
-                "Selection, or whole file if nothing is selected".to_string()
-            } else {
-                self.checksum_scope.clone()
-            };
-            ui.text(rect.x + 8.0, by, &scope_label, FontKind::Sans, 12.0, ui.st.palette.text);
+            // Checksum tab (HxD model): document combo + Refresh,
+            // one result row for the combo-selected document.
+            let labels: Vec<String> = self
+                .checksum_docs
+                .iter()
+                .filter_map(|id| self.tabs.iter().find(|t| t.id == *id).map(|t| t.menu_title()))
+                .collect();
+            let current = labels.get(self.checksum_doc_sel).cloned().unwrap_or_default();
+            let combo_w = (rect.right() - 100.0 - (rect.x + 8.0)).max(120.0);
+            ui.combo("dock_doc", Rect::new(rect.x + 8.0, by - 3.0, combo_w, 22.0), &current, &labels);
             if ui.button("dock_refresh", Rect::new(rect.right() - 90.0, by - 3.0, 80.0, 22.0), "Refresh", true) {
-                self.spawn_checksums();
+                self.spawn_checksum_compute();
             }
             let mut y = by + 24.0;
+            ui.text(rect.x + 40.0, y, "Algorithm", FontKind::Sans, 12.0, ui.st.palette.text_dim);
+            ui.text(rect.x + 190.0, y, "Checksum", FontKind::Sans, 12.0, ui.st.palette.text_dim);
+            ui.text(rect.x + 470.0, y, "Usage", FontKind::Sans, 12.0, ui.st.palette.text_dim);
+            y += 20.0;
+            self.checksum_row_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
             if self.checksum_rx.is_some() {
                 ui.text(rect.x + 8.0, y, "Calculating...", FontKind::Sans, 13.0, ui.st.palette.text);
-            } else {
-                let row_h = 20.0;
-                ui.text(rect.x + 8.0, y, "Algorithm", FontKind::Sans, 12.0, ui.st.palette.text_dim);
-                ui.text(rect.x + 190.0, y, "Checksum", FontKind::Sans, 12.0, ui.st.palette.text_dim);
-                y += row_h;
-                let vis = (((rect.bottom() - 30.0) - y) / row_h)
-                    .floor()
-                    .max(1.0) as usize;
-                // Clamp to the last row (win32 list behaviour):
-                // unbounded wheel-up otherwise blanks the list.
-                let max_scroll =
-                    (self.checksum_results.len().saturating_sub(vis) as f64 * row_h).max(0.0);
-                self.checksum_scroll = self.checksum_scroll.clamp(0.0, max_scroll);
-                let skip = (self.checksum_scroll / row_h) as usize;
-                for (algo, val) in self.checksum_results.iter().skip(skip).take(vis) {
-                    ui.text(rect.x + 8.0, y, algo, FontKind::Sans, 12.0, ui.st.palette.text);
-                    ui.text(rect.x + 190.0, y, val, FontKind::Mono, 12.0, ui.st.palette.text);
-                    y += row_h;
+            } else if let Some(row) = self.checksum_row.clone() {
+                let r = Rect::new(rect.x + 2.0, y - 2.0, rect.w - 4.0, 20.0);
+                self.checksum_row_rect = r;
+                if self.checksum_row_selected {
+                    ui.fill_rrect(r, 4.0, ui.st.palette.button_hover);
                 }
+                if let Some(exp) = &row.expected {
+                    let ok = row.value.eq_ignore_ascii_case(exp.trim());
+                    ui.draw_check_icon(r.x + 16.0, r.y + r.h / 2.0, 7.0, ok);
+                }
+                ui.text(rect.x + 40.0, y, &fit_text(ui, &row.algo_label, FontKind::Sans, 12.0, 140.0), FontKind::Sans, 12.0, ui.st.palette.text);
+                ui.text(rect.x + 190.0, y, &fit_text(ui, &row.value, FontKind::Mono, 12.0, 270.0), FontKind::Mono, 12.0, ui.st.palette.text);
+                ui.text(rect.x + 470.0, y, &fit_text(ui, &row.usage, FontKind::Sans, 12.0, 300.0), FontKind::Sans, 12.0, ui.st.palette.text);
+                if ui.clickable("dock_checksum_row", r) {
+                    self.checksum_row_selected = true;
+                    self.tool_focus = ToolFocus::Results;
+                    self.dirty = true;
+                }
+                y += 20.0;
             }
-            // Expected-result check row at the dock bottom.
-            let ey = rect.bottom() - 26.0;
-            ui.text(rect.x + 8.0, ey + 2.0, "Expected result:", FontKind::Sans, 13.0, ui.st.palette.text);
-            let ew = ui.measure("Expected result:", FontKind::Sans, 13.0) + 16.0;
-            let _ = ui.text_field("dock_expected", Rect::new(rect.x + ew, ey - 2.0, 300.0, 22.0), &mut self.checksum_expected, true);
-            let exp = self.checksum_expected.trim().to_string();
-            if !exp.is_empty() {
-                let verdict = match self
-                    .checksum_results
-                    .iter()
-                    .find(|(_, v)| v.eq_ignore_ascii_case(&exp))
-                {
-                    Some((algo, _)) => Some(format!("Matches {algo}")),
-                    None if self.checksum_rx.is_none() && !self.checksum_results.is_empty() => {
-                        Some("No match".to_string())
-                    }
-                    None => None,
-                };
-                if let Some(v) = verdict {
-                    ui.text(rect.x + ew + 308.0, ey + 2.0, &v, FontKind::Sans, 13.0, ui.st.palette.text);
-                }
+            let _ = y;
+            // Read-only Expected row at the dock bottom (shown when
+            // a compare is active, and in the initial empty pane).
+            if self.checksum_expected_visible {
+                let ey = rect.bottom() - 26.0;
+                ui.text(rect.x + 8.0, ey + 2.0, "Expected result:", FontKind::Sans, 13.0, ui.st.palette.text);
+                let ew = ui.measure("Expected result:", FontKind::Sans, 13.0) + 16.0;
+                let exp_text = self.checksum_compare.clone().unwrap_or_default();
+                let field_rect = Rect::new(rect.x + ew, ey - 2.0, (rect.right() - rect.x - ew - 16.0).max(80.0), 22.0);
+                ui.stroke_rrect(field_rect, 4.0, ui.st.palette.border, 1.0);
+                ui.text(field_rect.x + 6.0, ui.line_top(field_rect, 13.0), &exp_text, FontKind::Sans, 13.0, ui.st.palette.text);
             }
         } else {
             // Search tab.
@@ -8108,6 +8499,304 @@ impl App {
                     close = true;
                 }
             }
+            Dialog::GenerateChecksums { sel, scroll, scope_selected, compare, compare_text } => {
+                // xkb keysyms for list navigation.
+                const KEY_DOWN: u32 = 0xff54;
+                const KEY_UP: u32 = 0xff52;
+                const KEY_HOME: u32 = 0xff50;
+                const KEY_END: u32 = 0xff57;
+                const KEY_PRIOR: u32 = 0xff55;
+                const KEY_NEXT: u32 = 0xff56;
+                if ui.st.focus.is_none() {
+                    ui.st.focus = Some("gen_list".to_string());
+                }
+                let (content, x_clicked) = ui.dialog(win, "Generate checksums", 440.0, 470.0);
+                close = x_clicked;
+                let has_sel = self.editor().selection_bytes().is_some();
+                if !has_sel {
+                    *scope_selected = false;
+                }
+                // Save-back helper (form kept alive across opens).
+                macro_rules! saveback {
+                    () => {{
+                        self.generate_state.algo_sel = *sel;
+                        self.generate_state.compare_checked = *compare;
+                        self.generate_state.compare_text = compare_text.clone();
+                    }};
+                }
+                if x_clicked {
+                    saveback!();
+                }
+                let algos = hhd_core::checksum::ChecksumAlgo::dialog_list(
+                    custom_checksum_algo(&self.generate_state.custom_checksum),
+                    custom_crc_algo(&self.generate_state.custom_crc),
+                );
+                let labels: Vec<String> = algos.iter().map(|a| a.label()).collect();
+                let total = labels.len();
+                let mut y = content.y;
+                ui.text(content.x, y + 3.0, "Available algorithms:", FontKind::Sans, 13.0, ui.st.palette.text);
+                y += 24.0;
+                let list_rect = Rect::new(content.x, y, content.w, 168.0);
+                ui.fill_rrect(list_rect, 4.0, ui.st.palette.surface);
+                ui.stroke_rrect(list_rect, 4.0, ui.st.palette.border, 1.0);
+                let row_h = 24.0;
+                let vis = (list_rect.h / row_h).floor().max(1.0) as usize;
+                let mut changed = false;
+                // Keyboard navigation (queued keys; the compare text
+                // field keeps them while it has focus).
+                let list_focused = ui.st.focus.as_deref() != Some("gen_compare");
+                if list_focused {
+                    let cur = sel.unwrap_or(0);
+                    let mut n = cur;
+                    if ui.take_key(KEY_DOWN) {
+                        n = (cur + 1).min(total - 1);
+                    }
+                    if ui.take_key(KEY_UP) {
+                        n = cur.saturating_sub(1);
+                    }
+                    if ui.take_key(KEY_HOME) {
+                        n = 0;
+                    }
+                    if ui.take_key(KEY_END) {
+                        n = total - 1;
+                    }
+                    if ui.take_key(KEY_NEXT) {
+                        n = (cur + vis).min(total - 1);
+                    }
+                    if ui.take_key(KEY_PRIOR) {
+                        n = cur.saturating_sub(vis);
+                    }
+                    if n != cur || sel.is_none() {
+                        *sel = Some(n);
+                        changed = true;
+                    }
+                }
+                let max_first = total.saturating_sub(vis);
+                if *scroll > max_first as f64 {
+                    *scroll = max_first as f64;
+                }
+                if *scroll < 0.0 {
+                    *scroll = 0.0;
+                }
+                let first = *scroll as usize;
+                for vi in 0..vis {
+                    let i = first + vi;
+                    if i >= total {
+                        break;
+                    }
+                    let r = Rect::new(list_rect.x + 2.0, list_rect.y + 2.0 + vi as f64 * row_h, list_rect.w - 4.0, row_h - 2.0);
+                    let selected = *sel == Some(i);
+                    if selected {
+                        ui.fill_rrect(r, 3.0, ui.st.palette.sel_bg);
+                    }
+                    let fg = if selected { ui.st.palette.on_accent } else { ui.st.palette.text };
+                    ui.text(r.x + 6.0, ui.line_top(r, 13.0), &labels[i], FontKind::Sans, 13.0, fg);
+                    if ui.clickable(&format!("gen_algo_{i}"), r) {
+                        *sel = Some(i);
+                        changed = true;
+                        ui.st.focus = Some("gen_list".to_string());
+                    }
+                }
+                // Scrollbar thumb (proportional).
+                if total > vis {
+                    let th = (list_rect.h * vis as f64 / total as f64).max(12.0);
+                    let ty = list_rect.y + (list_rect.h - th) * (*scroll / max_first.max(1) as f64);
+                    ui.fill_rrect(Rect::new(list_rect.right() - 8.0, ty, 5.0, th), 2.0, ui.st.palette.border);
+                }
+                if changed {
+                    if let Some(s) = *sel {
+                        if s < first {
+                            *scroll = s as f64;
+                        } else if s >= first + vis {
+                            *scroll = (s + 1 - vis) as f64;
+                        }
+                    }
+                }
+                y = list_rect.bottom() + 12.0;
+                // Custom params buttons (left) + Scope box (right).
+                if ui.button("gen_custom_sum", Rect::new(content.x, y, 180.0, 26.0), "Custom checksum...", true) {
+                    saveback!();
+                    let p = self.generate_state.custom_checksum.clone();
+                    self.dialog = Some(Dialog::CustomChecksum {
+                        result_bits: p.result_bits,
+                        addend_bits: p.addend_bits,
+                        big_endian: p.big_endian,
+                    });
+                    close = true;
+                }
+                if ui.button("gen_custom_crc", Rect::new(content.x, y + 32.0, 180.0, 26.0), "Custom CRC...", true) {
+                    saveback!();
+                    let p = self.generate_state.custom_crc.clone();
+                    self.dialog = Some(Dialog::CustomCrc {
+                        width: p.width,
+                        poly: format!("{:X}", p.poly),
+                        init: format!("{:X}", p.init),
+                        xorout: format!("{:X}", p.xorout),
+                        refin: p.refin,
+                        refout: p.refout,
+                    });
+                    close = true;
+                }
+                let scope_box = Rect::new(content.x + 196.0, y - 6.0, content.w - 196.0, 64.0);
+                ui.stroke_rrect(scope_box, 6.0, ui.st.palette.border, 1.0);
+                ui.text(scope_box.x + 8.0, scope_box.y + 2.0, "Scope", FontKind::Sans, 13.0, ui.st.palette.text);
+                if ui.radio("gen_scope_all", Rect::new(scope_box.x + 10.0, scope_box.y + 20.0, 130.0, 22.0), "All", !*scope_selected) && has_sel {
+                    *scope_selected = false;
+                }
+                if ui.radio("gen_scope_sel", Rect::new(scope_box.x + 10.0, scope_box.y + 42.0, 160.0, 22.0), "Selected data", *scope_selected) && has_sel {
+                    *scope_selected = true;
+                }
+                y += 72.0;
+                ui.checkbox("gen_compare_cb", Rect::new(content.x, y, 240.0, 22.0), "Compare with checksum:", compare);
+                y += 28.0;
+                let out = ui.text_field("gen_compare", Rect::new(content.x, y, content.w, 24.0), compare_text, *compare);
+                let submitted = matches!(out, FieldOutcome::Submitted);
+                if matches!(out, FieldOutcome::Cancelled) {
+                    saveback!();
+                    close = true;
+                }
+                y += 38.0;
+                let bx = content.right() - 160.0;
+                let do_ok = ui.button("dlg_ok", Rect::new(bx, y, 74.0, 26.0), "OK", sel.is_some())
+                    || submitted
+                    || (list_focused && ui.take_key(ui::keys::RETURN));
+                if do_ok {
+                    if let Some(s) = *sel {
+                        saveback!();
+                        let scope = has_sel && *scope_selected;
+                        self.generate_ok(s, scope);
+                        close = true;
+                    }
+                }
+                if ui.button("dlg_cancel", Rect::new(bx + 80.0, y, 74.0, 26.0), "Cancel", true) || ui.take_key(ui::keys::ESCAPE) {
+                    saveback!();
+                    close = true;
+                }
+            }
+            Dialog::CustomChecksum { result_bits, addend_bits, big_endian } => {
+                let (content, x_clicked) = ui.dialog(win, "Custom checksum", 360.0, 320.0);
+                close = x_clicked;
+                if x_clicked {
+                    self.restore_generate_dialog();
+                }
+                let mut y = content.y;
+                ui.stroke_rrect(Rect::new(content.x, y, content.w, 56.0), 6.0, ui.st.palette.border, 1.0);
+                ui.text(content.x + 8.0, y + 2.0, "Result bit width", FontKind::Sans, 13.0, ui.st.palette.text);
+                y += 26.0;
+                let mut bx = content.x + 12.0;
+                for (i, b) in [8u32, 16, 32, 64].iter().enumerate() {
+                    if ui.radio(&format!("cs_res_{i}"), Rect::new(bx, y, 64.0, 22.0), &b.to_string(), *result_bits == *b) {
+                        *result_bits = *b;
+                    }
+                    bx += 68.0;
+                }
+                y += 42.0;
+                let gy = y;
+                ui.stroke_rrect(Rect::new(content.x, gy, content.w, 150.0), 6.0, ui.st.palette.border, 1.0);
+                ui.text(content.x + 8.0, gy + 2.0, "Addends", FontKind::Sans, 13.0, ui.st.palette.text);
+                let mut y2 = gy + 26.0;
+                ui.stroke_rrect(Rect::new(content.x + 10.0, y2, content.w - 20.0, 52.0), 6.0, ui.st.palette.border, 1.0);
+                ui.text(content.x + 18.0, y2 + 2.0, "Bit width", FontKind::Sans, 13.0, ui.st.palette.text);
+                y2 += 26.0;
+                let mut bx = content.x + 22.0;
+                for (i, b) in [8u32, 16, 32, 64].iter().enumerate() {
+                    if ui.radio(&format!("cs_add_{i}"), Rect::new(bx, y2, 64.0, 22.0), &b.to_string(), *addend_bits == *b) {
+                        *addend_bits = *b;
+                    }
+                    bx += 68.0;
+                }
+                y2 += 40.0;
+                ui.stroke_rrect(Rect::new(content.x + 10.0, y2, content.w - 20.0, 52.0), 6.0, ui.st.palette.border, 1.0);
+                ui.text(content.x + 18.0, y2 + 2.0, "Byte order", FontKind::Sans, 13.0, ui.st.palette.text);
+                y2 += 26.0;
+                let endian_on = *addend_bits > 8;
+                if ui.radio("cs_endian_le", Rect::new(content.x + 22.0, y2, 130.0, 22.0), "Little Endian", !*big_endian) && endian_on {
+                    *big_endian = false;
+                }
+                if ui.radio("cs_endian_be", Rect::new(content.x + 158.0, y2, 130.0, 22.0), "Big Endian", *big_endian) && endian_on {
+                    *big_endian = true;
+                }
+                y = gy + 166.0;
+                let bx = content.right() - 160.0;
+                if ui.button("dlg_ok", Rect::new(bx, y, 74.0, 26.0), "OK", true) {
+                    self.generate_state.custom_checksum = CustomChecksumParams {
+                        result_bits: *result_bits,
+                        addend_bits: *addend_bits,
+                        big_endian: *big_endian,
+                    };
+                    self.restore_generate_dialog();
+                    close = true;
+                }
+                if ui.button("dlg_cancel", Rect::new(bx + 80.0, y, 74.0, 26.0), "Cancel", true) || ui.take_key(ui::keys::ESCAPE) {
+                    self.restore_generate_dialog();
+                    close = true;
+                }
+            }
+            Dialog::CustomCrc { width, poly, init, xorout, refin, refout } => {
+                let (content, x_clicked) = ui.dialog(win, "Custom CRC", 370.0, 260.0);
+                close = x_clicked;
+                if x_clicked {
+                    self.restore_generate_dialog();
+                }
+                let mut y = content.y;
+                ui.stroke_rrect(Rect::new(content.x, y, content.w, 56.0), 6.0, ui.st.palette.border, 1.0);
+                ui.text(content.x + 8.0, y + 2.0, "Bitwidth", FontKind::Sans, 13.0, ui.st.palette.text);
+                y += 26.0;
+                let mut bx = content.x + 12.0;
+                for (i, w) in [8u32, 16, 24, 32].iter().enumerate() {
+                    if ui.radio(&format!("cc_w_{i}"), Rect::new(bx, y, 72.0, 22.0), &w.to_string(), *width == *w) {
+                        *width = *w;
+                        let max = crc_mask(*width);
+                        clamp_hex_field(poly, max);
+                        clamp_hex_field(init, max);
+                        clamp_hex_field(xorout, max);
+                    }
+                    bx += 76.0;
+                }
+                y += 42.0;
+                ui.text(content.x, y + 3.0, "Polynomial:", FontKind::Sans, 13.0, ui.st.palette.text);
+                let o1 = ui.text_field("cc_poly", Rect::new(content.x + 100.0, y, 110.0, 24.0), poly, true);
+                y += 32.0;
+                ui.text(content.x, y + 3.0, "Initial value:", FontKind::Sans, 13.0, ui.st.palette.text);
+                let o2 = ui.text_field("cc_init", Rect::new(content.x + 100.0, y, 110.0, 24.0), init, true);
+                y += 32.0;
+                ui.text(content.x, y + 3.0, "Output XOR:", FontKind::Sans, 13.0, ui.st.palette.text);
+                let o3 = ui.text_field("cc_xor", Rect::new(content.x + 100.0, y, 110.0, 24.0), xorout, true);
+                // Reflection box to the right of the value fields.
+                let rx = content.x + 228.0;
+                let ry = content.y + 74.0;
+                ui.stroke_rrect(Rect::new(rx, ry, content.w - 228.0, 100.0), 6.0, ui.st.palette.border, 1.0);
+                ui.text(rx + 8.0, ry + 2.0, "Reflection", FontKind::Sans, 13.0, ui.st.palette.text);
+                ui.checkbox("cc_refin", Rect::new(rx + 10.0, ry + 26.0, 90.0, 22.0), "Input", refin);
+                ui.checkbox("cc_refout", Rect::new(rx + 10.0, ry + 56.0, 90.0, 22.0), "Output", refout);
+                y += 42.0;
+                let bx = content.right() - 160.0;
+                let submitted = matches!(o1, FieldOutcome::Submitted)
+                    || matches!(o2, FieldOutcome::Submitted)
+                    || matches!(o3, FieldOutcome::Submitted);
+                let do_ok = ui.button("dlg_ok", Rect::new(bx, y, 74.0, 26.0), "OK", true) || submitted;
+                if do_ok {
+                    let max = crc_mask(*width);
+                    self.generate_state.custom_crc = CustomCrcParams {
+                        width: *width,
+                        poly: parse_hex_clamped(poly, max),
+                        init: parse_hex_clamped(init, max),
+                        refin: *refin,
+                        refout: *refout,
+                        xorout: parse_hex_clamped(xorout, max),
+                    };
+                    self.restore_generate_dialog();
+                    close = true;
+                }
+                if ui.button("dlg_cancel", Rect::new(bx + 80.0, y, 74.0, 26.0), "Cancel", true) || ui.take_key(ui::keys::ESCAPE) {
+                    self.restore_generate_dialog();
+                    close = true;
+                }
+                if matches!(o1, FieldOutcome::Cancelled) || matches!(o2, FieldOutcome::Cancelled) || matches!(o3, FieldOutcome::Cancelled) {
+                    self.restore_generate_dialog();
+                    close = true;
+                }
+            }
             Dialog::ShredderConfirm { files, passes, selected, random, hex, lo, hi } => {
                 let (content, x_clicked) = ui.dialog(win, "Delete files (IRREVOCABLY)", 460.0, 170.0);
                 close = x_clicked;
@@ -9188,6 +9877,28 @@ fn main() {
     let init_insp_w = settings.inspector_w as f64;
     let init_show_results = settings.show_results;
     let init_results_h = settings.results_h as f64;
+    let init_generate = GenerateState {
+        algo_sel: if settings.checksum_algo >= 0 {
+            Some(settings.checksum_algo as usize)
+        } else {
+            None
+        },
+        compare_checked: false,
+        compare_text: String::new(),
+        custom_checksum: CustomChecksumParams {
+            result_bits: settings.checksum_result_bits,
+            addend_bits: settings.checksum_addend_bits,
+            big_endian: settings.checksum_big_endian,
+        },
+        custom_crc: CustomCrcParams {
+            width: settings.checksum_crc_width,
+            poly: settings.checksum_crc_poly,
+            init: settings.checksum_crc_init,
+            refin: settings.checksum_crc_refin,
+            refout: settings.checksum_crc_refout,
+            xorout: settings.checksum_crc_xorout,
+        },
+    };
     let mut state = App {
         running: true,
         tabs,
@@ -9245,14 +9956,19 @@ fn main() {
         search_dock_h: init_results_h.clamp(90.0, 1200.0),
         search_selected_row: None,
         search_scroll: 0.0,
-        checksum_scroll: 0.0,
         last_row_click: None,
         last_mode_click: None,
-        checksum_results: Vec::new(),
-        checksum_scope: String::new(),
-        last_checksum_tab: 0,
+        checksum_docs: Vec::new(),
+        checksum_doc_sel: 0,
+        checksum_algo: None,
+        checksum_scope_selected: false,
+        checksum_compare: None,
+        checksum_row: None,
+        checksum_row_selected: false,
+        checksum_row_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+        checksum_expected_visible: true,
         checksum_rx: None,
-        checksum_expected: String::new(),
+        generate_state: init_generate,
         stats_freq: None,
         stats_scope: String::new(),
         stats_rx: None,

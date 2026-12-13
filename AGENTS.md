@@ -236,7 +236,11 @@ Pinned deps (do not casually upgrade): `rfd` 0.15, `iced-x86` 1.21+,
 ## Status / roadmap
 
 Implemented: full core editor (tabs, hex/text editing, inspector,
-find/replace basic, goto/select-block, checksums/stats, import/export
+find/replace basic, goto/select-block, checksums/stats (on-demand
+Generate-checksums dialog, Analysis > Checksums...: 17 algorithms
+incl. custom checksum/CRC, scope + compare; Results Checksum tab =
+per-document combo + one recomputed row with check/cross icon and
+read-only Expected), import/export
 Intel/S-Record/C, insert/fill, bookmarks, paste modes, settings),
 HxD-layout menus (File with Recent/Import/Export submenus, Edit with
 Copy-as submenu, View setting submenus, Window doc list), Copy-as

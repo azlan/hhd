@@ -1299,6 +1299,28 @@ impl<'a> Ui<'a> {
         let _ = self.ctx.stroke();
     }
 
+    /// HxD compare-result icon: blue circle with a white check
+    /// (match) or red circle with a white cross (mismatch).
+    pub fn draw_check_icon(&self, cx: f64, cy: f64, r: f64, ok: bool) {
+        let (cr, cg, cb) = if ok { (0.0, 0.47, 0.84) } else { (0.85, 0.2, 0.2) };
+        self.ctx.set_source_rgb(cr, cg, cb);
+        self.ctx.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
+        let _ = self.ctx.fill();
+        self.ctx.set_source_rgb(1.0, 1.0, 1.0);
+        self.ctx.set_line_width(1.6);
+        if ok {
+            self.ctx.move_to(cx - r * 0.45, cy + r * 0.08);
+            self.ctx.line_to(cx - r * 0.16, cy + r * 0.42);
+            self.ctx.line_to(cx + r * 0.45, cy - r * 0.38);
+        } else {
+            self.ctx.move_to(cx - r * 0.4, cy - r * 0.4);
+            self.ctx.line_to(cx + r * 0.4, cy + r * 0.4);
+            self.ctx.move_to(cx + r * 0.4, cy - r * 0.4);
+            self.ctx.line_to(cx - r * 0.4, cy + r * 0.4);
+        }
+        let _ = self.ctx.stroke();
+    }
+
     pub fn close_menus(&mut self) {
         self.st.open_menu = None;
         self.st.open_submenu = None;

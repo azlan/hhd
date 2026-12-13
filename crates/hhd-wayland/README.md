@@ -58,16 +58,20 @@ bar with submenus, tabs, modal dialogs, splitters, scroll regions):
   (End/Length + base), Insert bytes (pattern repeated to a byte
   count), Fill (multi-pass hex/random with presets), Find
   (Text/Hex/Integer/Float tabs, direction, case-insensitive,
-  UTF-16LE), Replace (prompt-on-replace, replace-all), Checksums
-  and Statistics (background threads, histogram), Options
+  UTF-16LE), Replace (prompt-on-replace, replace-all), Generate
+  checksums (on-demand dialog: 17 algorithms incl. custom
+  checksum/CRC, scope, compare) and Statistics (background
+  threads, histogram), Options
   (5 pages: General/View/Format/Data-inspector/Export editing a
   draft settings copy), About, file tools (Split with presets +
   prompt-for-name, Concatenate with reorder, Wipe with the
   pick-files-then-passes flow and destructive confirmation),
   import/export (Intel HEX/S-Record/ETL/C), save selection.
 - Search-all results dock (bottom panel, Checksum tab with
-  Expected-result matcher, Search tab with bold hit excerpts,
-  single-click select / double-click jump).
+  per-document combo + single result row (check/cross icon,
+  Usage, read-only Expected result, Refresh, row copy/delete),
+  Search tab with bold hit excerpts, single-click select /
+  double-click jump).
 - Data comparison: setup dialog (two sources, tile
   vertical/horizontal, scope All/Selected) with tiled dual
   panes, scroll sync, pane-click activation, F6 cycling and a
