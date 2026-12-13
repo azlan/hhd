@@ -1,0 +1,5 @@
+# Normalise line endings to LF in the working tree and index
+# everywhere, including the Windows frontend sources.
+* text=auto eol=lf
+*.png binary
+*.ico binary
