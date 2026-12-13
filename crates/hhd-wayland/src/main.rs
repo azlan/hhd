@@ -5654,7 +5654,6 @@ impl App {
             if active_tab {
                 ui.fill_rrect(pill, 6.0, ui.st.palette.surface);
                 ui.stroke_rrect(pill, 6.0, ui.st.palette.border, 1.0);
-                ui.fill_rrect(Rect::new(pill.x + 8.0, pill.bottom() - 4.0, pill.w - 16.0, 2.5), 1.5, ui.st.palette.accent);
             } else if ui.hovered(r) {
                 ui.fill_rrect(pill, 6.0, ui.st.palette.button);
             }
