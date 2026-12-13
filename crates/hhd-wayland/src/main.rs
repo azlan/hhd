@@ -921,6 +921,10 @@ struct Metrics {
 }
 
 struct Editor {
+    /// Unique per-tab identity (stable across index shifts on
+    /// close): lets the app notice active-document changes
+    /// (checksum pane invalidation) on every activation path.
+    id: u64,
     doc: HexDocument,
     caret: u64,
     slot: u8,
@@ -936,7 +940,10 @@ struct Editor {
 
 impl Editor {
     fn new(doc: HexDocument) -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
         Self {
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             doc,
             caret: 0,
             slot: 0,
@@ -2120,6 +2127,7 @@ struct App {
     last_mode_click: Option<Instant>,
     checksum_results: Vec<(String, String)>,
     checksum_scope: String,
+    last_checksum_tab: u64,
     checksum_rx: Option<std::sync::mpsc::Receiver<Result<Vec<(String, String)>, String>>>,
     checksum_expected: String,
     stats_freq: Option<[u64; 256]>,
@@ -3111,6 +3119,22 @@ impl App {
             ),
             None => (0, ed.len(), format!("Whole file ({} bytes)", ed.len())),
         }
+    }
+
+    /// Active document changed: checksum results/scope are a
+    /// snapshot of the previous tab, so drop them (and any
+    /// in-flight computation, whose send now fails on the
+    /// dropped receiver) and respawn if the pane is showing
+    /// its Checksum tab.
+    fn on_tab_switched(&mut self) {
+        self.checksum_results.clear();
+        self.checksum_scope.clear();
+        self.checksum_rx = None;
+        self.checksum_scroll = 0.0;
+        if self.search_dock_open && self.search_dock_tab == 0 {
+            self.spawn_checksums();
+        }
+        self.dirty = true;
     }
 
     fn spawn_checksums(&mut self) {
@@ -5561,6 +5585,13 @@ impl App {
                 self.blink_last = Instant::now();
             }
         }
+        {
+            let aid = self.tabs[self.active].id;
+            if aid != self.last_checksum_tab {
+                self.last_checksum_tab = aid;
+                self.on_tab_switched();
+            }
+        }
         let menus = self.build_menus();
         let win = Rect::new(0.0, 0.0, w, h);
         // Take UiState out so widget drawing (holding &mut UiState
@@ -6068,17 +6099,20 @@ impl App {
         // wheel routing
         if ui.st.wheel != 0 {
             let steps = ui.st.wheel;
+            if std::env::var_os("HHD_SCROLL_DEBUG").is_some() {
+                eprintln!("wheel steps={steps} ptr=({:.0},{:.0}) region={:?} docktab={} cksum_scroll={} search_scroll={}", ui.st.pointer.0, ui.st.pointer.1, ui.st.scroll_region_at_pointer(), self.search_dock_tab, self.checksum_scroll, self.search_scroll);
+            }
             if self.dialog.is_some() {
                 self.dialog_wheel(steps);
             } else if let Some(id) = ui.st.scroll_region_at_pointer() {
                 if id == "inspector" {
-                    self.inspector.scroll = (self.inspector.scroll - steps as f64 * 30.0).max(0.0);
+                    self.inspector.scroll = (self.inspector.scroll + steps as f64 * 30.0).max(0.0);
                     self.dirty = true;
                 } else if id == "search_dock" {
                     if self.search_dock_tab == 0 {
-                        self.checksum_scroll = (self.checksum_scroll - steps as f64 * 30.0).max(0.0);
+                        self.checksum_scroll = (self.checksum_scroll + steps as f64 * 30.0).clamp(0.0, self.checksum_results.len() as f64 * 20.0);
                     } else {
-                        self.search_scroll = (self.search_scroll - steps as f64 * 30.0).max(0.0);
+                        self.search_scroll = (self.search_scroll + steps as f64 * 30.0).clamp(0.0, self.search_results.len() as f64 * 20.0);
                     }
                     self.dirty = true;
                 }
@@ -6230,7 +6264,7 @@ impl App {
             | Some(Dialog::Statistics { scroll, .. })
             | Some(Dialog::Concat { scroll, .. })
             | Some(Dialog::Options { scroll, .. }) => {
-                *scroll = (*scroll - steps as f64 * 36.0).max(0.0);
+                *scroll = (*scroll + steps as f64 * 36.0).max(0.0);
                 self.dirty = true;
             }
             _ => {}
@@ -6378,10 +6412,15 @@ impl App {
                 ui.text(rect.x + 8.0, y, "Algorithm", FontKind::Sans, 12.0, ui.st.palette.text_dim);
                 ui.text(rect.x + 190.0, y, "Checksum", FontKind::Sans, 12.0, ui.st.palette.text_dim);
                 y += row_h;
-                let skip = (self.checksum_scroll / row_h) as usize;
                 let vis = (((rect.bottom() - 30.0) - y) / row_h)
                     .floor()
                     .max(1.0) as usize;
+                // Clamp to the last row (win32 list behaviour):
+                // unbounded wheel-up otherwise blanks the list.
+                let max_scroll =
+                    (self.checksum_results.len().saturating_sub(vis) as f64 * row_h).max(0.0);
+                self.checksum_scroll = self.checksum_scroll.clamp(0.0, max_scroll);
+                let skip = (self.checksum_scroll / row_h) as usize;
                 for (algo, val) in self.checksum_results.iter().skip(skip).take(vis) {
                     ui.text(rect.x + 8.0, y, algo, FontKind::Sans, 12.0, ui.st.palette.text);
                     ui.text(rect.x + 190.0, y, val, FontKind::Mono, 12.0, ui.st.palette.text);
@@ -6442,8 +6481,10 @@ impl App {
             ui.text(rect.x + 130.0, y, "Excerpt (hex)", FontKind::Sans, 12.0, ui.st.palette.text_dim);
             ui.text(text_x, y, "Excerpt (text)", FontKind::Sans, 12.0, ui.st.palette.text_dim);
             y += row_h;
-            let skip = (self.search_scroll / row_h) as usize;
             let vis = ((rect.bottom() - y) / row_h).floor().max(1.0) as usize;
+            let max_scroll = (results.len().saturating_sub(vis) as f64 * row_h).max(0.0);
+            self.search_scroll = self.search_scroll.clamp(0.0, max_scroll);
+            let skip = (self.search_scroll / row_h) as usize;
             let seg = |ui: &mut Ui, mut x: f64, y: f64, parts: [&str; 3], hex: bool| {
                 for (j, p) in parts.iter().enumerate() {
                     if p.is_empty() {
@@ -6566,6 +6607,8 @@ impl App {
 
         let row_h = 21.0;
         let visible = (((ctrl_y - 4.0) - y) / row_h).floor().max(1.0) as usize;
+        let max_scroll = (rows.len().saturating_sub(visible) as f64 * row_h).max(0.0);
+        self.inspector.scroll = self.inspector.scroll.clamp(0.0, max_scroll);
         let skip = (self.inspector.scroll / row_h) as usize;
         let label_w = (rect.w * 0.52).max(80.0);
         let mut pending_commit: Option<String> = None;
@@ -7379,8 +7422,10 @@ impl App {
                         ui.text(content.x + 560.0, y, "Order", FontKind::SansBold, 13.0, pal_text);
                         y += 24.0;
                         let row_h = 24.0;
-                        let skip = (*scroll / row_h) as usize;
                         let vis = ((area.bottom() - y) / row_h).floor().max(1.0) as usize;
+                        let max_scroll = (eff.len().saturating_sub(vis) as f64 * row_h).max(0.0);
+                        *scroll = scroll.clamp(0.0, max_scroll);
+                        let skip = (*scroll / row_h) as usize;
                         for (vi, label) in eff.iter().enumerate().skip(skip).take(vis) {
                             let ry = y + (vi - skip) as f64 * row_h;
                             let mut visible = !draft.inspector_hidden.iter().any(|h| h == label);
@@ -7722,8 +7767,10 @@ impl App {
                 y += 22.0;
                 let list_h = 140.0;
                 let row_h = 20.0;
-                let skip = (*scroll / row_h) as usize;
                 let visible = (list_h / row_h) as usize;
+                let max_scroll = (files.len().saturating_sub(visible) as f64 * row_h).max(0.0);
+                *scroll = scroll.clamp(0.0, max_scroll);
+                let skip = (*scroll / row_h) as usize;
                 ui.stroke_rrect(Rect::new(content.x, y, 300.0, list_h), 6.0, ui.st.palette.border, 1.0);
                 for (vi, i) in (skip..files.len()).take(visible).enumerate() {
                     let r = Rect::new(content.x + 2.0, y + 2.0 + vi as f64 * row_h, 296.0, row_h - 2.0);
@@ -9203,6 +9250,7 @@ fn main() {
         last_mode_click: None,
         checksum_results: Vec::new(),
         checksum_scope: String::new(),
+        last_checksum_tab: 0,
         checksum_rx: None,
         checksum_expected: String::new(),
         stats_freq: None,
