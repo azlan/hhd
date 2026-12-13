@@ -901,8 +901,10 @@ fn find_show_tab(b: &Builder, tab: usize) {
     // integer tab
     b.show(F_L_BITS, tab == 2);
     b.show(F_BITS, tab == 2);
-    b.show(F_L_END, tab == 2 || tab == 3);
-    b.show(F_ENDIAN, tab == 2 || tab == 3);
+    // Byte order applies to integer search only (HxD float tab has none;
+    // showing it there overlapped the float-type radios).
+    b.show(F_L_END, tab == 2);
+    b.show(F_ENDIAN, tab == 2);
     // float tab
     b.show(F_L_FLOAT, tab == 3);
     for i in 0..4 {

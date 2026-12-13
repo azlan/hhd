@@ -2256,6 +2256,7 @@ pub struct ListFilesState {
     pub files: Vec<PathBuf>,
     pub selected: Option<usize>,
     pub output: String,
+    pub with_passes: bool,
     pub passes: Vec<WipePass>,
     pub pass_selected: usize,
     pub random: bool,
@@ -2432,7 +2433,7 @@ impl DialogHandler for ListFilesState {
                 None
             }
             IDOK => {
-                if !self.files.is_empty() && !self.passes.is_empty() {
+                if self.with_passes && !self.files.is_empty() && !self.passes.is_empty() {
                     if let Err(e) = self.commit_pass(b) {
                         error_box(b.hwnd, &e);
                         return None;
@@ -2466,6 +2467,7 @@ fn file_list_dialog(parent: HWND, title: &str, with_output: bool, with_passes: b
         files: Vec::new(),
         selected: None,
         output: String::new(),
+        with_passes,
         passes: vec![WipePass::Hex(vec![0])],
         pass_selected: 0,
         random: false,
