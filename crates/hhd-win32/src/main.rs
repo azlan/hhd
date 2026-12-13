@@ -2974,7 +2974,7 @@ impl App {
                         self.search_row = Some(idx);
                         let bpr = self.effective_bpr_pub();
                         if let Some(tab) = self.active_tab_mut() {
-                            tab.select_range(hit, hit + plen as u64);
+                            tab.select_range_caret_first(hit, hit + plen as u64);
                             tab.ensure_visible(bpr);
                         }
                         self.focus_hex(main);
@@ -3277,7 +3277,7 @@ impl App {
             IDM_SELECT_ALL => {
                 let len = self.active_tab().map(|t| t.doc.len()).unwrap_or(0);
                 if let Some(tab) = self.active_tab_mut() {
-                    tab.select_range(0, len);
+                    tab.select_range_caret_first(0, len);
                 }
                 self.preview_selection(main);
             }

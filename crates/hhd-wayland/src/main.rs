@@ -3135,6 +3135,18 @@ impl App {
         self.dirty = true;
     }
 
+    /// Like `select_range` but the caret rests at the range start
+    /// (anchor at the end) — HxD's resting caret for find hits,
+    /// select-all/select-block, and word selection.
+    fn select_range_caret_first(&mut self, start: u64, len: u64) {
+        let ed = &mut self.tabs[self.active];
+        ed.anchor = Some((start + len).min(ed.len()) * 2);
+        ed.caret = start;
+        ed.slot = 0;
+        ed.ensure_visible();
+        self.dirty = true;
+    }
+
     fn find_ci(&self) -> bool {
         // Case-insensitive matching applies to the Text tab only.
         self.find.case_insensitive && self.find.tab == FindTab::Text
@@ -3293,7 +3305,7 @@ impl App {
         }
         match self.find_next_match(forward) {
             Some((off, len)) => {
-                self.select_range(off, len as u64);
+                self.select_range_caret_first(off, len as u64);
                 let msg = format!("Found at offset 0x{off:X}");
                 self.set_find_status(msg);
             }
@@ -3314,7 +3326,7 @@ impl App {
         let dir = self.find.direction;
         match self.search_hit(dir, true) {
             Some((off, len)) => {
-                self.select_range(off, len as u64);
+                self.select_range_caret_first(off, len as u64);
                 let msg = format!("Found at offset 0x{off:X}");
                 self.set_find_status(msg);
             }
@@ -3366,7 +3378,7 @@ impl App {
         self.settings.show_results = true;
         save_settings(&self.settings);
         if let Some(&(h, l)) = hits.last() {
-            self.select_range(h, l as u64);
+            self.select_range_caret_first(h, l as u64);
         }
         self.status_msg = Some(if hits.is_empty() {
             format!("Can't find \"{}\"", Self::find_display_text(&self.find))
@@ -3670,7 +3682,7 @@ impl App {
             self.set_find_status(format!("Can't find \"{disp}\""));
             return;
         };
-        self.select_range(off, len as u64);
+        self.select_range_caret_first(off, len as u64);
         let repl = match self.build_replace_bytes(&self.find.clone()) {
             Ok(r) => r,
             Err(e) if e == "REPLACE_PER_PATTERN" => {
@@ -4095,8 +4107,8 @@ impl App {
             }
             Action::SelectAll => {
                 let ed = &mut self.tabs[self.active];
-                ed.anchor = Some(0);
-                ed.caret = ed.len();
+                ed.anchor = Some(ed.len() * 2);
+                ed.caret = 0;
                 ed.slot = 0;
                 self.dirty = true;
             }
@@ -4185,7 +4197,7 @@ impl App {
                 self.dialog = Some(Dialog::Statistics { scroll: 0.0 });
             }
             Action::SearchHitJump(off, len) => {
-                self.select_range(off, len as u64);
+                self.select_range_caret_first(off, len as u64);
             }
             Action::CompareOpen => {
                 let src1 = self
@@ -5575,9 +5587,10 @@ impl App {
     fn word_range_at(&self, byte: u64) -> Option<(u64, u64)> {
         let ed = self.editor();
         let cs = self.settings.charset;
+        // HxD word characters: decoded char above space, except DEL.
         let is_word = |b: u8| {
             let c = decode_char(b, cs);
-            c.is_alphanumeric() || c == '_'
+            c > ' ' && c != '\u{7f}'
         };
         let first = ed.doc.read_range(byte, 1).ok()?;
         if first.is_empty() || !is_word(first[0]) {
@@ -9387,9 +9400,9 @@ impl App {
             }
         };
         if end_excl <= from {
-            return Err("End is before the start".to_string());
+            return Err("The specified offsets result in an empty selection.".to_string());
         }
-        self.select_range(from, end_excl - from);
+        self.select_range_caret_first(from, end_excl - from);
         Ok(())
     }
 

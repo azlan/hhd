@@ -107,7 +107,6 @@ fn fmt_pascal(data: &[u8], start: Offset, title: &str, stamp: &str) -> String {
     ];
     lines.extend(wrapped_lines(&tokens(data, |b| format!("${b:02X}")), 15, "  "));
     lines.push(");".into());
-    lines.push(String::new());
     join_crlf(&lines)
 }
 
@@ -492,7 +491,7 @@ mod tests {
     #[test]
     fn pascal_golden() {
         let got = format_copy_as(CopyAsFormat::Pascal, &[0x0A, 0x0B, 0x0C], 0xA, TITLE, STAMP, 16, TextCharset::WindowsAnsi);
-        let want = "{ C:\\f.bin (1/2/2026 3:04:05 AM)\r\n  StartOffset(h): 0000000A, EndOffset(h): 0000000C, Length(h): 00000003 }\r\n\r\nRawData: array[0..2] of Byte = (\r\n  $0A, $0B, $0C\r\n);\r\n\r\n";
+        let want = "{ C:\\f.bin (1/2/2026 3:04:05 AM)\r\n  StartOffset(h): 0000000A, EndOffset(h): 0000000C, Length(h): 00000003 }\r\n\r\nRawData: array[0..2] of Byte = (\r\n  $0A, $0B, $0C\r\n);\r\n";
         assert_eq!(got, want);
     }
 

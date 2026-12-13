@@ -137,16 +137,18 @@ pub fn pos_to_offset(
     Some(((slot / 2) as u64, (slot % 2) as u8, column))
 }
 
-/// Expand a double-click word (text column only, identifier run).
+/// Expand a double-click word (text column only, printable run).
 pub fn word_range_at(tab: &Tab, off: u64, charset: hhd_core::encoding::TextCharset) -> (u64, u64) {
     use hhd_core::encoding::decode_char;
     let len = tab.doc.len();
     if off >= len {
         return (off, off);
     }
+    // HxD word characters: decoded char above space, except DEL
+    // (printable ASCII plus high bytes; space/control break runs).
     let is_word = |b: u8| {
         let c = decode_char(b, charset);
-        c.is_alphanumeric() || c == '_'
+        c > ' ' && c != '\u{7f}'
     };
     let first = tab.doc.byte_at(off).ok().flatten().unwrap_or(0);
     if !is_word(first) {

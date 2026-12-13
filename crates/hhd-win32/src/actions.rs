@@ -1007,7 +1007,7 @@ impl App {
             Some((hit, len)) => {
                 let bpr = self.effective_bpr_pub();
                 if let Some(tab) = self.active_tab_mut() {
-                    tab.select_range(hit, hit + len as u64);
+                    tab.select_range_caret_first(hit, hit + len as u64);
                     tab.ensure_visible(bpr);
                 }
                 self.find_status = format!("Found at offset 0x{hit:X}");
@@ -1093,7 +1093,7 @@ impl App {
         if let Some((hit, len)) = last {
             let bpr = self.effective_bpr_pub();
             if let Some(tab) = self.active_tab_mut() {
-                tab.select_range(hit, hit + len as u64);
+                tab.select_range_caret_first(hit, hit + len as u64);
                 tab.ensure_visible(bpr);
             }
         }
@@ -1323,7 +1323,7 @@ impl App {
             match self.active_tab().and_then(|t| t.selection_range()) {
                 Some((s, e)) => (
                     self.fmt_offset_h(s),
-                    self.fmt_offset_h(e),
+                    self.fmt_offset_h(e.saturating_sub(1).max(s)),
                     false,
                 ),
                 None => {
@@ -1365,7 +1365,7 @@ impl App {
             }
         } else {
             match parse(&to_t) {
-                Ok(v) => v,
+                Ok(v) => v.saturating_add(1),
                 Err(e) => {
                     error_box(parent, &e);
                     self.focus_hex(parent);
@@ -1376,13 +1376,15 @@ impl App {
         };
         let end = end.min(len_doc);
         let from = from.min(len_doc);
-        let bpr = self.effective_bpr_pub();
-        if let Some(tab) = self.active_tab_mut() {
-            if end > from {
-                tab.select_range(from, end);
-            } else {
-                tab.move_to(from, bpr, false);
+        if end > from {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.select_range_caret_first(from, end);
             }
+        } else {
+            error_box(parent, "The specified offsets result in an empty selection.");
+            self.focus_hex(parent);
+            self.reset_blink();
+            return;
         }
         self.focus_hex(parent);
         self.reset_blink();

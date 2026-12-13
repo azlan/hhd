@@ -128,6 +128,21 @@ impl Tab {
         }
     }
 
+    /// Like `select_range` but the caret rests at the range start
+    /// (anchor at the end) — HxD's resting caret for find hits,
+    /// select-all/select-block, and word selection.
+    pub fn select_range_caret_first(&mut self, start: Offset, end_exclusive: Offset) {
+        self.close_nibble_group();
+        self.anchor_nibble = 0;
+        self.nibble_pos = 0;
+        self.caret = start;
+        if end_exclusive > start {
+            self.anchor = Some(end_exclusive);
+        } else {
+            self.anchor = None;
+        }
+    }
+
     pub fn close_nibble_group(&mut self) {
         if self.edit_group_open {
             self.doc.end_group();
@@ -304,5 +319,18 @@ mod tests {
         assert_eq!((t.caret, t.nibble_pos), (2, 0));
         t.plain_left(16, false);
         assert_eq!((t.caret, t.nibble_pos), (1, 0));
+    }
+
+    #[test]
+    fn select_range_caret_first_rests_at_start() {
+        let mut t = Tab::new(HexDocument::from_memory(b"Hello".to_vec()));
+        t.select_range_caret_first(1, 4);
+        assert_eq!(t.selection_range(), Some((1, 4)));
+        assert_eq!((t.caret, t.nibble_pos), (1, 0));
+        assert_eq!(t.anchor, Some(4));
+        // Full range (select-all shape): caret at 0, anchor at EOF.
+        t.select_range_caret_first(0, 5);
+        assert_eq!(t.selection_range(), Some((0, 5)));
+        assert_eq!(t.caret, 0);
     }
 }
