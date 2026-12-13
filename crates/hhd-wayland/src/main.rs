@@ -3423,6 +3423,10 @@ impl App {
         if !self.use_csd() {
             return false;
         }
+        let dbg = std::env::var_os("HHD_DEBUG_CSD").is_some();
+        if dbg {
+            eprintln!("csd: press ({px:.0},{py:.0}) serial={} maximized={}", self.serial, self.toplevel_maximized);
+        }
         let edge_w = 6.0;
         if !self.toplevel_maximized {
             use xdg_toplevel::ResizeEdge as E;
@@ -3461,7 +3465,12 @@ impl App {
                     }
                 }
             } else if let (Some(tl), Some(seat)) = (&self.toplevel, &self.seat) {
+                if dbg {
+                    eprintln!("csd: _move serial={}", self.serial);
+                }
                 tl._move(seat, self.serial);
+            } else if dbg {
+                eprintln!("csd: _move SKIPPED toplevel={} seat={}", self.toplevel.is_some(), self.seat.is_some());
             }
             return true;
         }
@@ -6473,6 +6482,9 @@ impl App {
         // combos and text focus; an unclaimed press in the editor
         // places the caret (on mouse-down).
         if let Some((px, py)) = ui.st.press {
+            if std::env::var_os("HHD_DEBUG_CSD").is_some() {
+                eprintln!("csd: frame press ({px:.0},{py:.0}) claimed={} blocked={} dialog={}", ui.st.press_claimed, ui.st.blocked(px, py), self.dialog.is_some());
+            }
             if !ui.st.press_claimed {
                 ui.close_menus();
                 ui.close_combo();
