@@ -21,6 +21,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 extern "system" {
     fn SetWindowSubclass(hwnd: HWND, proc: isize, id: usize, data: usize) -> i32;
+    fn RemoveWindowSubclass(hwnd: HWND, proc: isize, id: usize) -> i32;
     fn DefSubclassProc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> LRESULT;
 }
 
@@ -492,6 +493,15 @@ pub unsafe extern "system" fn inspector_wndproc(hwnd: HWND, msg: u32, wp: usize,
                             }
                             }
                         }
+                        // HxD: single click on the value starts editing.
+                        let value_x = lr.x + (lr.w * 56) / 100;
+                        if x >= value_x && rows[idx].editable {
+                            let row_h_clone = rows[idx].clone();
+                            let caret = app.active_tab().map(|t| t.caret).unwrap_or(0);
+                            let row_top = lr.y + ((y - lr.y) / lr.row_h.max(1)) * lr.row_h;
+                            start_inspector_edit(app, hwnd, idx, &row_h_clone, caret, value_x, row_top, lr.w - value_x - 4, lr.row_h);
+                            return 0;
+                        }
                         app.invalidate_inspector();
                     }
                 }
@@ -715,12 +725,19 @@ struct InspEditData {
 
 fn start_inspector_edit(app: &App, insp: HWND, _idx: usize, row: &hhd_core::inspector::InspectorRow, caret: u64, x: i32, y: i32, w: i32, h: i32) {
     unsafe {
+        // Replace any live edit (single-click + double-click can both fire).
+        let existing = GetDlgItem(insp, 4150);
+        if !existing.is_null() {
+            DestroyWindow(existing);
+        }
         let data = Box::new(InspEditData { kind: row.kind.clone(), caret, byte_len: row.byte_len });
         let ptr = Box::into_raw(data);
         let t = wide(&row.display);
+        // Built-in EDIT class (real text editing/selection/rendering),
+        // subclassed only to intercept Enter/Esc for commit/cancel.
         let hwnd = CreateWindowExW(
             WS_EX_CLIENTEDGE,
-            pcw("HHDInspEdit"),
+            pcw("EDIT"),
             t.as_ptr(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             x,
@@ -736,56 +753,53 @@ fn start_inspector_edit(app: &App, insp: HWND, _idx: usize, row: &hhd_core::insp
             drop(Box::from_raw(ptr));
             return;
         }
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
         if !app.ui_font.is_null() {
             SendMessageW(hwnd, WM_SETFONT, app.ui_font as usize, 1);
         }
-        SendMessageW(hwnd, 0x00B1, 0, -1); // EM_SETSEL
+        SetWindowSubclass(hwnd, insp_edit_subclass_proc as isize, 1, ptr as usize);
+        SendMessageW(hwnd, 0x00B1, 0, -1); // EM_SETSEL (select all)
         SetFocus(hwnd);
     }
 }
 
-pub unsafe extern "system" fn insp_edit_wndproc(hwnd: HWND, msg: u32, wp: usize, _lp: isize) -> LRESULT {
+pub unsafe extern "system" fn insp_edit_subclass_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize, _id: usize, data: usize) -> LRESULT {
     unsafe {
         match msg {
             WM_KEYDOWN => {
                 let vk = wp as u16;
                 if vk == VK_RETURN {
-                    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut InspEditData;
                     let len = GetWindowTextLengthW(hwnd);
                     let mut buf = vec![0u16; (len + 1) as usize];
                     let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
                     let text = if n > 0 { String::from_utf16_lossy(&buf[..n as usize]) } else { String::new() };
                     let parent = GetParent(hwnd);
-                    if !ptr.is_null() {
-                        let data = Box::from_raw(ptr);
-                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                        let res = Box::new(InspEditResult { kind: data.kind, text, caret: data.caret, byte_len: data.byte_len });
+                    if data != 0 {
+                        let taken = Box::from_raw(data as *mut InspEditData);
+                        RemoveWindowSubclass(hwnd, insp_edit_subclass_proc as isize, 1);
+                        let res = Box::new(InspEditResult { kind: taken.kind, text, caret: taken.caret, byte_len: taken.byte_len });
                         PostMessageW(parent, WM_APP + 20, Box::into_raw(res) as usize, 0);
                     }
                     DestroyWindow(hwnd);
                     return 0;
                 }
                 if vk == VK_ESCAPE {
-                    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut InspEditData;
-                    if !ptr.is_null() {
-                        drop(Box::from_raw(ptr));
-                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    if data != 0 {
+                        drop(Box::from_raw(data as *mut InspEditData));
+                        RemoveWindowSubclass(hwnd, insp_edit_subclass_proc as isize, 1);
                     }
                     DestroyWindow(hwnd);
                     return 0;
                 }
-                DefWindowProcW(hwnd, msg, wp, _lp)
+                DefSubclassProc(hwnd, msg, wp, lp)
             }
             WM_NCDESTROY => {
-                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut InspEditData;
-                if !ptr.is_null() {
-                    drop(Box::from_raw(ptr));
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                if data != 0 {
+                    drop(Box::from_raw(data as *mut InspEditData));
+                    RemoveWindowSubclass(hwnd, insp_edit_subclass_proc as isize, 1);
                 }
-                DefWindowProcW(hwnd, msg, wp, _lp)
+                DefSubclassProc(hwnd, msg, wp, lp)
             }
-            _ => DefWindowProcW(hwnd, msg, wp, _lp),
+            _ => DefSubclassProc(hwnd, msg, wp, lp),
         }
     }
 }

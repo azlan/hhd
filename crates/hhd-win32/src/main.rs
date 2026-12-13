@@ -3764,7 +3764,7 @@ extern "system" {
 fn register_class(name: &str, proc: WNDPROC, bg: bool) {
     unsafe {
         let wc = WNDCLASSW {
-            style: 0x0003, // CS_HREDRAW | CS_VREDRAW
+            style: 0x000B, // CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS (word-select, inspector edit)
             lpfnWndProc: proc,
             cbClsExtra: 0,
             cbWndExtra: 0,
@@ -3836,7 +3836,6 @@ fn main() {
         register_class("HHDHexView", Some(editor::hex_wndproc), false);
         register_class("HHDInspector", Some(editor::inspector_wndproc), false);
         register_class("HHDSplitter", Some(editor::splitter_wndproc), false);
-        register_class("HHDInspEdit", Some(editor::insp_edit_wndproc), false);
 
         let initial: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).filter(|p| p.is_file()).collect();
         let mut app = Box::new(App::new(initial));

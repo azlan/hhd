@@ -470,6 +470,9 @@ impl App {
             true
         } else {
             let (proceed, dont_ask) = confirm_size_box(parent);
+            // The modal dialog leaves focus on the main window; without
+            // this the next editor keystrokes are dropped (HxD refocuses).
+            self.focus_hex(parent);
             if proceed {
                 if dont_ask {
                     self.confirm_size_suppress = true;
