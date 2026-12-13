@@ -7211,7 +7211,6 @@ impl App {
                     if *page == i {
                         ui.fill_rrect(r, 6.0, ui.st.palette.surface);
                         ui.stroke_rrect(r, 6.0, ui.st.palette.border, 1.0);
-                        ui.fill_rrect(Rect::new(r.x + 8.0, r.bottom() - 4.0, r.w - 16.0, 2.5), 1.5, ui.st.palette.accent);
                     } else if ui.hovered(r) {
                         ui.fill_rrect(r, 6.0, ui.st.palette.button_hover);
                     }
@@ -8176,7 +8175,6 @@ impl App {
             if active {
                 ui.fill_rrect(r, 6.0, ui.st.palette.surface);
                 ui.stroke_rrect(r, 6.0, ui.st.palette.border, 1.0);
-                ui.fill_rrect(Rect::new(r.x + 8.0, r.bottom() - 4.0, r.w - 16.0, 2.5), 1.5, ui.st.palette.accent);
             } else if ui.hovered(r) {
                 ui.fill_rrect(r, 6.0, ui.st.palette.button_hover);
             }
