@@ -19,7 +19,8 @@ crates/hhd-core/   BACKEND, platform-agnostic, zero GUI deps
   inspector.rs     data-inspector types, dates, LEB128, iced-x86 disassembly
   checksum.rs      CRCs (own tables), MD5/SHA via digest crates, statistics
   formats.rs       Intel HEX / S-Record import/export (sparse undefined gaps), C export
-  encoding.rs      Windows-1252 full; DOS/Mac/EBCDIC = Latin-1 fallback (TODO: real CP437/Mac/EBCDIC tables)
+  encoding.rs      Windows-1252 plus full CP437/MacRoman/EBCDIC tables
+                   (encoding_tables.rs, cross-checked against HxD)
 crates/hhd-cli/    headless CLI over hhd-core (info/checksum/find/stats/dump)
 crates/hhd-wayland/ FRONTEND (Linux-only): raw Wayland protocol + Cairo
                    SHM painting, no toolkit; feature parity with
@@ -139,7 +140,8 @@ Pinned deps (do not casually upgrade): `rfd` 0.15, `iced-x86` 1.21+,
   Ctrl+F4=close tab, Ctrl+Alt+D/C=inspector/checksums, F3/Shift+F3=find,
   F5=Refresh (reload from disk if unmodified), Esc=clear selection / blur
   text field back to editor, Ins=toggle insert, bookmarks Ctrl(+Shift)+0-9.
-- **RAM editor (HxD, probed live 2026-12-13, not yet implemented):**
+- **RAM editor (HxD behaviour probed live 2026-12-13; implemented in
+  both frontends over core `ProcessSource`):**
   Tools > Open main memory... (Shift+Ctrl+M) → process list dialog
   (name + PID columns, "Hide unreadable memory regions" checked by
   default) → tab titled `<Exe> (<PID>)`. Document offsets are process
@@ -152,7 +154,12 @@ Pinned deps (do not casually upgrade): `rfd` 0.15, `iced-x86` 1.21+,
   prompts "was changed. Save changes?". No auto-refresh: external
   memory changes appear only after F5 (re-reads without marking
   modified). Process death collapses the doc to one folded range
-  `0 - 7FFFFFFFFFFF`, inspector all Invalid. Disk editor: not planned.
+  `0 - 7FFFFFFFFFFF`, inspector all Invalid. Our folding: header
+  rows show a `[-]`/`[+]` marker (click or Enter with caret in the
+  range) that expands the raw `--` rows / re-folds. Deliberate
+  divergence: Save As on RAM docs is refused with an info dialog
+  (HxD's creates an empty file then fails with System Error 87,
+  live-probed 2026-12-13). Disk editor: not planned.
 
 ## Settings persistence (per frontend)
 
@@ -347,8 +354,8 @@ and the Options dialog
 (Extras > Options, Ctrl+Alt+O: General/View/Format/Data-inspector/
 Export pages editing a draft Settings copy, persisted per frontend
 (hhd.jsonc)).
-Remaining known gap vs HxD: disk editor (not planned); RAM editor
-studied in detail (see HxD behaviour model), not yet implemented.
+Remaining known gap vs HxD: disk editor (not planned). RAM editor
+is implemented in both frontends (see HxD behaviour model).
 
 **Linux frontend (`hhd-wayland`, verified live 2026-12-11 on Fedora 45,
 KDE Wayland; brought to parity with `hhd-win32` 2026-12-12):**

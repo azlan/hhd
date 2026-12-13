@@ -436,8 +436,13 @@ impl App {
 
     pub fn save_as_active(&mut self, parent: HWND) -> bool {
         if self.active_tab().map(|t| t.doc.is_ram()).unwrap_or(false) {
-            self.status_message = "Save As is not available for RAM documents".into();
-            self.update_status();
+            // HxD's Save As on RAM docs creates an empty file then
+            // fails (System Error 87) — refused here instead.
+            info_box(
+                parent,
+                "HHD Hex Editor",
+                "Save As is not available for RAM documents.\nUse Ctrl+S to write changes directly to the process.",
+            );
             return false;
         }
         let current_name = self

@@ -2814,7 +2814,11 @@ impl App {
 
     fn save_active_as(&mut self) {
         if self.tabs[self.active].doc.is_ram() {
-            self.status_msg = Some("Save As is not available for RAM documents".to_string());
+            // HxD's Save As on RAM docs creates an empty file then
+            // fails (System Error 87) — refused here instead.
+            self.dialog = Some(Dialog::Info {
+                text: "Save As is not available for RAM documents.\nUse Ctrl+S to write changes directly to the process.".to_string(),
+            });
             self.dirty = true;
             return;
         }
