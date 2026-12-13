@@ -121,7 +121,7 @@ pub unsafe extern "system" fn hex_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: i
                         .and_then(|t| header_toggle_at(app, t, x, y, bpr));
                     if let Some(run_start) = toggle_at {
                         if let Some(tab) = app.active_tab_mut() {
-                            tab.toggle_gap_at(run_start, bpr);
+                            tab.toggle_section_at(run_start, bpr);
                         }
                         app.update_hex_scrollbar();
                         app.reset_blink();

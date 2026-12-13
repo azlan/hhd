@@ -1001,8 +1001,9 @@ struct Editor {
     text_col: bool,
     insert_mode: bool,
     anchor: Option<u64>,
-    /// RAM folding: undefined-run starts the user has unfolded.
-    expanded_gaps: Vec<u64>,
+    /// RAM view: defined-section starts the user has folded
+    /// (header row only; all sections expanded by default).
+    collapsed_sections: Vec<u64>,
     scroll_row: u64,
     hscroll_bytes: i64,
     readonly: bool,
@@ -1022,7 +1023,7 @@ impl Editor {
             text_col: false,
             insert_mode: false,
             anchor: None,
-            expanded_gaps: Vec::new(),
+            collapsed_sections: Vec::new(),
             scroll_row: 0,
             hscroll_bytes: 0,
             readonly: false,
@@ -1102,7 +1103,7 @@ impl Editor {
     fn disp_row_of(&self, off: u64) -> u64 {
         let bpr = self.metrics.bpr.max(1);
         if self.doc.is_ram() {
-            self.doc.offset_display_row_exp(bpr, off, &self.expanded_gaps)
+            self.doc.offset_display_row_exp(bpr, off, &self.collapsed_sections)
         } else {
             off / bpr
         }
@@ -1112,7 +1113,7 @@ impl Editor {
         let bpr = self.metrics.bpr.max(1);
         if self.doc.is_ram() {
             self.doc
-                .display_row_offset_exp(bpr, disp_row, &self.expanded_gaps)
+                .display_row_offset_exp(bpr, disp_row, &self.collapsed_sections)
                 .unwrap_or(self.len())
         } else {
             disp_row * bpr
@@ -1122,7 +1123,7 @@ impl Editor {
     fn disp_total_rows(&self) -> u64 {
         let bpr = self.metrics.bpr.max(1);
         if self.doc.is_ram() {
-            self.doc.display_row_count_exp(bpr, &self.expanded_gaps)
+            self.doc.display_row_count_exp(bpr, &self.collapsed_sections)
         } else if self.len() == 0 {
             1
         } else {
@@ -1135,36 +1136,30 @@ impl Editor {
         self.doc.is_ram()
             && self
                 .doc
-                .display_row_is_header_exp(bpr, disp_row, &self.expanded_gaps)
+                .display_row_is_header_exp(bpr, disp_row, &self.collapsed_sections)
     }
 
-    fn gap_expanded(&self, run_start: u64) -> bool {
-        self.expanded_gaps.contains(&run_start)
+    fn section_expanded(&self, run_start: u64) -> bool {
+        !self.collapsed_sections.contains(&run_start)
     }
 
-    /// True for bytes inside a COLLAPSED undefined run (arrow
-    /// movement skips these; expanded gaps walk normally).
+    /// True for bytes inside an undefined run (unmapped VA is
+    /// never shown or walked by arrow movement).
     fn ram_skipped(&self, pos: u64) -> bool {
-        if self.expanded_gaps.is_empty() {
-            return self.doc.is_undefined(pos);
-        }
-        match self.doc.undefined_range_at(pos) {
-            Some((s, _)) => !self.expanded_gaps.contains(&s),
-            None => false,
-        }
+        self.doc.is_undefined(pos)
     }
 
-    /// Toggle one undefined run expanded/collapsed (`pos` anywhere
-    /// inside the run). Returns true when toggled.
-    fn toggle_gap_at(&mut self, pos: u64) -> bool {
-        let Some((s, _)) = self.doc.undefined_range_at(pos) else {
+    /// Toggle one mapped section folded/unfolded (`pos` anywhere
+    /// inside the section). Returns true when toggled.
+    fn toggle_section_at(&mut self, pos: u64) -> bool {
+        let Some((s, _)) = self.doc.defined_range_at(pos) else {
             return false;
         };
-        if let Some(i) = self.expanded_gaps.iter().position(|&g| g == s) {
-            self.expanded_gaps.remove(i);
+        if let Some(i) = self.collapsed_sections.iter().position(|&g| g == s) {
+            self.collapsed_sections.remove(i);
         } else {
-            self.expanded_gaps.push(s);
-            self.expanded_gaps.sort_unstable();
+            self.collapsed_sections.push(s);
+            self.collapsed_sections.sort_unstable();
         }
         let total = self.disp_total_rows();
         let max_scroll = total.saturating_sub(self.metrics.rows.max(1));
@@ -1507,7 +1502,7 @@ impl Editor {
         } else {
             opts.bpr.max(1) as u64
         };
-        let hex_x0 = area.x + pad + off_w + cw;
+        let hex_x0 = area.x + pad + off_w + 2.0 * cw;
         let hex_width = bpr as f64 * 3.0 * cw
             + if opts.byte_group > 1 {
                 ((bpr - 1) / opts.byte_group as u64) as f64 * cw
@@ -1524,7 +1519,7 @@ impl Editor {
             row_h,
             header_h,
             oy: area.y,
-            hex_x0: if opts.show_text && !opts.show_hex { area.x + pad + off_w + cw } else { hex_x0 },
+            hex_x0: if opts.show_text && !opts.show_hex { area.x + pad + off_w + 2.0 * cw } else { hex_x0 },
             text_x0: if !opts.show_hex { hex_x0 } else { text_x0 },
             bpr,
             rows,
@@ -1592,7 +1587,7 @@ impl Editor {
             let row_start = if self.doc.is_ram() {
                 match self
                     .doc
-                    .display_row_offset_exp(bpr, row_idx, &self.expanded_gaps)
+                    .display_row_offset_exp(bpr, row_idx, &self.collapsed_sections)
                 {
                     Some(va) => va,
                     None => break,
@@ -1633,15 +1628,15 @@ impl Editor {
                     let _ = ctx.fill();
                 }
             }
-            // Folded header row (RAM): one "<start> - <end>" row per
-            // unreadable range instead of byte cells, with HxD's
-            // fold button (boxed +/-, in the gap before the hex
-            // column) as the fold/unfold click target. Data rows of
-            // an expanded gap paint normally ("--").
+            // Mapped-section header row (RAM): one "<start> - <end>"
+            // row per mapped section, with the fold button (boxed
+            // +/-, in the gap before the hex
+            // column) as the fold/unfold click target. Unmapped VA
+            // never appears; an expanded section's data rows follow.
             if self.is_header_row(row_idx) {
                 let (gs, gl) = self
                     .doc
-                    .undefined_range_at(row_start)
+                    .defined_range_at(row_start)
                     .unwrap_or((row_start, 0));
                 // Fold button in the gap before the hex column
                 // (right cell of the gap).
@@ -1654,7 +1649,7 @@ impl Editor {
                     ctx,
                     bx,
                     baseline,
-                    if self.gap_expanded(gs) { "-" } else { "+" },
+                    if self.section_expanded(gs) { "-" } else { "+" },
                     cols,
                     opts.font_size,
                     family,
@@ -5414,9 +5409,10 @@ impl App {
                 }
             }
             s if s == KEY_Return || s == KEY_KP_Enter => {
-                // RAM folding: Enter on/inside a gap folds/unfolds it.
+                // RAM sections: Enter inside a mapped section
+                // folds/unfolds it.
                 let c = self.editor().caret;
-                self.active_editor().toggle_gap_at(c);
+                self.active_editor().toggle_section_at(c);
             }
             _ => {
                 if let Some(c) = utf8.chars().next() {
@@ -5488,7 +5484,7 @@ impl App {
                     (cur as i64 + delta).clamp(0, total.saturating_sub(1) as i64) as u64;
                 if let Some(row_start) =
                     ed.doc
-                        .display_row_offset_exp(bpr, target_disp, &ed.expanded_gaps)
+                        .display_row_offset_exp(bpr, target_disp, &ed.collapsed_sections)
                 {
                     let col = ed.caret % bpr;
                     let mut target = row_start + col;
@@ -7074,7 +7070,7 @@ impl App {
                             self.tabs[self.active].header_toggle_at(px, py)
                         };
                         if let Some(run_start) = toggle_start {
-                            self.tabs[self.active].toggle_gap_at(run_start);
+                            self.tabs[self.active].toggle_section_at(run_start);
                             self.dirty = true;
                         } else if let Some((byte, slot, col)) = self.tabs[self.active].caret_at(px, py) {
                         let is_double = self.last_click.is_some_and(|(t, (lx, ly))| {

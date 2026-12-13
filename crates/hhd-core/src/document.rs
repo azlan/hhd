@@ -644,38 +644,37 @@ impl HexDocument {
         runs
     }
 
-    /// Display rows contributed by one run: defined runs and
-    /// EXPANDED undefined runs contribute their VA-aligned rows;
-    /// undefined runs always contribute one header row.
-    fn run_display_rows(s: Offset, l: u64, def: bool, bpr: u64, expanded: &[Offset]) -> u64 {
-        if def {
-            (s + l - 1) / bpr - s / bpr + 1
-        } else if expanded.contains(&s) {
-            1 + ((s + l - 1) / bpr - s / bpr + 1)
-        } else {
+    /// Display rows contributed by one run: undefined runs never
+    /// appear (0 rows — the RAM view shows mapped sections only);
+    /// a defined run contributes one header row plus, unless
+    /// collapsed, its VA-aligned data rows.
+    fn run_display_rows(s: Offset, l: u64, def: bool, bpr: u64, collapsed: &[Offset]) -> u64 {
+        if !def {
+            0
+        } else if collapsed.contains(&s) {
             1
+        } else {
+            1 + ((s + l - 1) / bpr - s / bpr + 1)
         }
     }
 
-    /// Number of display rows under RAM folding: VA-aligned `bpr`
-    /// rows for defined ranges plus ONE header row per undefined
-    /// run (HxD's folded-range row). `expanded` lists the start
-    /// offsets of undefined runs the user has unfolded; those
-    /// also contribute their VA data rows after the header.
+    /// Number of display rows in the mapped-sections-only RAM
+    /// view: per defined run, one header row plus its VA data
+    /// rows (header only when the run's start is in `collapsed`).
     pub fn display_row_count(&self, bpr: u64) -> u64 {
         self.display_row_count_exp(bpr, &[])
     }
 
-    pub fn display_row_count_exp(&self, bpr: u64, expanded: &[Offset]) -> u64 {
+    pub fn display_row_count_exp(&self, bpr: u64, collapsed: &[Offset]) -> u64 {
         let bpr = bpr.max(1);
         self.display_runs()
             .iter()
-            .map(|(s, l, def)| Self::run_display_rows(*s, *l, *def, bpr, expanded))
+            .map(|(s, l, def)| Self::run_display_rows(*s, *l, *def, bpr, collapsed))
             .sum()
     }
 
     /// VA start of display row `disp_row` (see `display_row_count`);
-    /// header rows map to their undefined range's start.
+    /// section header rows map to their defined range's start.
     pub fn display_row_offset(&self, bpr: u64, disp_row: u64) -> Option<Offset> {
         self.display_row_offset_exp(bpr, disp_row, &[])
     }
@@ -684,20 +683,16 @@ impl HexDocument {
         &self,
         bpr: u64,
         disp_row: u64,
-        expanded: &[Offset],
+        collapsed: &[Offset],
     ) -> Option<Offset> {
         let bpr = bpr.max(1);
         let mut acc: u64 = 0;
         for (s, l, def) in self.display_runs() {
-            let rows = Self::run_display_rows(s, l, def, bpr, expanded);
+            let rows = Self::run_display_rows(s, l, def, bpr, collapsed);
             if disp_row < acc + rows {
-                if def {
-                    return Some((s / bpr + (disp_row - acc)) * bpr);
-                }
                 if disp_row == acc {
-                    return Some(s); // header row
+                    return Some(s); // section header row
                 }
-                // Expanded undefined run: data rows after the header.
                 return Some((s / bpr + (disp_row - acc - 1)) * bpr);
             }
             acc += rows;
@@ -705,29 +700,29 @@ impl HexDocument {
         None
     }
 
-    /// True when display row `disp_row` is the folded-range header
-    /// row of an undefined run (collapsed or expanded).
+    /// True when display row `disp_row` is a mapped section's
+    /// header row (the row carrying its fold button).
     pub fn display_row_is_header_exp(
         &self,
         bpr: u64,
         disp_row: u64,
-        expanded: &[Offset],
+        collapsed: &[Offset],
     ) -> bool {
         let bpr = bpr.max(1);
         let mut acc: u64 = 0;
         for (s, l, def) in self.display_runs() {
-            let rows = Self::run_display_rows(s, l, def, bpr, expanded);
+            let rows = Self::run_display_rows(s, l, def, bpr, collapsed);
             if disp_row < acc + rows {
-                return !def && disp_row == acc;
+                return def && disp_row == acc;
             }
             acc += rows;
         }
         false
     }
 
-    /// Display row containing `offset`; offsets inside a COLLAPSED
-    /// undefined run map to that run's header row, inside an
-    /// EXPANDED run to their VA data row.
+    /// Display row containing `offset`: inside an expanded section
+    /// its VA data row, inside a collapsed section its header row,
+    /// inside an undefined gap the next section's header row.
     pub fn offset_display_row(&self, bpr: u64, offset: Offset) -> u64 {
         self.offset_display_row_exp(bpr, offset, &[])
     }
@@ -736,7 +731,7 @@ impl HexDocument {
         &self,
         bpr: u64,
         offset: Offset,
-        expanded: &[Offset],
+        collapsed: &[Offset],
     ) -> u64 {
         let bpr = bpr.max(1);
         let mut acc: u64 = 0;
@@ -744,16 +739,24 @@ impl HexDocument {
             let e = s + l;
             if offset < e {
                 if def && offset >= s {
-                    return acc + (offset / bpr - s / bpr);
-                }
-                if !def && expanded.contains(&s) && offset >= s {
+                    if collapsed.contains(&s) {
+                        return acc;
+                    }
                     return acc + 1 + (offset / bpr - s / bpr);
                 }
                 return acc;
             }
-            acc += Self::run_display_rows(s, l, def, bpr, expanded);
+            acc += Self::run_display_rows(s, l, def, bpr, collapsed);
         }
         acc.saturating_sub(1)
+    }
+
+    /// The defined run containing `pos`, as `(start, len)`.
+    pub fn defined_range_at(&self, pos: Offset) -> Option<(Offset, u64)> {
+        self.display_runs()
+            .into_iter()
+            .find(|(s, l, def)| *def && pos >= *s && pos < s + l)
+            .map(|(s, l, _)| (s, l))
     }
 
     /// The undefined run containing `pos`, as `(start, len)`.
@@ -1397,48 +1400,52 @@ mod tests {
             (0x100, b"CD".to_vec()),
         ]);
         assert_eq!(d.defined_ranges(), vec![(0, 2), (0x100, 2)]);
-        // Display rows: defined @0, ONE header row for the gap @2,
-        // defined @0x100.
-        assert_eq!(d.display_row_count(16), 3);
-        assert_eq!(d.display_row_offset(16, 0), Some(0));
-        assert_eq!(d.display_row_offset(16, 1), Some(2));
-        assert_eq!(d.display_row_offset(16, 2), Some(0x100));
-        assert_eq!(d.display_row_offset(16, 3), None);
-        assert_eq!(d.offset_display_row(16, 0), 0);
-        assert_eq!(d.offset_display_row(16, 0x50), 1); // gap -> its header row
-        assert_eq!(d.offset_display_row(16, 0x105), 2);
-        assert_eq!(d.offset_display_row(16, 0x9999), 2); // past end -> last row
-        // Expanding the gap @2 adds its VA data rows after the header;
-        // the misaligned start shares its first VA row with row 0.
-        let exp = [2u64];
-        assert!(d.display_row_is_header_exp(16, 1, &exp));
-        assert!(!d.display_row_is_header_exp(16, 2, &exp));
-        assert_eq!(d.offset_display_row_exp(16, 0x50, &exp), 1 + 1 + 5);
+        // Mapped-sections-only view: header + data row per defined
+        // run; the undefined gap @2 contributes NO rows.
+        assert_eq!(d.display_row_count(16), 4);
+        assert!(d.display_row_is_header_exp(16, 0, &[]));
+        assert!(!d.display_row_is_header_exp(16, 1, &[]));
+        assert!(d.display_row_is_header_exp(16, 2, &[]));
+        assert_eq!(d.display_row_offset(16, 0), Some(0)); // header @0
+        assert_eq!(d.display_row_offset(16, 1), Some(0)); // data @0
+        assert_eq!(d.display_row_offset(16, 2), Some(0x100)); // header
+        assert_eq!(d.display_row_offset(16, 3), Some(0x100)); // data
+        assert_eq!(d.display_row_offset(16, 4), None);
+        assert_eq!(d.offset_display_row(16, 0), 1); // data row (expanded)
+        assert_eq!(d.offset_display_row(16, 0x50), 2); // gap -> next header
+        assert_eq!(d.offset_display_row(16, 0x105), 3);
+        assert_eq!(d.offset_display_row(16, 0x9999), 3); // past end -> last row
         assert_eq!(d.undefined_range_at(0x50), Some((2, 0xFE)));
-        assert_eq!(d.undefined_range_at(0), None);
+        assert_eq!(d.defined_range_at(0x101), Some((0x100, 2)));
+        assert_eq!(d.defined_range_at(0x50), None);
+        // Collapsing section @0 leaves only its header row.
+        let col = [0u64];
+        assert_eq!(d.display_row_count_exp(16, &col), 3);
+        assert_eq!(d.offset_display_row_exp(16, 0, &col), 0); // header
+        assert_eq!(d.offset_display_row_exp(16, 0x105, &col), 2);
     }
 
     #[test]
-    fn display_row_mapping_expanded_aligned() {
+    fn display_row_mapping_collapsed_aligned() {
         let d = HexDocument::from_sparse(vec![
             (0, vec![0xAA; 16]),
             (0x100, b"CD".to_vec()),
         ]);
-        let exp = [16u64];
-        // defined row @0, header @0x10, data rows @0x10..0x100 (15),
-        // defined row @0x100.
-        assert_eq!(d.display_row_count_exp(16, &exp), 18);
-        assert_eq!(d.display_row_offset_exp(16, 0, &exp), Some(0));
-        assert_eq!(d.display_row_offset_exp(16, 1, &exp), Some(0x10));
-        assert_eq!(d.display_row_offset_exp(16, 2, &exp), Some(0x10));
-        assert_eq!(d.display_row_offset_exp(16, 16, &exp), Some(0xF0));
-        assert_eq!(d.display_row_offset_exp(16, 17, &exp), Some(0x100));
-        assert_eq!(d.display_row_offset_exp(16, 18, &exp), None);
-        assert!(d.display_row_is_header_exp(16, 1, &exp));
-        assert!(!d.display_row_is_header_exp(16, 2, &exp));
-        assert!(!d.display_row_is_header_exp(16, 0, &exp));
-        assert_eq!(d.offset_display_row_exp(16, 0x50, &exp), 6);
-        assert_eq!(d.offset_display_row_exp(16, 0x105, &exp), 17);
+        let col = [0u64];
+        // Collapsed section @0: header only. Expanded @0x100:
+        // header + data. Gap @0x10..0x100 never shown.
+        assert_eq!(d.display_row_count_exp(16, &col), 3);
+        assert_eq!(d.display_row_offset_exp(16, 0, &col), Some(0));
+        assert_eq!(d.display_row_offset_exp(16, 1, &col), Some(0x100));
+        assert_eq!(d.display_row_offset_exp(16, 2, &col), Some(0x100));
+        assert_eq!(d.display_row_offset_exp(16, 3, &col), None);
+        assert!(d.display_row_is_header_exp(16, 0, &col));
+        assert!(d.display_row_is_header_exp(16, 1, &col));
+        assert!(!d.display_row_is_header_exp(16, 2, &col));
+        assert_eq!(d.offset_display_row_exp(16, 0x05, &col), 0); // collapsed -> header
+        assert_eq!(d.offset_display_row_exp(16, 0x50, &col), 1); // gap -> next header
+        assert_eq!(d.offset_display_row_exp(16, 0x105, &col), 2);
+        assert_eq!(d.defined_range_at(0x05), Some((0, 16)));
         assert_eq!(d.undefined_range_at(0x50), Some((0x10, 0xF0)));
     }
 

@@ -346,7 +346,7 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
             for r in 0..visible_rows {
                 let va = match tab
                     .doc
-                    .display_row_offset_exp(bpr as u64, tab.scroll_row + r, &tab.expanded_gaps)
+                    .display_row_offset_exp(bpr as u64, tab.scroll_row + r, &tab.collapsed_sections)
                 {
                     Some(va) => va,
                     None => break,
@@ -383,7 +383,7 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
             let row_off = if tab.doc.is_ram() {
                 match tab
                     .doc
-                    .display_row_offset_exp(bpr as u64, tab.scroll_row + r, &tab.expanded_gaps)
+                    .display_row_offset_exp(bpr as u64, tab.scroll_row + r, &tab.collapsed_sections)
                 {
                     Some(va) => va,
                     None => break,
@@ -436,14 +436,13 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
                 }
                 text_out(hdc, g.offset_x, y + 2, &off_text, col_offset, f_offset);
             }
-            // Folded header row (RAM): one "<start> - <end>" row per
-            // unreadable range instead of byte cells, with HxD's
-            // fold button (boxed +/-) in the gap before the hex
-            // column. The button is the click target that
-            // folds/unfolds; data rows of an expanded gap paint
-            // normally ("--").
+            // Mapped-section header row (RAM): one "<start> - <end>"
+            // row per mapped section, with the fold button (boxed
+            // +/-) in the gap before the hex column. Unmapped VA
+            // never appears; clicking the button folds the section
+            // to just this header row.
             if tab.is_header_row(bpr, tab.scroll_row + r) {
-                let (gs, gl) = tab.doc.undefined_range_at(row_off).unwrap_or((row_off, 0));
+                let (gs, gl) = tab.doc.defined_range_at(row_off).unwrap_or((row_off, 0));
                 let gap_end = gs + gl;
                 let digits = app.offset_width();
                 let fmt_off = |v: u64| -> String {
@@ -474,7 +473,7 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
                     hdc,
                     bx,
                     y + 2,
-                    if tab.gap_expanded(gs) { "-" } else { "+" },
+                    if tab.section_expanded(gs) { "-" } else { "+" },
                     col_offset,
                     f_offset,
                 );
@@ -484,9 +483,12 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
                     fmt_off(gap_end.saturating_sub(1))
                 );
                 text_out(hdc, g.hex_x, y + 2, &label, col_offset, f_offset);
-                if tab.caret == row_off {
-                    caret_hex = Some((g.hex_x + (col_char_start(0, group) - hs_chars) * cw, y));
-                    caret_text = Some((g.text_x + (0 - hs as i32) * cw, y));
+                if tab.caret >= gs && tab.caret < gs + gl {
+                    // Caret inside a folded section rests on its
+                    // header row (column clamped into the row).
+                    let cidx = ((tab.caret - gs) as usize).min(bpr.saturating_sub(1));
+                    caret_hex = Some((g.hex_x + (col_char_start(cidx, group) - hs_chars) * cw, y));
+                    caret_text = Some((g.text_x + (cidx as i32 - hs as i32) * cw, y));
                 }
                 continue;
             }

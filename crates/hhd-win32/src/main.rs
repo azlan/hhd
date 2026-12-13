@@ -3772,11 +3772,11 @@ impl App {
                 true
             }
             VK_RETURN => {
-                // RAM folding: Enter on a folded header (or inside
-                // an expanded gap) folds/unfolds that range.
+                // RAM sections: Enter on a section header (or inside
+                // a mapped section) folds/unfolds that section.
                 let mut toggled = false;
                 if let Some(t) = self.active_tab_mut() {
-                    toggled = t.doc.is_ram() && t.toggle_gap_at(t.caret, bpr);
+                    toggled = t.doc.is_ram() && t.toggle_section_at(t.caret, bpr);
                 }
                 toggled
             }
