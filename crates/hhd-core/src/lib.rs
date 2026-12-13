@@ -14,11 +14,13 @@ pub mod encoding_tables;
 pub mod filetools;
 pub mod formats;
 pub mod inspector;
+pub mod process;
 pub mod search;
 
 pub use checksum::{ChecksumAlgo};
 pub use copyas::CopyAsFormat;
 pub use search::FloatKind;
 pub use document::{ByteInfo, DocError, HexDocument, Offset, OffsetBase};
+pub use process::{list_processes, ProcessRegion, ProcessSource};
 pub use encoding::TextCharset;
 pub use inspector::{Endian, InspectorRow, ValueKind};

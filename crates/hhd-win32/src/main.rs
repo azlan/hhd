@@ -118,6 +118,7 @@ pub const IDM_CONCAT: i32 = 20503;
 pub const IDM_SPLIT: i32 = 20504;
 pub const IDM_SHREDDER: i32 = 20505;
 pub const IDM_OPTIONS: i32 = 20506;
+pub const IDM_STUB_ACTIVATE: i32 = 20603;
 pub const IDM_STUB_TILEV: i32 = 20600;
 pub const IDM_STUB_TILEH: i32 = 20601;
 pub const IDM_STUB_CASCADE: i32 = 20602;
@@ -2192,7 +2193,7 @@ fn build_menu() -> HMENU {
         mi(win, "Tile horizontally", IDM_STUB_TILEH);
         mi(win, "Cascade", IDM_STUB_CASCADE);
         mi_sep(win);
-        mi(win, "Activate document window", IDM_STUB_MEM);
+        mi(win, "Activate document window", IDM_STUB_ACTIVATE);
         mi_sep(win);
         // dynamic document items appended in WM_INITMENUPOPUP
         // Help
@@ -3517,8 +3518,12 @@ impl App {
             IDM_COMPARE => self.do_compare_open(main),
             IDM_COMPARE_NEXT => self.compare_cycle(true),
             IDM_COMPARE_PREV => self.compare_cycle(false),
-            IDM_STUB_MEM | IDM_STUB_DISK | IDM_STUB_DISKIMG => {
-                dialogs::info_box(main, "HHD Hex Editor", "Disk and RAM editors are not part of this frontend (out of scope). File editing is fully supported.");
+            IDM_STUB_MEM => self.open_ram_dialog(main),
+            IDM_STUB_DISK | IDM_STUB_DISKIMG => {
+                dialogs::info_box(main, "HHD Hex Editor", "The disk editor is not part of this frontend (out of scope). File and RAM editing are fully supported.");
+            }
+            IDM_STUB_ACTIVATE => {
+                dialogs::info_box(main, "HHD Hex Editor", "Activating document windows is not supported by this frontend yet (tabs are used instead).");
             }
             IDM_STUB_TILEV | IDM_STUB_TILEH | IDM_STUB_CASCADE => {
                 dialogs::info_box(main, "HHD Hex Editor", "Tiling document windows is not supported by this frontend yet (tabs are used instead).");
@@ -3948,6 +3953,7 @@ fn build_accelerators() -> HACCEL {
             a(0x4F, 8, IDM_OPEN),
             a(0x53, 8, IDM_SAVE),
             a(0x53, 8 | 2, IDM_SAVE_AS),
+            a(0x4D, 4 | 8, IDM_STUB_MEM), // Shift+Ctrl+M: Open main memory (FSHIFT|FCONTROL)
             a(0x74, 8, IDM_CLOSE_TAB), // F4
             a(0x57, 8, IDM_CLOSE_TAB), // W
             a(0x5A, 8, IDM_UNDO),

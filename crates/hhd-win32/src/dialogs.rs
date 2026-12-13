@@ -773,6 +773,22 @@ pub fn msg_box_custom(parent: HWND, text: &str, title: &str, yes_no_cancel: bool
     res
 }
 
+/// Two-button Yes/No variant (HxD's RAM direct-write warning).
+/// Returns IDYES_/IDNO_.
+pub fn msg_box_yesno(parent: HWND, text: &str, title: &str) -> i32 {
+    ensure_qicon_class();
+    let (w, h) = (400, 125);
+    let text_owned = text.to_string();
+    let (_st, res) = run(parent, title, w, h, MsgBoxState, move |b: &Builder, _s: &mut MsgBoxState| {
+        b.create("HHDQIcon", "", 0, 16, 16, 32, 32, -1);
+        b.label(&text_owned, 60, 16, 324, 56);
+        let by = h - 48;
+        b.def_button(IDYES_, "Yes", w - 172, by, 76, 26);
+        b.button(IDNO_, "No", w - 88, by, 76, 26);
+    });
+    res
+}
+
 // Replace prompt --------------------------------------------------------------
 
 /// HxD's per-occurrence replace confirmation ("Confirm" dialog).
@@ -1717,6 +1733,102 @@ pub fn generate_checksums_dialog(
         state.compare_checked,
         state.compare_text.clone(),
     ))
+}
+
+// Open main memory (RAM editor process picker) -------------------------------
+
+const RAM_LIST: i32 = 96;
+const RAM_HIDE: i32 = 97;
+
+pub struct RamOpenHandler {
+    pub processes: Vec<(u32, String)>,
+    pub sel: Option<usize>,
+    pub hide_unreadable: bool,
+}
+
+impl RamOpenHandler {
+    fn read_fields(&mut self, b: &Builder) {
+        let sel = unsafe { SendMessageW(b.get(RAM_LIST), LB_GETCURSEL, 0, 0) };
+        self.sel = if sel >= 0 { Some(sel as usize) } else { None };
+        self.hide_unreadable = is_checked(b.get(RAM_HIDE));
+    }
+}
+
+impl DialogHandler for RamOpenHandler {
+    fn command(&mut self, b: &Builder, id: i32, code: u32) -> Option<i32> {
+        const BN_CLICKED: u32 = 0;
+        match id {
+            RAM_LIST if code == 1 || code == 2 => {
+                self.read_fields(b);
+                if self.sel.is_some() {
+                    b.enable(IDOK, true);
+                }
+                if code == 2 && self.sel.is_some() {
+                    return Some(IDOK); // LBN_DBLCLK
+                }
+                None
+            }
+            IDOK => {
+                self.read_fields(b);
+                if self.sel.is_none() {
+                    return None;
+                }
+                Some(IDOK)
+            }
+            IDCANCEL => {
+                self.read_fields(b);
+                Some(IDCANCEL)
+            }
+            _ => {
+                let _ = BN_CLICKED;
+                None
+            }
+        }
+    }
+}
+
+/// HxD "Open main memory" picker. Returns (pid, exe name,
+/// hide_unreadable) for the chosen process.
+pub fn ram_open_dialog(
+    parent: HWND,
+    processes: Vec<(u32, String)>,
+) -> Option<(u32, String, bool)> {
+    let labels: Vec<String> = processes
+        .iter()
+        .map(|(pid, name)| format!("{name} ({pid})"))
+        .collect();
+    let has_items = !processes.is_empty();
+    let handler = RamOpenHandler {
+        processes,
+        sel: if has_items { Some(0) } else { None },
+        hide_unreadable: true,
+    };
+    let (handler, res) = run(parent, "Open main memory", 380, 310, handler, move |b: &Builder, _s: &mut RamOpenHandler| {
+        b.label("Process name (Process ID)", 12, 10, 300, 18);
+        let lb = b.listbox(RAM_LIST, 12, 30, 356, 200);
+        unsafe {
+            for lab in &labels {
+                let wbuf = wide(lab);
+                SendMessageW(lb, LB_ADDSTRING, 0, wbuf.as_ptr() as isize);
+            }
+            if has_items {
+                SendMessageW(lb, LB_SETCURSEL, 0, 0);
+                SetFocus(lb);
+            }
+        }
+        b.checkbox(RAM_HIDE, "Hide unreadable memory regions", 12, 240, 300, 20, true);
+        let ok = b.def_button(IDOK, "OK", 208, 270, 76, 26);
+        b.button(IDCANCEL, "Cancel", 292, 270, 76, 26);
+        if !has_items {
+            unsafe { EnableWindow(ok, 0) };
+        }
+    });
+    if res != IDOK {
+        return None;
+    }
+    let idx = handler.sel?;
+    let (pid, name) = handler.processes.get(idx)?.clone();
+    Some((pid, name, handler.hide_unreadable))
 }
 
 // Custom checksum sub-dialog -------------------------------------------------

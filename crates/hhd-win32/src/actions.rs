@@ -320,7 +320,56 @@ impl App {
         }
     }
 
+    pub fn open_ram_dialog(&mut self, parent: HWND) {
+        let processes = hhd_core::list_processes();
+        let Some((pid, name, _hide_unreadable)) = ram_open_dialog(parent, processes) else {
+            return;
+        };
+        match HexDocument::open_ram(pid, name.clone()) {
+            Ok(doc) => {
+                let title = format!("{name} ({pid})");
+                self.new_tab(doc, Some(title));
+                self.refresh_tabs();
+                self.focus_hex(parent);
+            }
+            Err(e) => error_box(parent, &format!("Cannot open process memory:\n{e}")),
+        }
+    }
+
+    /// RAM save: HxD warns that data is written directly without a
+    /// backup (undo is lost), then flushes modified bytes through.
+    fn save_ram_active(&mut self, parent: HWND) -> bool {
+        let modified = self
+            .active_tab()
+            .map(|t| t.doc.is_modified())
+            .unwrap_or(false);
+        if !modified {
+            return true;
+        }
+        let r = msg_box_yesno(
+            parent,
+            "The data will be written directly without a backup and changes cannot be undone.\nSave anyway?",
+            "Warning",
+        );
+        if r != IDYES {
+            return false;
+        }
+        match self.active_tab_mut().unwrap().doc.flush_ram() {
+            Ok(()) => {
+                self.status_message = "Saved".into();
+                true
+            }
+            Err(e) => {
+                error_box(parent, &format!("Cannot save:\n{e}"));
+                false
+            }
+        }
+    }
+
     pub fn save_active(&mut self, parent: HWND) -> bool {
+        if self.active_tab().map(|t| t.doc.is_ram()).unwrap_or(false) {
+            return self.save_ram_active(parent);
+        }
         let do_backup = self.create_backup;
         let Some(tab) = self.active_tab_mut() else { return false };
         if tab.doc.path().is_none() || tab.readonly {
@@ -344,6 +393,11 @@ impl App {
     }
 
     pub fn save_as_active(&mut self, parent: HWND) -> bool {
+        if self.active_tab().map(|t| t.doc.is_ram()).unwrap_or(false) {
+            self.status_message = "Save As is not available for RAM documents".into();
+            self.update_status();
+            return false;
+        }
         let current_name = self
             .active_tab()
             .and_then(|t| t.doc.path().map(|p| p.to_path_buf()));
@@ -1877,6 +1931,15 @@ impl App {
     }
 
     pub fn refresh_active(&mut self, parent: HWND) {
+        if self.active_tab().map(|t| t.doc.is_ram()).unwrap_or(false) {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.doc.refresh_ram();
+            }
+            self.status_message = "Refreshed".into();
+            self.update_status();
+            self.invalidate_hex();
+            return;
+        }
         let path = self.active_tab().and_then(|t| t.doc.path().map(|p| p.to_path_buf()));
         let Some(path) = path else { return };
         let modified = self.active_tab().map(|t| t.doc.is_modified()).unwrap_or(false);

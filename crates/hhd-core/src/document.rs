@@ -20,6 +20,8 @@ pub enum DocError {
     NoPath,
     OutOfRange { offset: Offset, len: Offset },
     RangeTooLarge { len: u64 },
+    /// Size-changing operation attempted on a fixed-size (RAM) document.
+    FixedSize,
 }
 
 impl std::fmt::Display for DocError {
@@ -31,6 +33,7 @@ impl std::fmt::Display for DocError {
                 write!(f, "offset {offset:#x} is outside the document (length {len:#x})")
             }
             DocError::RangeTooLarge { len } => write!(f, "range of {len} bytes is too large"),
+        DocError::FixedSize => write!(f, "document size cannot be changed (RAM editor)"),
         }
     }
 }
@@ -54,6 +57,19 @@ pub type DocResult<T> = Result<T, DocError>;
 pub trait ByteSource: Send + Sync {
     fn len(&self) -> u64;
     fn read_at(&self, pos: u64, buf: &mut [u8]) -> io::Result<usize>;
+    /// Write-through for RAM-editor sources; read-only sources refuse.
+    fn write_at(&self, _pos: u64, _buf: &[u8]) -> io::Result<usize> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "byte source is read-only",
+        ))
+    }
+    /// Drop any cached snapshot (RAM refresh / F5); default no-op.
+    fn refresh(&self) {}
+    /// Process-source liveness; file sources never die.
+    fn is_alive(&self) -> bool {
+        true
+    }
 }
 
 /// File-backed source. Reads are short seek+read calls, only for the bytes
@@ -192,6 +208,8 @@ pub struct HexDocument {
     /// mutation so undo/redo can restore the caret to the edit location
     /// (HxD behaviour). `(offset, nibble_pos)`.
     pending_hint: Option<(Offset, u8)>,
+    /// `Some((pid, exe name))` for RAM-editor documents (fixed VA space).
+    ram: Option<(u32, String)>,
 }
 
 impl Clone for HexDocument {
@@ -208,8 +226,67 @@ impl Clone for HexDocument {
             redo_stack: Vec::new(),
             group_snapshot: None,
             pending_hint: None,
+            ram: self.ram.clone(),
         }
     }
+}
+
+/// Piece layout for a RAM document: defined pieces for readable
+/// regions (adjacent ones merged), undefined everywhere else.
+fn ram_pieces(regions: &[crate::process::ProcessRegion], total: u64) -> Vec<Piece> {
+    fn undefined(start: u64, end: u64) -> Option<Piece> {
+        if end > start {
+            Some(Piece {
+                buf: UNDEFINED_BUF,
+                start: 0,
+                len: end - start,
+                modified: false,
+                undefined: true,
+            })
+        } else {
+            None
+        }
+    }
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut cursor: u64 = 0;
+    for r in regions {
+        let base = r.base.min(total);
+        let end = r.end.min(total);
+        if base > cursor {
+            if let Some(p) = undefined(cursor, base) {
+                pieces.push(p);
+            }
+            cursor = base;
+        }
+        if end <= cursor {
+            continue;
+        }
+        let start = cursor.max(base);
+        if r.readable {
+            let merged = matches!(pieces.last(), Some(last)
+                if last.buf == 0 && !last.undefined && last.start + last.len == start);
+            if merged {
+                pieces.last_mut().unwrap().len += end - start;
+            } else {
+                pieces.push(Piece {
+                    buf: 0,
+                    start,
+                    len: end - start,
+                    modified: false,
+                    undefined: false,
+                });
+            }
+        } else if let Some(p) = undefined(start, end) {
+            pieces.push(p);
+        }
+        cursor = end;
+    }
+    if cursor < total {
+        if let Some(p) = undefined(cursor, total) {
+            pieces.push(p);
+        }
+    }
+    pieces
 }
 
 impl HexDocument {
@@ -228,6 +305,7 @@ impl HexDocument {
             redo_stack: Vec::new(),
             group_snapshot: None,
             pending_hint: None,
+            ram: None,
         };
         doc.pieces = if len == 0 {
             Vec::new()
@@ -256,6 +334,7 @@ impl HexDocument {
             redo_stack: Vec::new(),
             group_snapshot: None,
             pending_hint: None,
+            ram: None,
         };
         if len > 0 {
             doc.pieces = vec![Piece {
@@ -274,6 +353,38 @@ impl HexDocument {
         Self::from_memory(Vec::new())
     }
 
+    /// RAM-editor document over a process's virtual address space:
+    /// offsets are VAs, readable regions are base pieces, everything
+    /// else (gaps, unreadable regions) is undefined. Fixed size:
+    /// size-changing edits are refused (see `FixedSize`).
+    pub fn open_ram(pid: u32, name: String) -> DocResult<Self> {
+        let src = crate::process::ProcessSource::open(pid, name.clone())?;
+        let regions = src.regions().to_vec();
+        let pieces = ram_pieces(&regions, crate::process::USER_VA_LEN);
+        let mut doc = Self {
+            buffers: vec![Buffer::Base(Arc::new(src))],
+            pieces,
+            path: None,
+            saved_pieces: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            group_snapshot: None,
+            pending_hint: None,
+            ram: Some((pid, name)),
+        };
+        doc.saved_pieces = doc.pieces.clone();
+        Ok(doc)
+    }
+
+    pub fn is_ram(&self) -> bool {
+        self.ram.is_some()
+    }
+
+    /// `(pid, exe name)` for RAM documents.
+    pub fn ram_info(&self) -> Option<&(u32, String)> {
+        self.ram.as_ref()
+    }
+
     /// Build a sparse document from `(address, data)` segments, with
     /// undefined holes between them (Intel Hex / S-Record import).
     /// Overlapping segments: later segments win for the overlapping part.
@@ -288,6 +399,7 @@ impl HexDocument {
             redo_stack: Vec::new(),
             group_snapshot: None,
             pending_hint: None,
+            ram: None,
         };
         let mut cursor: Offset = 0;
         for (addr, data) in segments {
@@ -589,6 +701,9 @@ impl HexDocument {
         if data.is_empty() {
             return Ok(());
         }
+        if self.ram.is_some() {
+            return Err(DocError::FixedSize);
+        }
         if pos > self.len() {
             return Err(DocError::OutOfRange {
                 offset: pos,
@@ -608,6 +723,9 @@ impl HexDocument {
         if len == 0 || start >= self.len() {
             return Ok(());
         }
+        if self.ram.is_some() {
+            return Err(DocError::FixedSize);
+        }
         let n = len.min(self.len() - start);
         self.snapshot();
         let s = self.split_at(start);
@@ -619,6 +737,12 @@ impl HexDocument {
 
     /// Replace `[pos, pos+old_len)` with `data` as one edit.
     pub fn replace(&mut self, pos: Offset, old_len: u64, data: &[u8]) -> DocResult<()> {
+        if self.ram.is_some() {
+            let replaced = old_len.min(self.len().saturating_sub(pos));
+            if data.len() as u64 != replaced {
+                return Err(DocError::FixedSize);
+            }
+        }
         self.snapshot();
         let cur_len = self.len().min(pos.saturating_add(old_len)).saturating_sub(pos);
         let _ = cur_len;
@@ -731,10 +855,105 @@ impl HexDocument {
         Ok(())
     }
 
+    /// RAM save: write every modified piece's bytes back to the target
+    /// process at its VA (= document offset). On success the edits are
+    /// rebased (modified flags cleared, undo history dropped — the
+    /// writes are direct, there is no backup). Stops at the first
+    /// unwritable range and leaves the document modified.
+    pub fn flush_ram(&mut self) -> DocResult<()> {
+        if self.ram.is_none() {
+            return Err(DocError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a RAM document",
+            )));
+        }
+        let src = match &self.buffers[0] {
+            Buffer::Base(s) => Arc::clone(s),
+            Buffer::Edit(_) => {
+                return Err(DocError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "RAM document has no base source",
+                )))
+            }
+        };
+        let mut runs: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut off: u64 = 0;
+        let mut buf = vec![0u8; 64 * 1024];
+        for piece in &self.pieces {
+            if piece.modified && !piece.undefined {
+                let mut remaining = piece.len;
+                let mut poff = piece.start;
+                while remaining > 0 {
+                    let chunk = (remaining as usize).min(buf.len());
+                    let one = Piece {
+                        start: poff,
+                        len: chunk as u64,
+                        ..piece.clone()
+                    };
+                    let n = self.read_piece(&one, &mut buf[..chunk])?;
+                    if n == 0 {
+                        break;
+                    }
+                    runs.push((off + (piece.len - remaining), buf[..n].to_vec()));
+                    remaining -= n as u64;
+                    poff += n as u64;
+                }
+            }
+            off += piece.len;
+        }
+        for (pos, data) in &runs {
+            src.write_at(*pos, data)?;
+        }
+        for p in &mut self.pieces {
+            p.modified = false;
+        }
+        self.saved_pieces = self.pieces.clone();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.group_snapshot = None;
+        self.pending_hint = None;
+        Ok(())
+    }
+
+    /// RAM refresh (F5): drop the source's page cache so external
+    /// changes become visible. If the process has exited, the whole
+    /// mapping collapses to one undefined range (HxD behaviour).
+    pub fn refresh_ram(&mut self) {
+        if self.ram.is_none() {
+            return;
+        }
+        let src = match &self.buffers[0] {
+            Buffer::Base(s) => Arc::clone(s),
+            Buffer::Edit(_) => return,
+        };
+        src.refresh();
+        if !src.is_alive() {
+            let total = self.len();
+            self.pieces = vec![Piece {
+                buf: UNDEFINED_BUF,
+                start: 0,
+                len: total,
+                modified: false,
+                undefined: true,
+            }];
+            self.saved_pieces = self.pieces.clone();
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+            self.group_snapshot = None;
+            self.pending_hint = None;
+        }
+    }
+
     /// Write to `path` and adopt it as this document's file (Save As).
     /// Undo history is preserved across the save (buffers/pieces stay
     /// valid; only the saved-state snapshot and path move).
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> DocResult<()> {
+        if self.ram.is_some() {
+            return Err(DocError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "RAM documents are saved to the process, not to a file",
+            )));
+        }
         let path = path.as_ref().to_path_buf();
         if self.path.as_deref() == Some(path.as_path()) {
             return self.save();
@@ -756,6 +975,9 @@ impl HexDocument {
     /// which also permits the rename over it). If the rename still fails,
     /// fall back to re-basing on whatever is at dest (undo cleared).
     pub fn save(&mut self) -> DocResult<()> {
+        if self.ram.is_some() {
+            return self.flush_ram();
+        }
         let dest = self.path.clone().ok_or(DocError::NoPath)?;
         let mut tmp_name = dest.clone().into_os_string();
         tmp_name.push(".hhd-tmp");
@@ -945,6 +1167,45 @@ mod tests {
         let mut d2 = doc();
         d2.overwrite(0, b"Hello").unwrap();
         assert!(!d2.is_modified());
+    }
+
+    #[test]
+    fn ram_pieces_layout() {
+        use crate::process::ProcessRegion;
+        let regions = vec![
+            ProcessRegion { base: 0x10000, end: 0x11000, readable: true, writable: true },
+            ProcessRegion { base: 0x11000, end: 0x12000, readable: true, writable: false },
+            ProcessRegion { base: 0x20000, end: 0x21000, readable: false, writable: false },
+        ];
+        let pieces = ram_pieces(&regions, 0x30000);
+        // gap(0..0x10000 undef) + merged readable(0x10000..0x12000, buf0)
+        // + gap(0x12000..0x20000 undef) + unreadable(0x20000..0x21000 undef)
+        // + tail(0x21000..0x30000 undef)
+        assert_eq!(pieces.len(), 5);
+        assert!(pieces[0].undefined && pieces[0].len == 0x10000);
+        assert!(!pieces[1].undefined && pieces[1].buf == 0 && pieces[1].start == 0x10000 && pieces[1].len == 0x2000);
+        assert!(pieces[2].undefined && pieces[2].len == 0xE000);
+        assert!(pieces[3].undefined && pieces[3].len == 0x1000);
+        assert!(pieces[4].undefined && pieces[4].len == 0xF000);
+        assert_eq!(pieces.iter().map(|p| p.len).sum::<u64>(), 0x30000);
+    }
+
+    #[test]
+    fn ram_fixed_size_guards() {
+        let mut d = doc();
+        d.ram = Some((4242, "fake.exe".into()));
+        assert!(d.is_ram());
+        // Size-changing ops refused; same-size overwrite allowed.
+        assert!(matches!(d.insert(0, b"X"), Err(DocError::FixedSize)));
+        assert!(matches!(d.delete(0, 1), Err(DocError::FixedSize)));
+        assert!(matches!(d.replace(0, 1, b"XY"), Err(DocError::FixedSize)));
+        assert!(matches!(d.replace(0, 2, b"X"), Err(DocError::FixedSize)));
+        d.replace(0, 1, b"J").unwrap();
+        assert_eq!(d.read_range(0, 5).unwrap(), b"Jello");
+        d.overwrite(0, b"Hello").unwrap();
+        assert_eq!(d.read_range(0, 5).unwrap(), b"Hello");
+        // Flush against a read-only base fails cleanly, doc stays put.
+        assert!(d.flush_ram().is_err());
     }
 
     #[test]
