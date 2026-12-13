@@ -25,9 +25,12 @@ pub struct ProcessRegion {
     pub committed: bool,
 }
 
-/// (pid, exe name) for every process the platform can enumerate.
+/// (pid, exe name) for every process the platform can enumerate,
+/// sorted by pid descending (newest processes first in pickers).
 pub fn list_processes() -> Vec<(u32, String)> {
-    imp::list_processes()
+    let mut v = imp::list_processes();
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v
 }
 
 pub struct ProcessSource {
@@ -591,5 +594,17 @@ impl crate::document::ByteSource for ProcessSource {
 
     fn is_alive(&self) -> bool {
         ProcessSource::is_alive(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn list_processes_sorted_pid_descending() {
+        let v = super::list_processes();
+        assert!(
+            v.windows(2).all(|w| w[0].0 >= w[1].0),
+            "pids must be in descending order: {v:?}"
+        );
     }
 }
