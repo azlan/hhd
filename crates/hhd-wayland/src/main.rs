@@ -9271,10 +9271,8 @@ impl App {
                 if jump_now && total > 0 {
                     let base = regions[*selected].base;
                     let ed = &mut self.tabs[self.active];
-                    ed.caret = base;
-                    ed.slot = 0;
-                    ed.anchor = None;
-                    ed.ensure_visible();
+                    // Center the jump target in the viewport (Go-to behavior).
+                    ed.move_to_centered(base);
                     close = true;
                     self.dirty = true;
                 }

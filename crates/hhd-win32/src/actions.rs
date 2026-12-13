@@ -378,10 +378,8 @@ impl App {
         if let Some(base) = memory_sections_dialog(parent, regions, caret) {
             let bpr = self.effective_bpr(self.hex_client_w);
             if let Some(tab) = self.active_tab_mut() {
-                tab.caret = base;
-                tab.nibble_pos = 0;
-                tab.anchor = None;
-                tab.ensure_visible(bpr);
+                // Center the jump target in the viewport (Go-to behavior).
+                tab.move_to_centered(base, bpr);
             }
             self.refresh_tabs();
             self.focus_hex(parent);
