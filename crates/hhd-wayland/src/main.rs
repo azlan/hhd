@@ -1319,6 +1319,7 @@ impl Editor {
         show_caret: bool,
         blink_on: bool,
         highlight: Option<(u64, u64)>,
+        diff: Option<(&[u64], Option<u64>)>,
     ) {
         let family: &str = if opts.font_family.is_empty() {
             "Monospace"
@@ -1430,6 +1431,8 @@ impl Editor {
         let _ = ctx.stroke();
 
         let sel = self.selection();
+        let mut cur_hex: Option<(f64, f64)> = None;
+        let mut cur_text: Option<(f64, f64)> = None;
         for r in 0..rows {
             let row_idx = self.scroll_row + r;
             let row_start = row_idx * bpr;
@@ -1456,6 +1459,16 @@ impl Editor {
                 let _ = ctx.fill();
             }
             let vis_start = row_start + hs;
+            // Diff-row gutter tick (compare mode): red bar in the
+            // marker column for rows containing a differing byte.
+            if let Some((ds, _)) = diff {
+                let first = ds.partition_point(|&d| d < vis_start);
+                if first < ds.len() && ds[first] < vis_start + vis {
+                    ctx.set_source_rgb(198.0 / 255.0, 40.0 / 255.0, 40.0 / 255.0);
+                    ctx.rectangle(area.x + 1.0, y_top + 2.0, 3.0, row_h - 4.0);
+                    let _ = ctx.fill();
+                }
+            }
             let infos = if vis > 0 && vis_start <= self.len() {
                 self.doc.read_range_info(vis_start, vis).unwrap_or_default()
             } else {
@@ -1467,11 +1480,23 @@ impl Editor {
                 let selected = sel.is_some_and(|(lo, hi)| g < hi && g + 2 > lo);
                 let bx = self.byte_hex_x(i as u64);
                 let tx = self.byte_text_x(i as u64);
+                let (is_diff, is_cur) = match diff {
+                    Some((ds, cur)) => (ds.binary_search(&byte).is_ok(), cur == Some(byte)),
+                    None => (false, false),
+                };
+                if is_cur {
+                    cur_hex = Some((bx, y_top));
+                    cur_text = Some((tx, y_top));
+                }
                 // Per-element background (under the selection
                 // colours), then selection fill (HxD model).
                 let idle_sel: Rgb = (216.0 / 255.0, 222.0 / 255.0, 227.0 / 255.0);
                 if !selected {
-                    let cell_bg = if info.modified {
+                    let cell_bg = if is_cur {
+                        (198.0 / 255.0, 40.0 / 255.0, 40.0 / 255.0, 1.0)
+                    } else if is_diff {
+                        (1.0, 176.0 / 255.0, 0.0, 1.0)
+                    } else if info.modified {
                         opts.fmt.bg_modified
                     } else if i % 2 == 1 {
                         opts.fmt.bg_odd
@@ -1505,7 +1530,11 @@ impl Editor {
                     }
                 }
                 let normal_col = |is_hex: bool| -> (Rgb, bool, bool, bool) {
-                    if info.modified {
+                    if is_cur && !info.undefined {
+                        ((1.0, 1.0, 1.0), true, false, false)
+                    } else if is_diff && !info.undefined {
+                        ((43.0 / 255.0, 24.0 / 255.0, 0.0), true, false, false)
+                    } else if info.modified {
                         (
                             opts.fmt.modified,
                             opts.fmt.modified_bold,
@@ -1637,6 +1666,25 @@ impl Editor {
                 ctx.rectangle(gx - 1.0, y_top + 2.0, gw + 1.0, row_h - 4.0);
                 let _ = ctx.stroke();
                 ctx.set_dash(&[], 0.0);
+            }
+        }
+
+        // Current-diff frame (compare mode): heavy outline on the
+        // jump-target cell so it stands apart from the other diffs.
+        if diff.is_some() {
+            ctx.set_source_rgb(120.0 / 255.0, 8.0 / 255.0, 0.0);
+            ctx.set_line_width(2.0);
+            if opts.show_hex {
+                if let Some((hx, hy)) = cur_hex {
+                    ctx.rectangle(hx - 1.0, hy + 1.0, 2.0 * cw + 2.0, row_h - 2.0);
+                    let _ = ctx.stroke();
+                }
+            }
+            if opts.show_text {
+                if let Some((tx, ty)) = cur_text {
+                    ctx.rectangle(tx - 1.0, ty + 1.0, cw + 2.0, row_h - 2.0);
+                    let _ = ctx.stroke();
+                }
             }
         }
 
@@ -6311,9 +6359,10 @@ impl App {
                     )
                 };
                 self.compare_panes = Some((ra, rb));
+                let diff_arg = self.compare.as_ref().map(|c| (c.diffs.as_slice(), c.diffs.get(c.idx).copied()));
                 for (tab, rect) in [(cmp.a, ra), (cmp.b, rb)] {
                     let hl = if tab == self.active { highlight } else { None };
-                    self.tabs[tab].draw(ctx, rect, &opts, show_caret, blink_on, hl);
+                    self.tabs[tab].draw(ctx, rect, &opts, show_caret, blink_on, hl, diff_arg);
                 }
                 if cmp.vertical {
                     ui.fill(Rect::new(ra.right() - 0.5, main_y, 1.0, main_h), ui.st.palette.border);
@@ -6323,7 +6372,7 @@ impl App {
             } else {
                 self.compare_panes = None;
                 let ed = &mut self.tabs[self.active];
-                ed.draw(ctx, editor_rect, &opts, show_caret, blink_on, highlight);
+                ed.draw(ctx, editor_rect, &opts, show_caret, blink_on, highlight, None);
             }
         }
         if self.settings.show_inspector {
