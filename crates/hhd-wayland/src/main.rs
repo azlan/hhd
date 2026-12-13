@@ -2648,6 +2648,9 @@ struct App {
     cursor_theme: Option<wayland_cursor::CursorTheme>,
     cursor_surface: Option<wl_surface::WlSurface>,
     cursor_shape: Option<CursorShape>,
+    /// Latest wl_pointer.enter serial (KWin only accepts this
+    /// serial for set_cursor/set_shape; button serials drift).
+    last_enter_serial: u32,
     cursor_shape_manager: Option<WpCursorShapeManagerV1>,
     cursor_devices: Vec<CursorDevice>,
     dialog_rect: Option<Rect>,
@@ -5001,7 +5004,16 @@ impl App {
         // inherited from the previous surface) take effect.
         surface.attach(Some(&buffer), 0, 0);
         surface.commit();
-        pointer.set_cursor(self.serial, Some(surface), hotspot.0 as i32, hotspot.1 as i32);
+        // KWin only accepts the latest wl_pointer.enter serial
+        // here (focusedSerial); self.serial drifts to button
+        // serials after clicks and would be ignored, sticking
+        // the previous shape (e.g. I-beam over the menu bar).
+        let serial = if self.last_enter_serial != 0 {
+            self.last_enter_serial
+        } else {
+            self.serial
+        };
+        pointer.set_cursor(serial, Some(surface), hotspot.0 as i32, hotspot.1 as i32);
         self.cursor_shape = Some(desired);
     }
 
@@ -10823,6 +10835,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
         match event {
             wl_pointer::Event::Enter { serial, surface_x, surface_y, .. } => {
                 state.serial = serial;
+                state.last_enter_serial = serial;
                 state.ui.on_move(surface_x, surface_y);
                 state.note_pointer_enter(pointer, qh, serial);
                 state.update_pointer_cursor(pointer, conn, qh, true);
@@ -11239,6 +11252,7 @@ fn main() {
         cursor_theme: None,
         cursor_surface: None,
         cursor_shape: None,
+        last_enter_serial: 0,
         cursor_shape_manager: None,
         cursor_devices: Vec::new(),
         dialog_rect: None,
