@@ -108,8 +108,8 @@ pub unsafe extern "system" fn hex_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: i
             }
             WM_LBUTTONDOWN => {
                 SetFocus(hwnd);
-                let x = (lp & 0xFFFF) as i32;
-                let y = ((lp >> 16) & 0xFFFF) as i32;
+                let x = (lp & 0xFFFF) as i16 as i32;
+                let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
                 let shift = key_down(VK_SHIFT);
                 let bpr = app.effective_bpr(app.hex_client_w);
                 // Folded-header marker click folds/unfolds the RAM
@@ -161,8 +161,8 @@ pub unsafe extern "system" fn hex_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: i
                 0
             }
             WM_LBUTTONDBLCLK => {
-                let x = (lp & 0xFFFF) as i32;
-                let y = ((lp >> 16) & 0xFFFF) as i32;
+                let x = (lp & 0xFFFF) as i16 as i32;
+                let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
                 let bpr = app.effective_bpr(app.hex_client_w);
                 let hit = app
                     .active_tab()
@@ -204,8 +204,8 @@ pub unsafe extern "system" fn hex_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: i
             }
             WM_MOUSEMOVE => {
                 if GetCapture() == hwnd && (wp & MK_LBUTTON) != 0 {
-                    let x = (lp & 0xFFFF) as i32;
-                    let y = ((lp >> 16) & 0xFFFF) as i32;
+                    let x = (lp & 0xFFFF) as i16 as i32;
+                    let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
                     let bpr = app.effective_bpr(app.hex_client_w);
                     let hit = app
                         .active_tab()
@@ -493,8 +493,8 @@ pub unsafe extern "system" fn inspector_wndproc(hwnd: HWND, msg: u32, wp: usize,
             }
             WM_LBUTTONDOWN => {
                 SetFocus(hwnd);
-                let x = (lp & 0xFFFF) as i32;
-                let y = ((lp >> 16) & 0xFFFF) as i32;
+                let x = (lp & 0xFFFF) as i16 as i32;
+                let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
                 let s = |v: i32| crate::dialogs::scale(v, app.dpi);
                 // close X in header
                 if x >= w_of(hwnd) - s(22) && y < s(24) {
@@ -544,8 +544,8 @@ pub unsafe extern "system" fn inspector_wndproc(hwnd: HWND, msg: u32, wp: usize,
                 0
             }
             WM_LBUTTONDBLCLK => {
-                let x = (lp & 0xFFFF) as i32;
-                let y = ((lp >> 16) & 0xFFFF) as i32;
+                let x = (lp & 0xFFFF) as i16 as i32;
+                let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
                 let mut rc = std::mem::zeroed::<RECT>();
                 GetClientRect(hwnd, &mut rc);
                 let lr = insp_list_rect(app, rc.right, rc.bottom);
@@ -869,13 +869,13 @@ pub unsafe extern "system" fn splitter_wndproc(hwnd: HWND, msg: u32, wp: usize, 
             }
             WM_LBUTTONDOWN => {
                 SetCapture(hwnd);
-                app.split_drag_x = (lp & 0xFFFF) as i32;
+                app.split_drag_x = (lp & 0xFFFF) as i16 as i32;
                 app.split_drag_w = app.inspector_w;
                 0
             }
             WM_MOUSEMOVE => {
                 if GetCapture() == hwnd && (wp & MK_LBUTTON) != 0 {
-                    let x = (lp & 0xFFFF) as i32;
+                    let x = (lp & 0xFFFF) as i16 as i32;
                     let dx = x - app.split_drag_x;
                     let scale_div = ((app.dpi.max(96)) as i32) / 96;
                     let dx_logical = if scale_div > 0 { dx / scale_div } else { dx };
@@ -913,7 +913,7 @@ pub unsafe extern "system" fn status_subclass_proc(hwnd: HWND, msg: u32, wp: usi
             let app_ptr = app_of(hwnd);
             if !app_ptr.is_null() {
                 let app = &mut *app_ptr;
-                let x = (lp & 0xFFFF) as i32;
+                let x = (lp & 0xFFFF) as i16 as i32;
                 // SB_GETRECT = 0x1006
                 for part in 0..5u32 {
                     let mut rc = std::mem::zeroed::<RECT>();
