@@ -1495,6 +1495,26 @@ impl App {
         }
     }
 
+    /// Active document changed (detected via Tab::id): drop
+    /// the previous tab's checksum snapshot and any in-flight
+    /// computation (its completion is generation-stale), then
+    /// respawn if the pane is showing its Checksum tab.
+    pub fn check_active_tab_changed(&mut self) {
+        let aid = self.tabs.get(self.active).map(|t| t.id).unwrap_or(0);
+        if aid != 0 && aid != self.last_checksum_tab {
+            self.last_checksum_tab = aid;
+            self.checksum_gen += 1;
+            self.checksum_results.clear();
+            self.checksum_scope.clear();
+            self.checksum_calculating = false;
+            let main = self.main_hwnd;
+            if self.show_results && self.results_tab == 0 {
+                self.spawn_checksums(main);
+            }
+            self.refresh_results_list();
+        }
+    }
+
     pub fn spawn_checksums(&mut self, main: HWND) {
         let Some(tab) = self.active_tab() else { return };
         if self.checksum_calculating {
@@ -1502,6 +1522,8 @@ impl App {
         }
         let (s, l, scope) = Self::ops_range(tab);
         let snapshot = tab.doc.clone();
+        self.checksum_gen += 1;
+        let gen = self.checksum_gen;
         self.checksum_scope = scope;
         self.checksum_results.clear();
         self.checksum_calculating = true;
@@ -1510,7 +1532,7 @@ impl App {
             let res = compute_all(&snapshot, s, l).unwrap_or_default();
             let boxed = Box::new(res);
             unsafe {
-                PostMessageW(main_addr as HWND, WM_CHECKSUMS_DONE, Box::into_raw(boxed) as usize, 0);
+                PostMessageW(main_addr as HWND, WM_CHECKSUMS_DONE, Box::into_raw(boxed) as usize, gen as isize);
             }
         });
     }
@@ -1535,11 +1557,19 @@ impl App {
         });
     }
 
-    pub fn on_checksums_done(&mut self, ptr: usize) {
-        self.checksum_calculating = false;
+    pub fn on_checksums_done(&mut self, ptr: usize, gen: usize) {
+        // Drop completions from a previous spawn (tab switched
+        // or refreshed since): their results are stale, and
+        // they must not clear the new computation's flag.
+        let stale = gen as u64 != self.checksum_gen;
         if ptr != 0 {
             let boxed: Box<Vec<(String, String)>> = unsafe { Box::from_raw(ptr as *mut _) };
-            self.checksum_results = *boxed;
+            if !stale {
+                self.checksum_results = *boxed;
+            }
+        }
+        if !stale {
+            self.checksum_calculating = false;
         }
     }
 

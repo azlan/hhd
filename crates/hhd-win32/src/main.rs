@@ -209,6 +209,10 @@ pub struct App {
     pub checksum_results: Vec<(String, String)>,
     pub checksum_scope: String,
     pub checksum_calculating: bool,
+    /// Generation of the latest checksum spawn; completions
+    /// from older generations are dropped (tab switched).
+    pub checksum_gen: u64,
+    pub last_checksum_tab: u64,
     pub stats_calculating: bool,
     pub stats_wanted: bool,
     pub stats_scope: String,
@@ -375,6 +379,8 @@ impl App {
             checksum_results: Vec::new(),
             checksum_scope: String::new(),
             checksum_calculating: false,
+            checksum_gen: 0,
+            last_checksum_tab: 0,
             stats_calculating: false,
             stats_wanted: false,
             stats_scope: String::new(),
@@ -834,6 +840,7 @@ impl App {
     }
 
     pub fn after_action(&mut self) {
+        self.check_active_tab_changed();
         self.invalidate_toolbar();
         self.refresh_tabs();
         self.update_status();
@@ -2284,6 +2291,7 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: isiz
         match msg {
             WM_ERASEBKGND => 1,
             WM_PAINT => {
+                app.check_active_tab_changed();
                 let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
                 let hdc = BeginPaint(hwnd, &mut ps);
                 let mut rc = std::mem::zeroed::<RECT>();
@@ -2398,7 +2406,7 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: isiz
                 0
             }
             WM_CHECKSUMS_DONE => {
-                app.on_checksums_done(wp);
+                app.on_checksums_done(wp, lp as usize);
                 let main_h = app.main_hwnd;
                 app.layout_all(main_h);
                 app.refresh_results_list();

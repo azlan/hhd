@@ -12,6 +12,10 @@ pub enum Column {
 }
 
 pub struct Tab {
+    /// Unique per-tab identity (stable across index shifts on
+    /// close): lets the app notice active-document changes
+    /// (checksum pane invalidation) on every activation path.
+    pub id: u64,
     pub doc: HexDocument,
     pub caret: Offset,
     pub anchor: Option<Offset>,
@@ -33,7 +37,10 @@ pub struct Tab {
 
 impl Tab {
     pub fn new(doc: HexDocument) -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
         Self {
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             doc,
             caret: 0,
             anchor: None,
