@@ -2306,7 +2306,15 @@ enum CursorShape {
     Arrow,
     Text,
     Pointer,
+    EwResize,
+    NsResize,
+    NwseResize,
+    NeswResize,
 }
+
+/// CSD window-frame grab width (px): wider than Mutter's SSD
+/// border so the invisible resize zone is findable by mouse.
+const CSD_EDGE_W: f64 = 10.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum ToolFocus {
@@ -3475,7 +3483,7 @@ impl App {
         if dbg {
             eprintln!("csd: press ({px:.0},{py:.0}) serial={} maximized={}", self.serial, self.toplevel_maximized);
         }
-        let edge_w = 6.0;
+        let edge_w = CSD_EDGE_W;
         if !self.toplevel_maximized {
             use xdg_toplevel::ResizeEdge as E;
             let (top, bottom, left, right) = (py < edge_w, py > h - edge_w, px < edge_w, px > w - edge_w);
@@ -4397,7 +4405,32 @@ impl App {
         let (x, y) = self.ui.pointer;
         let in_text = self.ui.text_rects.iter().any(|r| r.contains(x, y));
         let in_link = self.ui.click_rects.iter().any(|r| r.contains(x, y));
-        let desired = if in_text || (self.dialog.is_none() && self.editor_rect.contains(x, y)) {
+        // CSD frame edges win over widget cursors: show the resize
+        // cursor so the (invisible) grab zone is discoverable.
+        let edge_shape = if self.use_csd() && !self.toplevel_maximized {
+            let (ww, wh) = (self.size.0 as f64, self.size.1 as f64);
+            let ew = CSD_EDGE_W;
+            let l = x < ew;
+            let r = x >= ww - ew;
+            let t = y < ew;
+            let b = y >= wh - ew;
+            if (l && t) || (r && b) {
+                Some(CursorShape::NwseResize)
+            } else if (r && t) || (l && b) {
+                Some(CursorShape::NeswResize)
+            } else if l || r {
+                Some(CursorShape::EwResize)
+            } else if t || b {
+                Some(CursorShape::NsResize)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let desired = if let Some(s) = edge_shape {
+            s
+        } else if in_text || (self.dialog.is_none() && self.editor_rect.contains(x, y)) {
             CursorShape::Text
         } else if in_link {
             CursorShape::Pointer
@@ -4424,6 +4457,10 @@ impl App {
                     CursorShape::Arrow => CursorShapeEnum::Default,
                     CursorShape::Text => CursorShapeEnum::Text,
                     CursorShape::Pointer => CursorShapeEnum::Pointer,
+                    CursorShape::EwResize => CursorShapeEnum::EwResize,
+                    CursorShape::NsResize => CursorShapeEnum::NsResize,
+                    CursorShape::NwseResize => CursorShapeEnum::NwseResize,
+                    CursorShape::NeswResize => CursorShapeEnum::NeswResize,
                 };
                 d.device.set_shape(d.enter_serial, shape);
                 d.shape = Some(desired);
@@ -4462,6 +4499,10 @@ impl App {
             CursorShape::Arrow => "left_ptr",
             CursorShape::Text => "xterm",
             CursorShape::Pointer => "pointer",
+            CursorShape::EwResize => "ew-resize",
+            CursorShape::NsResize => "ns-resize",
+            CursorShape::NwseResize => "nwse-resize",
+            CursorShape::NeswResize => "nesw-resize",
         };
         let mut grabbed = theme.get_cursor(name).map(|c| {
             let img = &c[0];
