@@ -51,7 +51,8 @@ remaining frontends are `hhd-win32` (Windows) and `hhd-wayland` (Linux).
 Rules: frontend never parses formats or interprets bytes itself — it only
 renders `ByteInfo`/inspector rows and calls `HexDocument` ops. Background
 checksums/stats use `HexDocument: Clone` snapshots (shares base via Arc).
-Future disk/RAM editors = new `ByteSource` impls (platform cfg), core unchanged.
+Future RAM editor = new `ByteSource` impl (platform cfg), core unchanged;
+disk editor not planned (RAM behaviour probed — see HxD behaviour model).
 
 ## Build / test / run
 
@@ -138,6 +139,20 @@ Pinned deps (do not casually upgrade): `rfd` 0.15, `iced-x86` 1.21+,
   Ctrl+F4=close tab, Ctrl+Alt+D/C=inspector/checksums, F3/Shift+F3=find,
   F5=Refresh (reload from disk if unmodified), Esc=clear selection / blur
   text field back to editor, Ins=toggle insert, bookmarks Ctrl(+Shift)+0-9.
+- **RAM editor (HxD, probed live 2026-12-13, not yet implemented):**
+  Tools > Open main memory... (Shift+Ctrl+M) → process list dialog
+  (name + PID columns, "Hide unreadable memory regions" checked by
+  default) → tab titled `<Exe> (<PID>)`. Document offsets are process
+  **virtual addresses** over the full user VA space; unreadable ranges
+  fold into single header rows (`<start> - <end>`, [+] expand) when
+  hide is on. Edits buffer like a file doc (red + `* Modified *`);
+  Ctrl+S prompts "The data will be written directly without a backup
+  and changes cannot be undone. Save anyway?" (Yes/No), then writes
+  modified bytes through (undo cleared); closing a modified RAM tab
+  prompts "was changed. Save changes?". No auto-refresh: external
+  memory changes appear only after F5 (re-reads without marking
+  modified). Process death collapses the doc to one folded range
+  `0 - 7FFFFFFFFFFF`, inspector all Invalid. Disk editor: not planned.
 
 ## Settings persistence (per frontend)
 
@@ -332,7 +347,8 @@ and the Options dialog
 (Extras > Options, Ctrl+Alt+O: General/View/Format/Data-inspector/
 Export pages editing a draft Settings copy, persisted per frontend
 (hhd.jsonc)).
-Remaining known gap vs HxD: disk/RAM editors (out of scope).
+Remaining known gap vs HxD: disk editor (not planned); RAM editor
+studied in detail (see HxD behaviour model), not yet implemented.
 
 **Linux frontend (`hhd-wayland`, verified live 2026-12-11 on Fedora 45,
 KDE Wayland; brought to parity with `hhd-win32` 2026-12-12):**

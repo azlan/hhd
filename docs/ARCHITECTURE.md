@@ -96,11 +96,17 @@ piece list (small), hence unlimited undo; `begin_group`/`end_group` folds
 replace-all/paste into one step. Save writes via temp-file + rename
 (Windows: our handle is dropped before renaming over the target); a save
 re-bases the piece table on the saved file and clears undo. `ByteSource`
-is the seam for future platforms: disk editor
-(Windows `\\.\PhysicalDriveN`, Linux `/dev/sdX` + ioctl) and RAM editor
-(Windows `ReadProcessMemory`, Linux `/proc/<pid>/mem`) become new
-`ByteSource` implementations in a future `hhd-platform` crate with
-`cfg(windows)` / `cfg(target_os = "linux")` — core and frontend unchanged.
+is the seam for the RAM editor (probed live in HxD 2.5, not yet
+implemented; disk editor not planned): a `ProcessSource` built from
+the target's region map (Windows `VirtualQueryEx` +
+`ReadProcessMemory`/`WriteProcessMemory`; Linux `/proc/<pid>/maps` +
+`/proc/<pid>/mem`, the latter needing ptrace attach) with document
+offsets = virtual addresses, unreadable ranges as undefined/folded
+pieces, edits buffered in the piece table, and save = flush modified
+pieces to the process (after HxD's direct-write warning; undo
+cleared). Platform code lives behind `cfg(windows)`/`cfg(unix)` —
+core document/search/inspector unchanged; frontends add only the
+process-picker dialog and tab plumbing.
 
 ## 4. Testing
 
