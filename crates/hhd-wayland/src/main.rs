@@ -6335,6 +6335,7 @@ impl App {
         if let Some(hit) = ui.menu_bar(0.0, y, w, &menus) {
             self.menu_hits.push(hit.path);
         }
+        ui.block_open_menu(&menus, 26.0 + if self.use_csd() { 36.0 } else { 0.0 });
         y += 26.0;
         // toolbar
         let tb_h = 30.0;

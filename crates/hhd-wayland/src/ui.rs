@@ -501,6 +501,16 @@ impl<'a> Ui<'a> {
         if self.st.press_claimed && !self.st.claim_priority {
             return false;
         }
+        // Overlay rects registered before this widget draws (e.g. an
+        // open menu dropdown pre-blocked right after the menu bar)
+        // steal the press from widgets underneath the overlay.
+        if !self.st.claim_priority {
+            if let Some((px, py)) = self.st.press {
+                if self.st.block_rects.iter().any(|br| br.contains(px, py)) {
+                    return false;
+                }
+            }
+        }
         if let Some((px, py)) = self.st.press {
             if r.contains(px, py) {
                 self.st.press_claimed = true;
@@ -1126,6 +1136,67 @@ impl<'a> Ui<'a> {
         let hit = self.draw_menu_items(tx, bar_bottom, &menu.items, vec![menu.label.to_string()]);
         self.st.claim_priority = saved;
         hit
+    }
+
+    /// Register press-blocking rects for the open dropdown (and any
+    /// open submenu) BEFORE the toolbar/editor draw. The dropdown
+    /// itself is drawn later in the frame (on top), but without this
+    /// pre-registration a press on a menu item overlapping the
+    /// toolbar would be claimed by the toolbar button underneath
+    /// first (clicking Statistics fired Save As).
+    pub fn block_open_menu(&mut self, menus: &[MenuDef], bar_bottom: f64) {
+        let Some(open) = self.st.open_menu.clone() else { return };
+        let Some(menu) = menus.iter().find(|m| m.label == open) else { return };
+        let mut tx = 4.0;
+        for m in menus {
+            if m.label == open {
+                break;
+            }
+            tx += self.measure(m.label, FontKind::Sans, 13.0) + 16.0;
+        }
+        self.block_menu_level(tx, bar_bottom, &menu.items, vec![menu.label.to_string()]);
+    }
+
+    fn block_menu_level(&mut self, x: f64, y: f64, items: &[MenuItem], path: Vec<String>) {
+        fn item_width(ui: &Ui, item: &MenuItem) -> f64 {
+            match item {
+                MenuItem::Separator => 120.0,
+                MenuItem::Action { label, shortcut, .. } => {
+                    30.0 + ui.measure(label, FontKind::Sans, 13.0)
+                        + if shortcut.is_empty() { 0.0 } else { 12.0 + ui.measure(shortcut, FontKind::Sans, 13.0) }
+                }
+                MenuItem::Submenu { label, items } => {
+                    let _ = items;
+                    42.0 + ui.measure(label, FontKind::Sans, 13.0)
+                }
+            }
+        }
+        let width = items.iter().map(|i| item_width(self, i)).fold(140.0f64, f64::max);
+        let height: f64 = items
+            .iter()
+            .map(|i| if matches!(i, MenuItem::Separator) { 9.0 } else { ITEM_H })
+            .sum();
+        let pad = 4.0;
+        let rect = Rect::new(x, y - 1.0, width + 2.0 * pad, height + 1.0 + 2.0 * pad);
+        self.block_press(rect);
+        let ix = x + pad;
+        let iw = width;
+        let mut iy = y - 1.0 + pad;
+        for item in items {
+            match item {
+                MenuItem::Separator => iy += 9.0,
+                MenuItem::Action { .. } => iy += ITEM_H,
+                MenuItem::Submenu { label, items: sub } => {
+                    let id = format!("{}/{}", path.join("/"), label);
+                    if self.st.open_submenu.as_deref() == Some(id.as_str()) {
+                        let mut p = path.clone();
+                        p.push(label.clone());
+                        self.block_menu_level(ix + iw, iy - 3.0, sub, p);
+                    }
+                    iy += ITEM_H;
+                }
+            }
+        }
     }
 
     fn draw_menu_items(
