@@ -6081,6 +6081,9 @@ impl App {
                             }
                         }
                         1 => {
+                            if std::env::var_os("HHD_DEBUG_CSD").is_some() {
+                                eprintln!("csd: max toggle clicked, flag={}", self.toplevel_maximized);
+                            }
                             if let Some(tl) = &self.toplevel {
                                 if self.toplevel_maximized {
                                     tl.unset_maximized();
@@ -9584,20 +9587,41 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
                 }
             }
             xdg_toplevel::Event::Configure { width, height, states } => {
+                // States arrive as raw protocol enum bytes;
+                // maximized = 1 (xdg-shell.xml).
+                let maximized = states.iter().any(|s| *s == 1);
+                if std::env::var_os("HHD_DEBUG_CSD").is_some() {
+                    eprintln!("csd: configure maximized={maximized} size={width}x{height}");
+                }
+                let prev_maximized = state.toplevel_maximized;
+                let prev_w = state.size.0;
                 if width > 0 && height > 0 {
                     state.size = (width as u32, height as u32);
                     state.dirty = true;
+                }
+                // Un-maximize transition: Mutter drops the state but
+                // may send no smaller size (xdg-shell v1 has no
+                // client resize request), leaving the window
+                // full-size. Resize ourselves to the saved normal
+                // size by shrinking the buffer/geometry.
+                if prev_maximized && !maximized && (width == 0 || state.size.0 >= prev_w) {
+                    let nw = state.settings.window_w.max(200);
+                    let nh = state.settings.window_h.max(200);
+                    if (nw, nh) != state.size {
+                        state.size = (nw, nh);
+                        if let Some(xs) = &state.xdg_surface {
+                            xs.set_window_geometry(0, 0, nw as i32, nh as i32);
+                        }
+                        state.dirty = true;
+                    }
                 }
                 // Persist size + maximized state for restart
                 // restore (Wayland has no client-set position).
                 // The maximized size is NOT stored as the normal
                 // size, mirroring Win32's separate normal rect.
-                // states arrive as raw enum bytes; maximized = 1
-                // (xdg-shell.xml <entry name="maximized" value="1"/>).
-                let maximized = states.iter().any(|s| *s == 1);
                 state.toplevel_maximized = maximized;
                 state.settings.window_maximized = maximized;
-                if !maximized && width > 0 && height > 0 {
+                if !maximized && width > 0 && height > 0 && (width as u32) == state.size.0 {
                     state.settings.window_w = width as u32;
                     state.settings.window_h = height as u32;
                 }

@@ -222,6 +222,54 @@ Pinned deps (do not casually upgrade): `rfd` 0.15, `iced-x86` 1.21+,
   XWayland coordinate scaling makes clicks unreliable, so prefer
   native Wayland + wdotool and keep xdotool to X11-backend tests.
   Assert on saved file bytes + wl-paste output, as on Windows.
+- **GNOME VM control (Fedora 41 guest, verified 2026-12-13):**
+  a Fedora VMware Workstation guest on this host (NAT; rediscover its
+  IP with `vmrun getGuestIPAddress`), dedicated guest user account,
+  key SSH from host (sshd+firewall on; passwordless sudo scoped to
+  dnf/systemctl/firewall-cmd only — anything else needs the user at
+  the guest console). Guest login shell is **fish**: ssh one-liners
+  must be fish-compatible or ship a bash script file via scp and run
+  `bash script.sh` (inline bash loops fail). Put ALL scratch
+  (scripts/screenshots/logs) in guest `~/tmp`, never home root.
+  Launch the app from ssh with the graphical-session env
+  (`WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/user/1000
+  DISPLAY=:0 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus`,
+  setsid + redirect to `~/tmp/hhd.log`); screenshots with
+  `gnome-screenshot -f ~/tmp/shot-*.png` (reliable; the pointer is
+  NOT captured — the static white pill at the top-left of captures
+  is a top-bar artifact, not the cursor). Input: **wdotool** (RPM
+  0.5.3, libei RemoteDesktop portal; first run needs the user to
+  click Allow in the guest, token cached after) for clicks/keys —
+  absolute `mousemove` takes *logical* compositor coords (this VM:
+  scale 1, logical == screenshot pixels) and
+  `getmouselocation` readback verifies landing spots exactly;
+  **ydotool** (per-user `ydotoold`, needs uinput ACL/group plus
+  `DISPLAY=:0` in the daemon env or its absolute device size is
+  wrong) for typing/keys (evdev codes: Up103 Down108 Home102
+  End107 Return28 Delete111 Ctrl29 A30 — one `type` call per field,
+  no portal reconnects). Wrap every wdotool call in `timeout 20`
+  and `pkill -x wdotool` between phases: repeated invocations can
+  stall on portal reconnects and leave zombie wdotool processes
+  that wedge later calls; keep chains short (one action +
+  screenshot per ssh round trip). Window ops (`search`/
+  `getwindowgeometry`/`getmouselocation`) need wdotool's GNOME
+  Shell extension (not in the RPM): clone
+  github.com/cushycush/wdotool, copy
+  `packaging/gnome-extension/wdotool@wdotool.github.io` to
+  `~/.local/share/gnome-shell/extensions/`, log out/in (Wayland
+  shell restart), `gnome-extensions enable
+  wdotool@wdotool.github.io`, and export
+  `XDG_CURRENT_DESKTOP=GNOME` in ssh sessions; then compute click
+  targets from the extension's exact logical geometry (or a
+  PIL-measured dialog-panel bbox on the host) instead of eyeballing
+  scaled screenshots. Pitfalls: synthetic moves landing at (0,0)
+  trigger Activities overview (Esc twice exits, Super toggles);
+  ydotool absolute moves are wrong if its daemon was started
+  without DISPLAY; the app draws its own CSD titlebar on GNOME
+  (no server decorations — drag/maximize buttons work, Super+Up
+  also maximizes). If mouse calibration stalls, cooperative clicks
+  by the user at the VM console + keyboard driving by the agent
+  (arrows/type/Enter in dialogs) is the proven fallback.
 - The user works on this machine concurrently; foreground can be stolen
   mid-test. Verify with ctypes AttachThreadInput + `GetForegroundWindow`
   before each step and retry; expect occasional flakes, re-run before
