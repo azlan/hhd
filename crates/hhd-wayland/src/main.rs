@@ -2352,6 +2352,10 @@ struct App {
     cursor_shape_manager: Option<WpCursorShapeManagerV1>,
     cursor_devices: Vec<CursorDevice>,
     dialog_rect: Option<Rect>,
+    // CSD fallback (compositor without server decorations, e.g.
+    // GNOME/Mutter): own titlebar geometry + maximized state.
+    titlebar_rect: Rect,
+    toplevel_maximized: bool,
     pending_clipboard: Option<Action>,
     qh_stored: Option<QueueHandle<App>>,
     conn_stored: Option<Connection>,
@@ -3403,6 +3407,65 @@ impl App {
         self.settings.checksum_crc_refin = gs.custom_crc.refin;
         self.settings.checksum_crc_refout = gs.custom_crc.refout;
         self.settings.checksum_crc_xorout = gs.custom_crc.xorout;
+    }
+
+    /// Client-side decorations are needed when the compositor
+    /// offers no server-side ones (GNOME/Mutter has no
+    /// zxdg_decoration_manager at all; KDE/KWin does).
+    fn use_csd(&self) -> bool {
+        self.decoration_manager.is_none()
+    }
+
+    /// CSD titlebar/edge press handling: interactive move on
+    /// titlebar press, maximize toggle on double-click, edge
+    /// resize on frame-border presses. Returns true when handled.
+    fn csd_press(&mut self, px: f64, py: f64, w: f64, h: f64) -> bool {
+        if !self.use_csd() {
+            return false;
+        }
+        let edge_w = 6.0;
+        if !self.toplevel_maximized {
+            use xdg_toplevel::ResizeEdge as E;
+            let (top, bottom, left, right) = (py < edge_w, py > h - edge_w, px < edge_w, px > w - edge_w);
+            let edge = match (top, bottom, left, right) {
+                (true, _, true, _) => E::TopLeft,
+                (true, _, _, true) => E::TopRight,
+                (_, true, true, _) => E::BottomLeft,
+                (_, true, _, true) => E::BottomRight,
+                (true, _, _, _) => E::Top,
+                (_, true, _, _) => E::Bottom,
+                (_, _, true, _) => E::Left,
+                (_, _, _, true) => E::Right,
+                _ => E::None,
+            };
+            if edge != E::None {
+                if let (Some(tl), Some(seat)) = (&self.toplevel, &self.seat) {
+                    tl.resize(seat, self.serial, edge);
+                }
+                return true;
+            }
+        }
+        if self.titlebar_rect.contains(px, py) {
+            let is_double = self.last_click.is_some_and(|(t, (lx, ly))| {
+                t.elapsed() < Duration::from_millis(400)
+                    && (px - lx).abs() < 8.0
+                    && (py - ly).abs() < 8.0
+            });
+            self.last_click = Some((Instant::now(), (px, py)));
+            if is_double {
+                if let Some(tl) = &self.toplevel {
+                    if self.toplevel_maximized {
+                        tl.unset_maximized();
+                    } else {
+                        tl.set_maximized();
+                    }
+                }
+            } else if let (Some(tl), Some(seat)) = (&self.toplevel, &self.seat) {
+                tl._move(seat, self.serial);
+            }
+            return true;
+        }
+        false
     }
 
     /// Reopen the Generate dialog from session state (after a
@@ -5991,6 +6054,80 @@ impl App {
         ui.fill(win, ui.st.palette.window);
 
         let mut y = 0.0;
+        // CSD titlebar (only when the compositor provides no
+        // server-side decorations, e.g. GNOME/Mutter): drag area,
+        // double-click maximize, min/max/close buttons.
+        if self.use_csd() {
+            const BAR_H: f64 = 36.0;
+            self.titlebar_rect = Rect::new(0.0, 0.0, w, BAR_H);
+            ui.fill(self.titlebar_rect, ui.st.palette.button);
+            ui.hline(0.0, w, BAR_H - 0.5, ui.st.palette.border);
+            let title = format!("{} \u{2014} HHD Hex Editor", self.editor().title());
+            ui.text(10.0, ui.line_top(self.titlebar_rect, 13.0), &title, FontKind::Sans, 13.0, ui.st.palette.text);
+            let bw = 46.0;
+            let btns = [
+                ("csd_min", w - bw * 3.0),
+                ("csd_max", w - bw * 2.0),
+                ("csd_close", w - bw),
+            ];
+            for (i, (id, bx)) in btns.iter().enumerate() {
+                let r = Rect::new(*bx, 0.0, bw, BAR_H);
+                let hovered = ui.hovered(r);
+                if ui.pressed(id, r) {
+                    match i {
+                        0 => {
+                            if let Some(tl) = &self.toplevel {
+                                tl.set_minimized();
+                            }
+                        }
+                        1 => {
+                            if let Some(tl) = &self.toplevel {
+                                if self.toplevel_maximized {
+                                    tl.unset_maximized();
+                                } else {
+                                    tl.set_maximized();
+                                }
+                            }
+                        }
+                        _ => self.request_quit(),
+                    }
+                }
+                if hovered {
+                    let bg = if i == 2 { (0.85, 0.25, 0.25) } else { ui.st.palette.button_hover };
+                    ui.fill(r, bg);
+                }
+                let cx = r.x + r.w / 2.0;
+                let cy = r.y + r.h / 2.0;
+                let fg = if hovered && i == 2 { (1.0, 1.0, 1.0) } else { ui.st.palette.text };
+                ui.ctx.set_source_rgb(fg.0, fg.1, fg.2);
+                ui.ctx.set_line_width(1.4);
+                match i {
+                    0 => {
+                        ui.ctx.move_to(cx - 6.0, cy);
+                        ui.ctx.line_to(cx + 6.0, cy);
+                    }
+                    1 => {
+                        if self.toplevel_maximized {
+                            ui.ctx.rectangle(cx - 6.0, cy - 4.0, 10.0, 9.0);
+                            ui.ctx.move_to(cx - 4.0, cy - 4.0);
+                            ui.ctx.line_to(cx - 4.0, cy - 7.0);
+                            ui.ctx.line_to(cx + 6.0, cy - 7.0);
+                            ui.ctx.line_to(cx + 6.0, cy + 3.0);
+                        } else {
+                            ui.ctx.rectangle(cx - 6.0, cy - 6.0, 12.0, 12.0);
+                        }
+                    }
+                    _ => {
+                        ui.ctx.move_to(cx - 5.0, cy - 5.0);
+                        ui.ctx.line_to(cx + 5.0, cy + 5.0);
+                        ui.ctx.move_to(cx + 5.0, cy - 5.0);
+                        ui.ctx.line_to(cx - 5.0, cy + 5.0);
+                    }
+                }
+                let _ = ui.ctx.stroke();
+            }
+            y += BAR_H;
+        }
         if let Some(hit) = ui.menu_bar(0.0, y, w, &menus) {
             self.menu_hits.push(hit.path);
         }
@@ -6312,7 +6449,7 @@ impl App {
         ui.text(sx + 4.0, st_y, &st, FontKind::Sans, 13.0, ui.st.palette.text_dim);
 
         // open menu dropdown above everything except dialogs
-        if let Some(hit) = ui.menu_dropdown(&menus, 26.0) {
+        if let Some(hit) = ui.menu_dropdown(&menus, 26.0 + if self.use_csd() { 36.0 } else { 0.0 }) {
             self.menu_hits.push(hit.path);
         }
 
@@ -6343,6 +6480,9 @@ impl App {
                     self.ctx_menu = None;
                     self.dirty = true;
                 } else if self.dialog.is_none() && !ui.st.blocked(px, py) {
+                  if self.csd_press(px, py, w, h) {
+                      self.dirty = true;
+                  } else {
                     // In compare mode the clicked pane's tab becomes
                     // active; its metrics (from the pane draw) pick.
                     let pane_tab = if let Some((ra, rb)) = self.compare_panes {
@@ -6406,6 +6546,7 @@ impl App {
                         }
                         }
                     }
+                  }
                 }
             }
         }
@@ -8605,10 +8746,17 @@ impl App {
                 }
                 if changed {
                     if let Some(s) = *sel {
+                        let mut sc = *scroll;
                         if s < first {
-                            *scroll = s as f64;
+                            sc = s as f64;
                         } else if s >= first + vis {
-                            *scroll = (s + 1 - vis) as f64;
+                            sc = (s + 1 - vis) as f64;
+                        }
+                        if sc != *scroll {
+                            *scroll = sc;
+                            // Repaint next frame with the new scroll
+                            // (no periodic redraw while dialog open).
+                            self.dirty = true;
                         }
                     }
                 }
@@ -9447,6 +9595,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
                 // states arrive as raw enum bytes; maximized = 1
                 // (xdg-shell.xml <entry name="maximized" value="1"/>).
                 let maximized = states.iter().any(|s| *s == 1);
+                state.toplevel_maximized = maximized;
                 state.settings.window_maximized = maximized;
                 if !maximized && width > 0 && height > 0 {
                     state.settings.window_w = width as u32;
@@ -9877,6 +10026,7 @@ fn main() {
     let init_insp_w = settings.inspector_w as f64;
     let init_show_results = settings.show_results;
     let init_results_h = settings.results_h as f64;
+    let init_maximized = settings.window_maximized;
     let init_generate = GenerateState {
         algo_sel: if settings.checksum_algo >= 0 {
             Some(settings.checksum_algo as usize)
@@ -9985,6 +10135,8 @@ fn main() {
         cursor_shape_manager: None,
         cursor_devices: Vec::new(),
         dialog_rect: None,
+        titlebar_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+        toplevel_maximized: init_maximized,
         pending_clipboard: None,
         qh_stored: None,
         conn_stored: None,

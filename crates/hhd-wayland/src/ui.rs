@@ -1231,7 +1231,7 @@ impl<'a> Ui<'a> {
                         let sw = self.measure(shortcut, FontKind::Sans, 13.0);
                         self.text(ix + iw - sw - 10.0, self.line_top(Rect::new(ix, iy, iw, ITEM_H), 13.0), shortcut, FontKind::Sans, 13.0, fg);
                     }
-                    if *enabled {
+                    if *enabled && !self.st.press_claimed {
                         if let Some((px, py)) = self.st.press {
                             if r.contains(px, py) {
                                 self.st.press_claimed = true;
