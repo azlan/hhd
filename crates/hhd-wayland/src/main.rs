@@ -3925,10 +3925,10 @@ impl App {
     ) {
         let (x, y) = self.ui.pointer;
         let in_text = self.ui.text_rects.iter().any(|r| r.contains(x, y));
-        let in_click = self.ui.click_rects.iter().any(|r| r.contains(x, y));
+        let in_link = self.ui.click_rects.iter().any(|r| r.contains(x, y));
         let desired = if in_text || (self.dialog.is_none() && self.editor_rect.contains(x, y)) {
             CursorShape::Text
-        } else if in_click {
+        } else if in_link {
             CursorShape::Pointer
         } else {
             CursorShape::Arrow
@@ -5126,7 +5126,6 @@ impl App {
                     if ui.hovered(r) {
                         ctx.highlight = Some(idx);
                     }
-                    if *enabled { ui.st.click_rects.push(r); }
                     if ctx.highlight == Some(idx) && *enabled {
                         ui.fill_rrect(Rect::new(r.x, r.y + 1.0, r.w, r.h - 2.0), 4.0, ui.st.palette.sel_bg);
                     }
@@ -5670,7 +5669,7 @@ impl App {
             if ui.button(&format!("tabx_{i}"), xr, "×", true) {
                 self.actions.push(Action::CloseTab(i));
             }
-            if ui.clickable(&format!("tab_{i}"), r) {
+            if ui.pressed(&format!("tab_{i}"), r) {
                 self.actions.push(Action::SwitchTab(i));
             }
             tx += tw + 3.0;
@@ -6346,7 +6345,7 @@ impl App {
                 ui.fill_rrect(r, 6.0, ui.st.palette.button);
             }
             ui.text(r.x + 8.0, ui.line_top(r, 13.0), label, FontKind::Sans, 13.0, if self.search_dock_tab == i { ui.st.palette.text } else { ui.st.palette.text_dim });
-            if ui.clickable(&format!("dock_tab_{i}"), r) {
+            if ui.pressed(&format!("dock_tab_{i}"), r) {
                 self.search_dock_tab = i;
                 if i == 0 && self.checksum_results.is_empty() && self.checksum_rx.is_none() {
                     self.spawn_checksums();
@@ -6621,6 +6620,7 @@ impl App {
             if let Some(off) = row.goto_offset {
                 let gr = Rect::new(rr.x + label_w - 56.0, ry + 2.0, 52.0, row_h - 4.0);
                 ui.text(gr.x + 2.0, ry + 3.0, "go to:", FontKind::Sans, 12.0, ui.st.palette.accent);
+                ui.link(gr);
                 if ui.clickable(&format!("insp_goto_{i}"), gr) {
                     self.actions.push(Action::GotoOffset(off));
                 }
@@ -7215,7 +7215,7 @@ impl App {
                         ui.fill_rrect(r, 6.0, ui.st.palette.button_hover);
                     }
                     ui.text(r.x + 10.0, ui.line_top(r, 13.0), t, FontKind::Sans, 13.0, if *page == i { ui.st.palette.text } else { ui.st.palette.text_dim });
-                    if ui.clickable(&format!("opt_tab_{i}"), r) {
+                    if ui.pressed(&format!("opt_tab_{i}"), r) {
                         *page = i;
                         *scroll = 0.0;
                     }
@@ -8179,7 +8179,7 @@ impl App {
                 ui.fill_rrect(r, 6.0, ui.st.palette.button_hover);
             }
             ui.text(r.x + 12.0, ui.line_top(r, 13.0), t, FontKind::Sans, 13.0, if active { ui.st.palette.text } else { ui.st.palette.text_dim });
-            if ui.clickable(&format!("findtab_{i}"), r) {
+            if ui.pressed(&format!("findtab_{i}"), r) {
                 state.tab = match i { 0 => FindTab::Text, 1 => FindTab::Hex, 2 => FindTab::Integer, _ => FindTab::Float };
             }
             tx += tw + 2.0;

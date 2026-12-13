@@ -155,7 +155,7 @@ pub struct UiState {
     pub block_rects: Vec<Rect>,
     /// Text-field rects drawn this frame (pointer cursor shape).
     pub text_rects: Vec<Rect>,
-    /// Clickable widget rects drawn this frame (hand cursor).
+    /// Link rects drawn this frame (hand cursor).
     pub click_rects: Vec<Rect>,
     pub scroll_regions: Vec<(String, Rect)>,
     pub palette: Palette,
@@ -522,12 +522,29 @@ impl<'a> Ui<'a> {
     /// Invisible clickable area; returns true on click (release).
     pub fn clickable(&mut self, id: &str, r: Rect) -> bool {
         self.claim_press(id, r);
-        self.st.click_rects.push(r);
         if self.released_inside(id, r) {
             self.st.active = None;
             return true;
         }
         false
+    }
+
+    /// Press-activated hit area (tab headers): fires on
+    /// mouse-down, like QTabBar, instead of on release —
+    /// release-activation feels laggy for tab switching.
+    pub fn pressed(&mut self, id: &str, r: Rect) -> bool {
+        let hit = self.claim_press(id, r);
+        if hit {
+            self.st.active = None;
+        }
+        hit
+    }
+
+    /// Register `r` as a hyperlink (hand cursor). Buttons,
+    /// tabs and other clickables deliberately keep the arrow,
+    /// like Qt/Breeze — the hand is for links only.
+    pub fn link(&mut self, r: Rect) {
+        self.st.click_rects.push(r);
     }
 
     /// Register `r` as blocking editor clicks beneath (checked
@@ -560,8 +577,7 @@ impl<'a> Ui<'a> {
         let claimed = enabled && self.claim_press(id, r);
         let _ = claimed;
         if enabled {
-            self.st.click_rects.push(r);
-        }
+            }
         // Close glyphs (tab ×, dialog ×) are ghost buttons in
         // Breeze: no face, rounded hover wash only.
         let is_close = label == "×";
@@ -624,7 +640,6 @@ impl<'a> Ui<'a> {
     pub fn segmented_button(&mut self, id: &str, r: Rect, label: &str, active: bool) -> bool {
         let claimed = self.claim_press(id, r);
         let _ = claimed;
-        self.st.click_rects.push(r);
         let hovered = self.hovered(r);
         let pressed = self.st.active.as_deref() == Some(id);
         let fg = if active {
@@ -652,7 +667,6 @@ impl<'a> Ui<'a> {
         // release-inside in a later frame, like buttons. Gating
         // on this frame's claim broke slow (human) clicks.
         self.claim_press(id, r);
-        self.st.click_rects.push(r);
         // Breeze checkbox: rounded box, accent-filled with a
         // white tick when checked; accent border on hover.
         let box_r = Rect::new(r.x + 1.0, r.y + (r.h - 16.0) / 2.0, 16.0, 16.0);
@@ -683,7 +697,6 @@ impl<'a> Ui<'a> {
     pub fn radio(&mut self, id: &str, r: Rect, label: &str, selected: bool) -> bool {
         // Fire on release-inside (see checkbox note).
         self.claim_press(id, r);
-        self.st.click_rects.push(r);
         let c = (r.x + 8.0, r.y + r.h / 2.0);
         let surf = self.st.palette.field_bg;
         self.ctx.set_source_rgb(surf.0, surf.1, surf.2);
@@ -986,7 +999,6 @@ impl<'a> Ui<'a> {
     /// selection is reported by `combo_overlay` as (id, index).
     pub fn combo(&mut self, id: &str, r: Rect, current: &str, options: &[String]) {
         let _ = self.claim_press(id, r);
-        self.st.click_rects.push(r);
         let hovered = self.hovered(r);
         let is_open = self.st.open_combo.as_deref() == Some(id);
         self.fill_rrect(r, 4.0, if hovered || is_open { self.st.palette.button_hover } else { self.st.palette.button });
@@ -1037,7 +1049,6 @@ impl<'a> Ui<'a> {
         let mut chosen = None;
         for (i, opt) in options.iter().enumerate() {
             let ir = Rect::new(list.x + 3.0, list.y + 3.0 + i as f64 * item_h, list.w - 6.0, item_h - 2.0);
-            self.st.click_rects.push(ir);
             let hov = self.hovered(ir);
             if hov {
                 self.fill_rrect(ir, 4.0, self.st.palette.sel_bg);
@@ -1073,8 +1084,7 @@ impl<'a> Ui<'a> {
             let tw = self.measure(menu.label, FontKind::Sans, 13.0) + 16.0;
             let r = Rect::new(cx, y, tw, bar_h);
             let is_open = open_title.as_deref() == Some(menu.label);
-            self.st.click_rects.push(r);
-            let pill = Rect::new(r.x + 2.0, y + 3.0, tw - 4.0, bar_h - 6.0);
+                let pill = Rect::new(r.x + 2.0, y + 3.0, tw - 4.0, bar_h - 6.0);
             if is_open {
                 self.fill_rrect(pill, 5.0, self.st.palette.button_down);
             } else if self.hovered(r) {
@@ -1169,8 +1179,7 @@ impl<'a> Ui<'a> {
                 }
                 MenuItem::Action { label, shortcut, enabled, check } => {
                     let r = Rect::new(ix, iy, iw, ITEM_H);
-                    self.st.click_rects.push(r);
-                    let hov = *enabled && self.hovered(r);
+                                let hov = *enabled && self.hovered(r);
                     if hov {
                         self.fill_rrect(Rect::new(r.x, r.y + 1.0, r.w, r.h - 2.0), 4.0, self.st.palette.sel_bg);
                     }
@@ -1207,8 +1216,7 @@ impl<'a> Ui<'a> {
                 MenuItem::Submenu { label, items: sub } => {
                     let r = Rect::new(ix, iy, iw, ITEM_H);
                     let id = format!("{}/{}", path.join("/"), label);
-                    self.st.click_rects.push(r);
-                    let hov = self.hovered(r);
+                                let hov = self.hovered(r);
                     if hov && self.st.open_submenu.as_deref() != Some(id.as_str()) {
                         self.st.open_submenu = Some(id.clone());
                     }
