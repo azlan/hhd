@@ -138,10 +138,10 @@ pub fn pos_to_offset(
     Some(((slot / 2) as u64, (slot % 2) as u8, column))
 }
 
-/// Click test for a folded-range header's fold/unfold marker
-/// ([+] collapsed / [-] expanded, drawn at the hex column start):
-/// returns the undefined run's start when (x, y) is on the marker
-/// of a RAM header row.
+/// Click test for a folded-range header's fold button (boxed
+/// +/- in the 2-char gap before the hex column, HxD-style):
+/// returns the undefined run's start when (x, y) is on the
+/// button of a RAM header row.
 pub fn header_toggle_at(app: &App, tab: &Tab, x: i32, y: i32, bpr: usize) -> Option<u64> {
     let row_h = app.row_h.max(1);
     if y < row_h {
@@ -153,7 +153,7 @@ pub fn header_toggle_at(app: &App, tab: &Tab, x: i32, y: i32, bpr: usize) -> Opt
     }
     let g = geom(app, bpr);
     let cw = app.char_w.max(1);
-    if x >= g.hex_x && x < g.hex_x + 3 * cw {
+    if x >= g.hex_x - 2 * cw && x < g.hex_x {
         Some(tab.va_row_start(bpr, row))
     } else {
         None
@@ -436,10 +436,12 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
                 }
                 text_out(hdc, g.offset_x, y + 2, &off_text, col_offset, f_offset);
             }
-            // Folded header row (RAM): one "[-] <start> - <end>" row
-            // per unreadable range instead of byte cells. The
-            // marker is the click target that folds/unfolds it;
-            // data rows of an expanded gap paint normally ("--").
+            // Folded header row (RAM): one "<start> - <end>" row per
+            // unreadable range instead of byte cells, with HxD's
+            // fold button (boxed +/-) in the gap before the hex
+            // column. The button is the click target that
+            // folds/unfolds; data rows of an expanded gap paint
+            // normally ("--").
             if tab.is_header_row(bpr, tab.scroll_row + r) {
                 let (gs, gl) = tab.doc.undefined_range_at(row_off).unwrap_or((row_off, 0));
                 let gap_end = gs + gl;
@@ -457,10 +459,27 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
                         OffsetBase::Octal => format!("{v:0digits$o}"),
                     }
                 };
-                let marker = if tab.gap_expanded(gs) { "[-]" } else { "[+]" };
+                // Fold button in the 2-char gap before the hex
+                // column (HxD-style boxed +/-).
+                let bx = g.hex_x - 2 * cw;
+                let pen = CreatePen(PS_SOLID, 1, col_offset);
+                let old = SelectObject(hdc, pen as HGDIOBJ);
+                let brush = GetStockObject(NULL_BRUSH);
+                let oldb = SelectObject(hdc, brush);
+                Rectangle(hdc, bx, y + 3, bx + cw, y + row_h - 3);
+                SelectObject(hdc, oldb);
+                SelectObject(hdc, old);
+                DeleteObject(pen as HGDIOBJ);
+                text_out(
+                    hdc,
+                    bx,
+                    y + 2,
+                    if tab.gap_expanded(gs) { "-" } else { "+" },
+                    col_offset,
+                    f_offset,
+                );
                 let label = format!(
-                    "{} {} - {}",
-                    marker,
+                    "{} - {}",
                     fmt_off(row_off),
                     fmt_off(gap_end.saturating_sub(1))
                 );

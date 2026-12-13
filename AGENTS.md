@@ -155,8 +155,9 @@ Pinned deps (do not casually upgrade): `rfd` 0.15, `iced-x86` 1.21+,
   memory changes appear only after F5 (re-reads without marking
   modified). Process death collapses the doc to one folded range
   `0 - 7FFFFFFFFFFF`, inspector all Invalid. Our folding: header
-  rows show a `[-]`/`[+]` marker (click or Enter with caret in the
-  range) that expands the raw `--` rows / re-folds. Deliberate
+  rows carry HxD's fold button (boxed +/- in the gap before the
+  hex column; click it, or Enter with caret in the range) that
+  expands the raw `--` rows / re-folds. Deliberate
   divergence: Save As on RAM docs is refused with an info dialog
   (HxD's creates an empty file then fails with System Error 87,
   live-probed 2026-12-13). Disk editor: not planned.

@@ -1175,8 +1175,9 @@ impl Editor {
         true
     }
 
-    /// Click test for a folded header's [+]/[-] marker (drawn at
-    /// the hex column start): run start when hit.
+    /// Click test for a folded header's fold button (boxed +/-
+    /// in the 2-char gap before the hex column, HxD-style):
+    /// run start when hit.
     fn header_toggle_at(&self, x: f64, y: f64) -> Option<u64> {
         let m = &self.metrics;
         if y < m.oy + m.header_h {
@@ -1191,7 +1192,7 @@ impl Editor {
             return None;
         }
         let x0 = self.byte_hex_x(0);
-        if x >= x0 && x < x0 + 3.0 * m.cw {
+        if x >= x0 - 2.0 * m.cw && x < x0 {
             Some(self.va_row_start(row))
         } else {
             None
@@ -1632,19 +1633,37 @@ impl Editor {
                     let _ = ctx.fill();
                 }
             }
-            // Folded header row (RAM): one "[-] <start> - <end>" row
-            // per unreadable range instead of byte cells; the
-            // marker is the fold/unfold click target. Data rows of
+            // Folded header row (RAM): one "<start> - <end>" row per
+            // unreadable range instead of byte cells, with HxD's
+            // fold button (boxed +/-, in the gap before the hex
+            // column) as the fold/unfold click target. Data rows of
             // an expanded gap paint normally ("--").
             if self.is_header_row(row_idx) {
                 let (gs, gl) = self
                     .doc
                     .undefined_range_at(row_start)
                     .unwrap_or((row_start, 0));
-                let marker = if self.gap_expanded(gs) { "[-]" } else { "[+]" };
+                // Fold button in the 2-char gap before the hex column.
+                let bx = self.byte_hex_x(0) - 2.0 * cw;
+                ctx.set_source_rgb(cols.0, cols.1, cols.2);
+                ctx.set_line_width(1.0);
+                ctx.rectangle(bx, y_top + 3.0, cw, row_h - 6.0);
+                let _ = ctx.stroke();
+                draw_str(
+                    ctx,
+                    bx,
+                    baseline,
+                    if self.gap_expanded(gs) { "-" } else { "+" },
+                    cols,
+                    opts.font_size,
+                    family,
+                    opts.font_face.as_ref(),
+                    opts.fmt.offset_bold,
+                    opts.fmt.offset_italic,
+                    opts.fmt.offset_underline,
+                );
                 let label = format!(
-                    "{} {} - {}",
-                    marker,
+                    "{} - {}",
                     fmt_offset_case(row_start, opts.offset_base, opts.hex_upper),
                     fmt_offset_case((gs + gl).saturating_sub(1), opts.offset_base, opts.hex_upper)
                 );
