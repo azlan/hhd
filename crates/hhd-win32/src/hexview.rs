@@ -25,6 +25,17 @@ pub const COL_UNDEFINED: u32 = rgb(140, 140, 140);
 pub const COL_HL: u32 = rgb(30, 100, 200);
 pub const COL_GHOST: u32 = rgb(150, 150, 150);
 pub const COL_BOOKMARK: u32 = rgb(200, 120, 0);
+// Data-comparison diff highlighting (better than HxD's same-colour
+// bold bytes): amber fill for every differing byte, deep-red fill +
+// frame for the current jump target, red tick in the gutter per
+// diff row. Amber/red read clearly on both light and dark themes
+// and stay distinct from selection blue and modified-byte red text.
+pub const COL_DIFF_BG: u32 = rgb(255, 176, 0);
+pub const COL_DIFF_FG: u32 = rgb(43, 24, 0);
+pub const COL_DIFF_CUR_BG: u32 = rgb(198, 40, 40);
+pub const COL_DIFF_CUR_FG: u32 = rgb(255, 255, 255);
+pub const COL_DIFF_FRAME: u32 = rgb(120, 8, 0);
+pub const COL_DIFF_TICK: u32 = rgb(198, 40, 40);
 
 pub const fn rgb(r: u32, g: u32, b: u32) -> u32 {
     r | (g << 8) | (b << 16)
@@ -262,6 +273,7 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
         let f_data = app.font_for(app.fmt_data_bold, app.fmt_data_italic, app.fmt_data_underline);
         let f_odd = app.font_for(app.fmt_data_odd_bold, app.fmt_data_odd_italic, app.fmt_data_odd_underline);
         let f_mod = app.font_for(app.fmt_modified_bold, app.fmt_modified_italic, app.fmt_modified_underline);
+        let f_diff = app.font_for(true, false, false);
 
         let Some(tab) = app.active_tab() else {
             text_out(hdc, client_w / 2 - cw * 8, client_h / 2, "No document open", rgb(128, 128, 128), app.hex_font);
@@ -333,6 +345,14 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
                     DeleteObject(pen as HGDIOBJ);
                 }
             }
+            // diff-row gutter tick (compare mode): red bar in the
+            // marker column for rows containing a differing byte.
+            if let Some(cmp) = &app.compare {
+                let first = cmp.diffs.partition_point(|&d| d < row_off);
+                if first < cmp.diffs.len() && cmp.diffs[first] < row_off + bpr as u64 {
+                    fill_rect(hdc, 1, y + 2, 3, row_h - 4, COL_DIFF_TICK);
+                }
+            }
             if row_off < doc_len || (doc_len == 0 && r == 0) {
                 let digits = app.offset_width();
                 let off_text = match app.offset_base {
@@ -358,10 +378,18 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
                 let cell_x = g.hex_x + (col_char_start(c, group) - hs_chars) * cw;
                 let text_x = g.text_x + (c as i32 - hs as i32) * cw;
                 let selected = selection.map(|(s, e)| off >= s && off < e).unwrap_or(false);
+                let (is_diff, is_cur) = match &app.compare {
+                    Some(cmp) => (cmp.diffs.binary_search(&off).is_ok(), cmp.diffs.get(cmp.idx) == Some(&off)),
+                    None => (false, false),
+                };
                 // per-element background (under the selection colours)
                 if !selected {
                     if let Some(info0) = info {
-                        let cell_bg = if info0.modified {
+                        let cell_bg = if is_cur {
+                            Some(COL_DIFF_CUR_BG)
+                        } else if is_diff {
+                            Some(COL_DIFF_BG)
+                        } else if info0.modified {
                             bg_modified
                         } else if c % 2 == 1 {
                             bg_odd
@@ -391,7 +419,11 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
                     }
                 }
                 let Some(info) = info else { continue };
-                let (text_color, cell_font) = if info.modified {
+                let (text_color, cell_font) = if is_cur && !info.undefined {
+                    (COL_DIFF_CUR_FG, f_diff)
+                } else if is_diff && !info.undefined {
+                    (COL_DIFF_FG, f_diff)
+                } else if info.modified {
                     (col_modified, f_mod)
                 } else if info.undefined {
                     (COL_UNDEFINED, f_data)
@@ -413,7 +445,11 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
                 }
                 if show_text && text_x < client_w {
                     let ch = if info.undefined { '?' } else { display_char(info.value, app.charset) };
-                    let (tcol_base, text_font) = if info.modified {
+                    let (tcol_base, text_font) = if is_cur && !info.undefined {
+                        (COL_DIFF_CUR_FG, f_diff)
+                    } else if is_diff && !info.undefined {
+                        (COL_DIFF_FG, f_diff)
+                    } else if info.modified {
                         (col_modified, f_mod)
                     } else if info.undefined {
                         (COL_UNDEFINED, f_data)
@@ -521,6 +557,32 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
                         if caret_visible && show_text {
                             caret_bar(hdc, tx - 1, y + 2, row_h - 4);
                         }
+                    }
+                }
+            }
+        }
+        // current-diff frame: heavy outline on the jump-target cell
+        // so it stands apart from the other amber diffs.
+        if let Some(cmp) = &app.compare {
+            if let Some(&off) = cmp.diffs.get(cmp.idx) {
+                let drow = off / bpr as u64;
+                let r = drow as i64 - tab.scroll_row as i64;
+                if r >= 0 && (r as u64) < visible_rows {
+                    let c = (off % bpr as u64) as usize;
+                    let y = row_h + r as i32 * row_h;
+                    let frame = |x0: i32, wdt: i32| {
+                        fill_rect(hdc, x0 - 1, y + 1, wdt + 2, 2, COL_DIFF_FRAME);
+                        fill_rect(hdc, x0 - 1, y + row_h - 3, wdt + 2, 2, COL_DIFF_FRAME);
+                        fill_rect(hdc, x0 - 1, y + 1, 2, row_h - 2, COL_DIFF_FRAME);
+                        fill_rect(hdc, x0 + wdt - 1, y + 1, 2, row_h - 2, COL_DIFF_FRAME);
+                    };
+                    if show_hex {
+                        let cell_x = g.hex_x + (col_char_start(c, group) - hs_chars) * cw;
+                        frame(cell_x, cw * 2);
+                    }
+                    if show_text {
+                        let tx = g.text_x + (c as i32 - hs as i32) * cw;
+                        frame(tx, cw);
                     }
                 }
             }
