@@ -1794,11 +1794,6 @@ enum PendingOp {
     InsertBytesAt(u64, Vec<u8>),
     PasteInsert(Vec<u8>),
     PasteOverwrite(Vec<u8>),
-    ReplaceAll {
-        patterns: Vec<Vec<u8>>,
-        replacement: Vec<u8>,
-        ci: bool,
-    },
     ReplaceOne {
         off: u64,
         old_len: u64,
@@ -1841,6 +1836,7 @@ enum ConfirmKind {
         old_len: u64,
         replacement: Vec<u8>,
         find: Box<FindState>,
+        continue_prompt: bool,
     },
     PromptReplaceAllSize {
         batch: Vec<(u64, u64, Vec<u8>)>,
@@ -2056,9 +2052,6 @@ enum Dialog {
     },
     BytesPerRow {
         input: String,
-    },
-    Statistics {
-        scroll: f64,
     },
     Options {
         draft: WSettings,
@@ -2682,15 +2675,6 @@ impl App {
                 ed.caret = (at + bytes.len() as u64).min(ed.len());
                 ed.slot = 0;
                 ed.doc.end_group();
-            }
-            PendingOp::ReplaceAll { patterns, replacement, ci } => {
-                let mut total = 0;
-                for pat in &patterns {
-                    if let Ok(c) = hhd_core::search::replace_all(&mut ed.doc, pat, &replacement, ci) {
-                        total += c;
-                    }
-                }
-                self.status_msg = Some(format!("Replaced {total} occurrence(s)"));
             }
             PendingOp::ReplaceOne { off, old_len, replacement } => {
                 let _ = ed.doc.replace(off, old_len, &replacement);
@@ -3738,17 +3722,25 @@ impl App {
                 buttons: vec!["Yes".into(), "No".into(), "Cancel".into(), "All".into()],
                 dont_ask: false,
             });
-        } else if repl.len() as u64 == len as u64 {
+        } else if repl.len() as u64 == len as u64 || !self.settings.ask_on_size_change {
             self.apply_pending(PendingOp::ReplaceOne {
                 off,
                 old_len: len as u64,
                 replacement: repl,
             });
         } else {
-            self.gate(PendingOp::ReplaceOne {
+            // Replace-specific size confirm (HxD), single step only.
+            self.confirm_kind = Some(ConfirmKind::PromptReplaceSize {
                 off,
                 old_len: len as u64,
                 replacement: repl,
+                find: Box::new(self.find.clone()),
+                continue_prompt: false,
+            });
+            self.dialog = Some(Dialog::Confirm {
+                message: "This replace operation changes the file size. Do you want to proceed?".into(),
+                buttons: vec!["OK".into(), "Cancel".into()],
+                dont_ask: false,
             });
         }
     }
@@ -3863,16 +3855,32 @@ impl App {
                 return;
             }
         };
-        let same_len = pats.iter().all(|p| p.len() == repl.len());
-        let op = PendingOp::ReplaceAll {
-            patterns: pats,
-            replacement: repl,
-            ci: self.find_ci(),
-        };
-        if same_len {
-            self.apply_pending(op);
+        // Batch model (shared with prompted Replace-All): collect
+        // every hit, confirm once if any replacement changes size.
+        let mut batch: Vec<(u64, u64, Vec<u8>)> = Vec::new();
+        {
+            let ed = &self.tabs[self.active];
+            let ci = self.find_ci();
+            for pat in &pats {
+                if let Ok(found) = find_all_from(&ed.doc, pat, 0, ci, None) {
+                    for h in found {
+                        batch.push((h, pat.len() as u64, repl.clone()));
+                    }
+                }
+            }
+        }
+        batch.sort_by_key(|&(h, _, _)| h);
+        batch.dedup_by(|a, b| a.0 == b.0);
+        let size_changes = batch.iter().any(|&(_, l, ref r)| r.len() as u64 != l);
+        if size_changes && self.settings.ask_on_size_change {
+            self.confirm_kind = Some(ConfirmKind::PromptReplaceAllSize { batch });
+            self.dialog = Some(Dialog::Confirm {
+                message: "This replace operation changes the file size. Do you want to proceed?".into(),
+                buttons: vec!["OK".into(), "Cancel".into()],
+                dont_ask: false,
+            });
         } else {
-            self.gate(op);
+            self.apply_prompt_batch(batch);
         }
     }
 
@@ -4460,6 +4468,7 @@ impl App {
                                         old_len,
                                         replacement,
                                         find,
+                                        continue_prompt: true,
                                     });
                                     self.dialog = Some(Dialog::Confirm {
                                         message: "This replace operation changes the file size. Do you want to proceed?".into(),
@@ -4486,7 +4495,7 @@ impl App {
                             _ => {}
                         }
                     }
-                    Some(ConfirmKind::PromptReplaceSize { off, old_len, replacement, find }) => {
+                    Some(ConfirmKind::PromptReplaceSize { off, old_len, replacement, find, continue_prompt }) => {
                         if choice == 0 {
                             self.find = (*find).clone();
                             self.apply_pending(PendingOp::ReplaceOne {
@@ -4494,7 +4503,9 @@ impl App {
                                 old_len,
                                 replacement,
                             });
-                            self.do_replace_next(prompt_continue(&self.find));
+                            if continue_prompt {
+                                self.do_replace_next(prompt_continue(&self.find));
+                            }
                         }
                     }
                     Some(ConfirmKind::PromptReplaceAllSize { batch }) => {
@@ -7004,7 +7015,6 @@ impl App {
 
     fn dialog_wheel(&mut self, steps: i64) {
         match self.dialog.as_mut() {
-            | Some(Dialog::Statistics { scroll, .. })
             | Some(Dialog::Concat { scroll, .. })
             | Some(Dialog::Options { scroll, .. }) => {
                 *scroll = (*scroll + steps as f64 * 36.0).max(0.0);
@@ -7950,68 +7960,6 @@ impl App {
                             save_settings(&self.settings);
                         }
                     }
-                    close = true;
-                }
-            }
-            Dialog::Statistics { scroll } => {
-                let _ = scroll;
-                let (content, x_clicked) = ui.dialog(win, "Statistics", 560.0, 480.0);
-                close = x_clicked;
-                let mut y = content.y;
-                let scope_label = if self.stats_scope.is_empty() {
-                    "Selection, or whole file if nothing is selected".to_string()
-                } else {
-                    self.stats_scope.clone()
-                };
-                ui.text(content.x, y, &scope_label, FontKind::Sans, 12.0, ui.st.palette.text_dim);
-                y += 22.0;
-                if self.stats_rx.is_some() {
-                    ui.text(content.x, y, "Calculating...", FontKind::Sans, 13.0, ui.st.palette.text);
-                } else if let Some(freq) = self.stats_freq {
-                    let ent = hhd_core::checksum::entropy(&freq);
-                    ui.text(content.x, y, &format!("Shannon entropy: {ent:.4} bits/byte"), FontKind::Sans, 13.0, ui.st.palette.text);
-                    y += 24.0;
-                    // Histogram: one bar per byte value (HxD layout).
-                    let hist = Rect::new(content.x, y, content.w, 150.0);
-                    ui.fill_rrect(hist, 6.0, ui.st.palette.surface);
-                    ui.stroke_rrect(hist, 6.0, ui.st.palette.border, 1.0);
-                    let maxf = freq.iter().copied().max().unwrap_or(0).max(1) as f64;
-                    let bw = hist.w / 256.0;
-                    for i in 0..256 {
-                        if freq[i] == 0 {
-                            continue;
-                        }
-                        let bh = (freq[i] as f64 / maxf) * (hist.h - 4.0);
-                        ui.fill(
-                            Rect::new(hist.x + i as f64 * bw, hist.bottom() - 2.0 - bh, bw.max(1.0), bh),
-                            (61.0 / 255.0, 174.0 / 255.0, 233.0 / 255.0),
-                        );
-                    }
-                    y += 162.0;
-                    let mut idx: Vec<usize> = (0..256).filter(|&i| freq[i] > 0).collect();
-                    idx.sort_by_key(|&i| std::cmp::Reverse(freq[i]));
-                    for i in idx.iter().take(10) {
-                        let ch = display_char(*i as u8, self.settings.charset);
-                        ui.text(
-                            content.x,
-                            y,
-                            &format!("0x{i:02X} '{ch}'  {}", freq[*i]),
-                            FontKind::Mono,
-                            12.0,
-                            ui.st.palette.text,
-                        );
-                        y += 18.0;
-                    }
-                } else {
-                    ui.text(content.x, y, "No data yet", FontKind::Sans, 13.0, ui.st.palette.text);
-                }
-                if ui.button("dlg_recalc", Rect::new(content.x, content.bottom() - 34.0, 110.0, 26.0), "Recalculate", true) {
-                    self.spawn_stats();
-                }
-                if ui.button("dlg_ok", Rect::new(content.right() - 78.0, content.bottom() - 34.0, 70.0, 26.0), "OK", true) {
-                    close = true;
-                }
-                if ui.take_key(ui::keys::ESCAPE) {
                     close = true;
                 }
             }

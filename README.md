@@ -35,7 +35,8 @@ serves as proof the backend needs no GUI.
 
 - **Find & Replace** as separate HxD-style dialogs: Text/Hex/Integer/Float
   tabs, All/Forward/Backward direction, UTF-16LE text option,
-  case-insensitive by default, prompt-on-replace, and a Search-all results
+  case-insensitive by default, prompt-on-replace with HxD's
+  Yes/No/Cancel/All confirmation loop, and a Search-all results
   dock (Ctrl+Alt+S) with hex/text excerpts.
 
 - **Formats in and out:** import Intel HEX, Motorola S-Record and ETL
@@ -43,12 +44,14 @@ serves as proof the backend needs no GUI.
   S-Record and C arrays (record lengths configurable); Copy-as for Pascal,
   C, C#, Java, VB.NET, PureBasic, Editor view, HTML, RTF and TeX.
 
-- **Analysis & tools:** checksums (Checksum-8/16/32/64, CRC-16,
-  CRC-16/CCITT-FALSE, CRC-32, CRC-32C, MD5, SHA-1/256/384/512) and byte
-  statistics with Shannon entropy on background threads; data comparison
-  (Ctrl+K, F6/Shift+F6 diff navigation, tiled synchronized panes); file
-  tools (Split, Concatenate, secure Wipe/Shredder); printing (Ctrl+P) via
-  the system dialog on Windows (on Linux it currently reports unsupported).
+- **Analysis & tools:** on-demand checksum generation (17 algorithms
+  incl. MD-2/MD-4 and custom checksum/CRC, with compare and per-document
+  result rows), byte-frequency histogram with Shannon entropy and hover
+  read-outs (Results Statistics tab), all computed on background threads;
+  data comparison (Ctrl+K, F6/Shift+F6 diff navigation with highlighting,
+  tiled synchronized panes); file tools (Split, Concatenate, secure
+  Wipe/Shredder); printing (Ctrl+P) via the system dialog on Windows and
+  CUPS `lp` on Linux.
 
 - **Encodings:** full Windows-1252, DOS (CP437), MacRoman and EBCDIC (CP037)
   tables — cross-checked against HxD captures.

@@ -21,6 +21,8 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
 extern "system" {
     fn GetDpiForWindow(hwnd: HWND) -> u32;
+    fn SetWindowSubclass(hwnd: HWND, proc: isize, id: usize, data: usize) -> i32;
+    fn DefSubclassProc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> LRESULT;
 }
 
 /// Scale a logical (96-dpi) dialog unit to physical pixels.
@@ -129,6 +131,41 @@ pub struct Builder {
     font: HFONT,
 }
 
+/// WM_CHAR filter for numeric EDITs: silently drops keystrokes
+/// that are invalid in the dialog's currently selected base
+/// (HxD filters its number fields the same way; paste is
+/// unaffected and still validated on OK). `data` packs the
+/// hex/dec/oct radio ids (one byte each).
+unsafe extern "system" fn numeric_edit_subclass_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize, _id: usize, data: usize) -> LRESULT {
+    unsafe {
+        if msg == WM_CHAR {
+            let c = wp as u32;
+            if c >= 32 {
+                let parent = GetParent(hwnd);
+                let dec_id = ((data >> 8) & 0xFF) as i32;
+                let oct_id = ((data >> 16) & 0xFF) as i32;
+                let base = if IsDlgButtonChecked(parent, dec_id) == BST_CHECKED {
+                    1
+                } else if IsDlgButtonChecked(parent, oct_id) == BST_CHECKED {
+                    2
+                } else {
+                    0
+                };
+                let ch = char::from_u32(c).unwrap_or('\0');
+                let ok = match base {
+                    1 => ch.is_ascii_digit() || ch == '+' || ch == '-',
+                    2 => ('0'..='7').contains(&ch) || ch == '+' || ch == '-',
+                    _ => ch.is_ascii_hexdigit() || ch == '+' || ch == '-' || ch == 'x' || ch == 'X' || ch == 'h' || ch == 'H',
+                };
+                if !ok {
+                    return 0;
+                }
+            }
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
+
 impl Builder {
     pub fn s(&self, v: i32) -> i32 {
         scale(v, self.dpi)
@@ -191,6 +228,17 @@ impl Builder {
     }
     pub fn edit(&self, id: i32, text: &str, x: i32, y: i32, w: i32, h: i32) -> HWND {
         self.create("EDIT", text, WS_TABSTOP | (ES_AUTOHSCROLL as u32), x, y, w, h, id)
+    }
+    /// EDIT restricted to numeric keystrokes for the dialog's base
+    /// radios (hex/dec/oct ids) — see `numeric_edit_subclass_proc`.
+    pub fn edit_numeric(&self, id: i32, text: &str, x: i32, y: i32, w: i32, h: i32, hex_id: i32, dec_id: i32, oct_id: i32) -> HWND {
+        let hwnd = self.edit(id, text, x, y, w, h);
+        if !hwnd.is_null() {
+            unsafe {
+                SetWindowSubclass(hwnd, numeric_edit_subclass_proc as *const () as isize, 1, (hex_id.max(0) | (dec_id.max(0) << 8) | (oct_id.max(0) << 16)) as usize);
+            }
+        }
+        hwnd
     }
     pub fn checkbox(&self, id: i32, text: &str, x: i32, y: i32, w: i32, h: i32, checked: bool) -> HWND {
         let hwnd = self.create("BUTTON", text, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, x, y, w, h, id);
@@ -841,7 +889,7 @@ pub fn goto_dialog(parent: HWND, initial: &str, base: usize, relative: usize, ca
     let init = initial.to_string();
     let (st, res) = run(parent, "Go to", 260, 196, st, move |b: &Builder, _s: &mut GotoState| {
         b.label("Offset:", 12, 10, 200, 18);
-        let e = b.edit(10, &init, 12, 30, 236, 22);
+        let e = b.edit_numeric(10, &init, 12, 30, 236, 22, 20, 21, 22);
         unsafe {
             SendMessageW(e, EM_SETSEL, 0, -1);
             SetFocus(e);
@@ -948,15 +996,15 @@ pub fn select_block_dialog(
     let to_o = to.to_string();
     let (st, res) = run(parent, "Select block", 280, 262, st, move |b: &Builder, _s: &mut SelectBlockState| {
         b.label("Start-offset:", 12, 10, 200, 18);
-        let e = b.edit(10, &from_o, 12, 30, 256, 22);
+        let e = b.edit_numeric(10, &from_o, 12, 30, 256, 22, 30, 31, 32);
         unsafe {
             SendMessageW(e, EM_SETSEL, 0, -1);
             SetFocus(e);
         }
         b.radio(20, "End-offset:", 12, 60, 160, 20, true, !use_length);
-        b.edit(11, &to_o, 12, 82, 256, 22);
+        b.edit_numeric(11, &to_o, 12, 82, 256, 22, 30, 31, 32);
         b.radio(21, "Length:", 12, 112, 160, 20, false, use_length);
-        b.edit(12, "1", 12, 134, 256, 22);
+        b.edit_numeric(12, "1", 12, 134, 256, 22, 30, 31, 32);
         b.radio(30, "hex", 12, 172, 70, 20, true, base == 0);
         b.radio(31, "dec", 86, 172, 70, 20, false, base == 1);
         b.radio(32, "oct", 160, 172, 70, 20, false, base == 2);
