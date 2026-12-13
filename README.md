@@ -168,7 +168,7 @@ visibility/order/renames, and export record lengths.
 
 ## License
 
-MIT OR Apache-2.0 (see `LICENSE-MIT` and `LICENSE-APACHE`).
+MIT (see `LICENSE-MIT`).
 
 “HxD” is a trademark of its respective owner. This project is not affiliated
 with, sponsored, or endorsed by the HxD authors; HxD itself is © Maël Hörz.
