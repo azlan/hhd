@@ -153,7 +153,7 @@ pub fn header_toggle_at(app: &App, tab: &Tab, x: i32, y: i32, bpr: usize) -> Opt
     }
     let g = geom(app, bpr);
     let cw = app.char_w.max(1);
-    if x >= g.hex_x - cw && x < g.hex_x {
+    if x >= g.hex_x - cw - 3 && x < g.hex_x - 3 {
         Some(tab.va_row_start(bpr, row))
     } else {
         None
@@ -459,13 +459,13 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
                     }
                 };
                 // Fold button in the gap before the hex column
-                // (HxD-style boxed +/-, right cell of the gap).
-                let bx = g.hex_x - cw;
+                // (HxD-style boxed +/-, right cell nudged 3px left).
+                let bx = g.hex_x - cw - 3;
                 let pen = CreatePen(PS_SOLID, 1, col_offset);
                 let old = SelectObject(hdc, pen as HGDIOBJ);
                 let brush = GetStockObject(NULL_BRUSH);
                 let oldb = SelectObject(hdc, brush);
-                Rectangle(hdc, bx, y + 3, bx + cw, y + row_h - 3);
+                Rectangle(hdc, bx, y + 1, bx + cw, y + row_h - 1);
                 SelectObject(hdc, oldb);
                 SelectObject(hdc, old);
                 DeleteObject(pen as HGDIOBJ);

@@ -2637,6 +2637,8 @@ struct App {
     compare_panes: Option<(Rect, Rect)>,
     status_msg: Option<String>,
     editor_rect: Rect,
+    /// Tab-strip rects from the last draw (middle-click close).
+    tab_rects: Vec<Rect>,
     inspector_rect: Rect,
     results_rect: Rect,
     tool_focus: ToolFocus,
@@ -6752,9 +6754,11 @@ impl App {
         ui.fill(Rect::new(0.0, y, w, tab_h), ui.st.palette.button_hover);
         let mut tx = 4.0;
         let titles: Vec<String> = self.tabs.iter().map(|t| t.title()).collect();
+        self.tab_rects.clear();
         for (i, title) in titles.iter().enumerate() {
             let tw = (ui.measure(title, FontKind::Sans, 13.0) + 40.0).clamp(110.0, 230.0);
             let r = Rect::new(tx, y + 2.0, tw, tab_h - 2.0);
+            self.tab_rects.push(r);
             let active_tab = i == self.active;
             let pill = Rect::new(r.x, y + 3.0, tw, tab_h - 6.0);
             if active_tab {
@@ -7152,6 +7156,15 @@ impl App {
                         ed.anchor = None;
                     }
                     ed.ensure_visible();
+                    self.dirty = true;
+                }
+            }
+        }
+        // Middle-button press on a tab closes it (like the ×).
+        if let Some((px, py)) = ui.st.middle_press {
+            if self.dialog.is_none() {
+                if let Some(i) = self.tab_rects.iter().position(|r| r.contains(px, py)) {
+                    self.actions.push(Action::CloseTab(i));
                     self.dirty = true;
                 }
             }
@@ -10806,6 +10819,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                             }
                         } else if button == 0x111 {
                             state.ui.on_right_press(x, y);
+                        } else if button == 0x112 {
+                            state.ui.on_middle_press(x, y);
                         }
                         state.update_pointer_cursor(pointer, conn, qh, true);
                     }
@@ -11184,6 +11199,7 @@ fn main() {
         compare_panes: None,
         status_msg: None,
         editor_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+        tab_rects: Vec::new(),
         inspector_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
         results_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
         tool_focus: ToolFocus::Editor,

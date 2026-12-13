@@ -1935,6 +1935,7 @@ fn build_children(app: &mut App, parent: HWND) {
         add_tooltip(parent, app.base_combo, "Offset base");
         // tab control
         app.tabs_hwnd = create_child(parent, "SysTabControl32", "", WS_TABSTOP, 0, s(32), s(600), s(23), IDC_TABS, 0, uif);
+        subclass_tabs(app.tabs_hwnd);
         // hex view
         app.hex_hwnd = create_child(parent, "HHDHexView", "", WS_VSCROLL | WS_TABSTOP, 0, s(60), s(600), s(300), IDC_HEX, WS_EX_CLIENTEDGE, app.hex_font);
         // Second hex view, shown only for dual-pane data comparison
@@ -2850,6 +2851,48 @@ unsafe extern "system" fn res_list_subclass_proc(hwnd: HWND, msg: u32, wp: usize
 fn subclass_res_list(hwnd: HWND) {
     unsafe {
         SetWindowSubclass(hwnd, res_list_subclass_proc as *const () as isize, 1, 0);
+    }
+}
+
+/// Middle-click on a document tab closes that tab (with the
+/// usual modified-tab confirmation via request_close_tab).
+#[cfg(windows)]
+unsafe extern "system" fn tabs_subclass_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize, _id: usize, _data: usize) -> LRESULT {
+    unsafe {
+        const WM_MBUTTONDOWN: u32 = 0x0207;
+        const TCM_HITTEST: u32 = 0x130D;
+        if msg == WM_MBUTTONDOWN {
+            let app_ptr = crate::editor::app_of(hwnd);
+            if !app_ptr.is_null() {
+                #[repr(C)]
+                struct TCHitTestInfo {
+                    pt: POINT,
+                    flags: u32,
+                }
+                let mut hit = TCHitTestInfo {
+                    pt: POINT {
+                        x: (lp & 0xFFFF) as i16 as i32,
+                        y: ((lp >> 16) & 0xFFFF) as i16 as i32,
+                    },
+                    flags: 0,
+                };
+                let idx = SendMessageW(hwnd, TCM_HITTEST, 0, &mut hit as *mut _ as isize);
+                if idx >= 0 {
+                    let app = &mut *app_ptr;
+                    let main = app.main_hwnd;
+                    app.request_close_tab(main, idx as usize);
+                    return 0;
+                }
+            }
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
+
+#[cfg(windows)]
+fn subclass_tabs(hwnd: HWND) {
+    unsafe {
+        SetWindowSubclass(hwnd, tabs_subclass_proc as *const () as isize, 1, 0);
     }
 }
 
