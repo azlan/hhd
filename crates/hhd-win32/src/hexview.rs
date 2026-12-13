@@ -153,7 +153,7 @@ pub fn header_toggle_at(app: &App, tab: &Tab, x: i32, y: i32, bpr: usize) -> Opt
     }
     let g = geom(app, bpr);
     let cw = app.char_w.max(1);
-    if x >= g.hex_x - 2 * cw && x < g.hex_x {
+    if x >= g.hex_x - cw && x < g.hex_x {
         Some(tab.va_row_start(bpr, row))
     } else {
         None
@@ -459,9 +459,9 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
                         OffsetBase::Octal => format!("{v:0digits$o}"),
                     }
                 };
-                // Fold button in the 2-char gap before the hex
-                // column (HxD-style boxed +/-).
-                let bx = g.hex_x - 2 * cw;
+                // Fold button in the gap before the hex column
+                // (HxD-style boxed +/-, right cell of the gap).
+                let bx = g.hex_x - cw;
                 let pen = CreatePen(PS_SOLID, 1, col_offset);
                 let old = SelectObject(hdc, pen as HGDIOBJ);
                 let brush = GetStockObject(NULL_BRUSH);

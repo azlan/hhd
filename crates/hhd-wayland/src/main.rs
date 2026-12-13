@@ -1192,7 +1192,7 @@ impl Editor {
             return None;
         }
         let x0 = self.byte_hex_x(0);
-        if x >= x0 - 2.0 * m.cw && x < x0 {
+        if x >= x0 - m.cw && x < x0 {
             Some(self.va_row_start(row))
         } else {
             None
@@ -1643,8 +1643,9 @@ impl Editor {
                     .doc
                     .undefined_range_at(row_start)
                     .unwrap_or((row_start, 0));
-                // Fold button in the 2-char gap before the hex column.
-                let bx = self.byte_hex_x(0) - 2.0 * cw;
+                // Fold button in the gap before the hex column
+                // (right cell of the gap).
+                let bx = self.byte_hex_x(0) - cw;
                 ctx.set_source_rgb(cols.0, cols.1, cols.2);
                 ctx.set_line_width(1.0);
                 ctx.rectangle(bx, y_top + 3.0, cw, row_h - 6.0);
