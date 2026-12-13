@@ -5656,7 +5656,7 @@ impl App {
             } else if ui.hovered(r) {
                 ui.fill_rrect(pill, 6.0, ui.st.palette.button);
             }
-            let fg = if active_tab { ui.st.palette.text } else { ui.st.palette.text_dim };
+            let fg = if active_tab || ui.hovered(r) { ui.st.palette.text } else { ui.st.palette.text_dim };
             // clip long titles
             let mut shown = title.clone();
             while ui.measure(&shown, FontKind::Sans, 13.0) > tw - 36.0 && shown.len() > 1 {
@@ -6344,7 +6344,7 @@ impl App {
             } else if ui.hovered(r) {
                 ui.fill_rrect(r, 6.0, ui.st.palette.button);
             }
-            ui.text(r.x + 8.0, ui.line_top(r, 13.0), label, FontKind::Sans, 13.0, if self.search_dock_tab == i { ui.st.palette.text } else { ui.st.palette.text_dim });
+            ui.text(r.x + 8.0, ui.line_top(r, 13.0), label, FontKind::Sans, 13.0, if self.search_dock_tab == i || ui.hovered(r) { ui.st.palette.text } else { ui.st.palette.text_dim });
             if ui.pressed(&format!("dock_tab_{i}"), r) {
                 self.search_dock_tab = i;
                 if i == 0 && self.checksum_results.is_empty() && self.checksum_rx.is_none() {
@@ -7214,7 +7214,7 @@ impl App {
                     } else if ui.hovered(r) {
                         ui.fill_rrect(r, 6.0, ui.st.palette.button_hover);
                     }
-                    ui.text(r.x + 10.0, ui.line_top(r, 13.0), t, FontKind::Sans, 13.0, if *page == i { ui.st.palette.text } else { ui.st.palette.text_dim });
+                    ui.text(r.x + 10.0, ui.line_top(r, 13.0), t, FontKind::Sans, 13.0, if *page == i || ui.hovered(r) { ui.st.palette.text } else { ui.st.palette.text_dim });
                     if ui.pressed(&format!("opt_tab_{i}"), r) {
                         *page = i;
                         *scroll = 0.0;
@@ -8178,7 +8178,7 @@ impl App {
             } else if ui.hovered(r) {
                 ui.fill_rrect(r, 6.0, ui.st.palette.button_hover);
             }
-            ui.text(r.x + 12.0, ui.line_top(r, 13.0), t, FontKind::Sans, 13.0, if active { ui.st.palette.text } else { ui.st.palette.text_dim });
+            ui.text(r.x + 12.0, ui.line_top(r, 13.0), t, FontKind::Sans, 13.0, if active || ui.hovered(r) { ui.st.palette.text } else { ui.st.palette.text_dim });
             if ui.pressed(&format!("findtab_{i}"), r) {
                 state.tab = match i { 0 => FindTab::Text, 1 => FindTab::Hex, 2 => FindTab::Integer, _ => FindTab::Float };
             }

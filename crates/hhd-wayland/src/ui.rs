@@ -68,7 +68,7 @@ pub const PALETTE_LIGHT: Palette = Palette {
     window: (239.0 / 255.0, 240.0 / 255.0, 241.0 / 255.0),
     panel: (252.0 / 255.0, 252.0 / 255.0, 252.0 / 255.0),
     button: (252.0 / 255.0, 252.0 / 255.0, 252.0 / 255.0),
-    button_hover: (233.0 / 255.0, 238.0 / 255.0, 241.0 / 255.0),
+    button_hover: (216.0 / 255.0, 222.0 / 255.0, 228.0 / 255.0), // darkened from #e9eef1: hover must read against the #eff0f1 window bg
     button_down: (185.0 / 255.0, 217.0 / 255.0, 238.0 / 255.0),
     border: (188.0 / 255.0, 192.0 / 255.0, 196.0 / 255.0),
     border_strong: (140.0 / 255.0, 145.0 / 255.0, 150.0 / 255.0),
