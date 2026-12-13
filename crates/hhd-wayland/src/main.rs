@@ -5607,7 +5607,7 @@ impl App {
         if btn(&mut ui, &mut tx, y, "tb_redo", "Redo", can_redo) { self.actions.push(Action::Redo); }
         ui.fill(Rect::new(tx + 2.0, y + 6.0, 1.0, 18.0), ui.st.palette.border);
         tx += 10.0;
-        ui.text(tx, y + 8.0, "Bytes/row:", FontKind::Sans, 13.0, ui.st.palette.text);
+        ui.text(tx, ui.line_top(Rect::new(tx, y, 0.0, tb_h), 13.0), "Bytes/row:", FontKind::Sans, 13.0, ui.st.palette.text);
         tx += ui.measure("Bytes/row:", FontKind::Sans, 13.0) + 4.0;
         let bpr_opts: Vec<String> = [8usize, 16, 32, 48, 64, 128].iter().map(|v| v.to_string()).collect();
         let bpr_w = ui.combo_fit_width(&bpr_opts);
@@ -5663,7 +5663,7 @@ impl App {
             while ui.measure(&shown, FontKind::Sans, 13.0) > tw - 36.0 && shown.len() > 1 {
                 shown.pop();
             }
-            ui.text(pill.x + 8.0, pill.y + (pill.h - 16.0) / 2.0, &shown, FontKind::Sans, 13.0, fg);
+            ui.text(pill.x + 8.0, ui.line_top(pill, 13.0), &shown, FontKind::Sans, 13.0, fg);
             // The × must claim the press before the whole-tab
             // clickable (first claimant wins; see ui.rs claim_press).
             let xr = Rect::new(pill.right() - 22.0, pill.y + 2.0, 18.0, pill.h - 4.0);
@@ -5815,6 +5815,7 @@ impl App {
 
         // status bar
         let sy = h - status_h;
+        let st_y = ui.line_top(Rect::new(0.0, sy, 0.0, status_h), 13.0);
         ui.fill(Rect::new(0.0, sy, w, status_h), ui.st.palette.window);
         ui.hline(0.0, w, sy + 0.5, ui.st.palette.border);
         let ed = &self.tabs[self.active];
@@ -5830,7 +5831,7 @@ impl App {
         if ui.clickable("status_offset", off_r) {
             self.actions.push(Action::Goto);
         }
-        ui.text(8.0, sy + 5.0, &off_label, FontKind::Sans, 13.0, ui.st.palette.text);
+        ui.text(8.0, st_y, &off_label, FontKind::Sans, 13.0, ui.st.palette.text);
         let mut sx = 8.0 + ow + 10.0;
         ui.fill(Rect::new(sx - 5.0, sy + 4.0, 1.0, status_h - 8.0), ui.st.palette.border);
         if let Some((bs, be)) = ed.selection_bytes() {
@@ -5845,7 +5846,7 @@ impl App {
             if ui.clickable("status_block", blk_r) {
                 self.actions.push(Action::SelectBlock);
             }
-            ui.text(sx + 4.0, sy + 5.0, &bl, FontKind::Sans, 13.0, ui.st.palette.text);
+            ui.text(sx + 4.0, st_y, &bl, FontKind::Sans, 13.0, ui.st.palette.text);
             sx += bw2;
             let ll = format!("Length({base_letter}): {}", fmt_offset_case(be - bs, self.settings.offset_base, self.settings.hex_upper));
             let lw = ui.measure(&ll, FontKind::Sans, 13.0) + 16.0;
@@ -5854,12 +5855,12 @@ impl App {
             if ui.clickable("status_length", len_r) {
                 self.actions.push(Action::SelectBlock);
             }
-            ui.text(sx + 4.0, sy + 5.0, &ll, FontKind::Sans, 13.0, ui.st.palette.text);
+            ui.text(sx + 4.0, st_y, &ll, FontKind::Sans, 13.0, ui.st.palette.text);
             sx += lw + 6.0;
             ui.fill(Rect::new(sx - 3.0, sy + 4.0, 1.0, status_h - 8.0), ui.st.palette.border);
         }
         if ed.doc.is_modified() {
-            ui.text(sx + 4.0, sy + 5.0, "* Modified *", FontKind::Sans, 13.0, ui.st.palette.text);
+            ui.text(sx + 4.0, st_y, "* Modified *", FontKind::Sans, 13.0, ui.st.palette.text);
             sx += ui.measure("* Modified *", FontKind::Sans, 13.0) + 16.0;
         }
         // Insert/Overwrite segment: single click does nothing,
@@ -5878,7 +5879,7 @@ impl App {
                 self.actions.push(Action::ToggleInsertMode);
             }
         }
-        ui.text(sx + 4.0, sy + 5.0, mode, FontKind::Sans, 13.0, ui.st.palette.text);
+        ui.text(sx + 4.0, st_y, mode, FontKind::Sans, 13.0, ui.st.palette.text);
         sx += mw + 6.0;
         ui.fill(Rect::new(sx - 3.0, sy + 4.0, 1.0, status_h - 8.0), ui.st.palette.border);
         let col = if ed.text_col { "Text" } else { "Hex" };
@@ -5899,7 +5900,7 @@ impl App {
         if let Some(cmp) = &self.compare {
             st.push_str(&format!(" | Compare {}/{}", cmp.idx + 1, cmp.diffs.len().max(1)));
         }
-        ui.text(sx + 4.0, sy + 5.0, &st, FontKind::Sans, 13.0, ui.st.palette.text_dim);
+        ui.text(sx + 4.0, st_y, &st, FontKind::Sans, 13.0, ui.st.palette.text_dim);
 
         // open menu dropdown above everything except dialogs
         if let Some(hit) = ui.menu_dropdown(&menus, 26.0) {
@@ -6344,7 +6345,7 @@ impl App {
             } else if ui.hovered(r) {
                 ui.fill_rrect(r, 6.0, ui.st.palette.button);
             }
-            ui.text(r.x + 8.0, hy + 3.0, label, FontKind::Sans, 13.0, if self.search_dock_tab == i { ui.st.palette.text } else { ui.st.palette.text_dim });
+            ui.text(r.x + 8.0, ui.line_top(r, 13.0), label, FontKind::Sans, 13.0, if self.search_dock_tab == i { ui.st.palette.text } else { ui.st.palette.text_dim });
             if ui.clickable(&format!("dock_tab_{i}"), r) {
                 self.search_dock_tab = i;
                 if i == 0 && self.checksum_results.is_empty() && self.checksum_rx.is_none() {
@@ -7214,7 +7215,7 @@ impl App {
                     } else if ui.hovered(r) {
                         ui.fill_rrect(r, 6.0, ui.st.palette.button_hover);
                     }
-                    ui.text(r.x + 10.0, y + 5.0, t, FontKind::Sans, 13.0, if *page == i { ui.st.palette.text } else { ui.st.palette.text_dim });
+                    ui.text(r.x + 10.0, ui.line_top(r, 13.0), t, FontKind::Sans, 13.0, if *page == i { ui.st.palette.text } else { ui.st.palette.text_dim });
                     if ui.clickable(&format!("opt_tab_{i}"), r) {
                         *page = i;
                         *scroll = 0.0;
@@ -8179,7 +8180,7 @@ impl App {
             } else if ui.hovered(r) {
                 ui.fill_rrect(r, 6.0, ui.st.palette.button_hover);
             }
-            ui.text(r.x + 12.0, y + 5.0, t, FontKind::Sans, 13.0, if active { ui.st.palette.text } else { ui.st.palette.text_dim });
+            ui.text(r.x + 12.0, ui.line_top(r, 13.0), t, FontKind::Sans, 13.0, if active { ui.st.palette.text } else { ui.st.palette.text_dim });
             if ui.clickable(&format!("findtab_{i}"), r) {
                 state.tab = match i { 0 => FindTab::Text, 1 => FindTab::Hex, 2 => FindTab::Integer, _ => FindTab::Float };
             }

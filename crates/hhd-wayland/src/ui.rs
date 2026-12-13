@@ -469,13 +469,24 @@ impl<'a> Ui<'a> {
         let _ = self.ctx.stroke();
     }
 
-    /// Draw text with its top at `y` (baseline computed from font height).
+    /// Draw text with its line box top at `y` (baseline at the
+    /// font ascent). Use `line_top` to centre that line box
+    /// inside a widget rect.
     pub fn text(&self, x: f64, y: f64, s: &str, kind: FontKind, size: f64, rgb: Rgb) {
         self.set_font(kind, size);
-        let h = self.ctx.font_extents().map(|e| e.height()).unwrap_or(size * 1.2);
+        let asc = self.ctx.font_extents().map(|e| e.ascent()).unwrap_or(size * 1.08);
         self.ctx.set_source_rgb(rgb.0, rgb.1, rgb.2);
-        self.ctx.move_to(x, y + h * 0.82);
+        self.ctx.move_to(x, y + asc);
         let _ = self.ctx.show_text(s);
+    }
+
+    /// Top y that vertically centres the font's line box
+    /// (measured height, e.g. 18px at 13px font size, not a
+    /// hardcoded 16) inside `r`, for use with `text()`.
+    pub fn line_top(&self, r: Rect, size: f64) -> f64 {
+        self.set_font(FontKind::Sans, size);
+        let h = self.ctx.font_extents().map(|e| e.height()).unwrap_or(size * 1.38);
+        r.y + (r.h - h) / 2.0
     }
 
     // ---- interaction core ----
@@ -588,15 +599,15 @@ impl<'a> Ui<'a> {
         let (fs, ty) = if is_close {
             let fs = 17.0;
             self.set_font(FontKind::Sans, fs);
-            let fh = self.ctx.font_extents().map(|e| e.height()).unwrap_or(fs * 1.2);
+            let asc = self.ctx.font_extents().map(|e| e.ascent()).unwrap_or(fs * 1.08);
             let ink_cy = self
                 .ctx
                 .text_extents(label)
                 .map(|e| e.y_bearing() + e.height() / 2.0)
                 .unwrap_or(0.0);
-            (fs, r.y + r.h / 2.0 - fh * 0.82 - ink_cy)
+            (fs, r.y + r.h / 2.0 - asc - ink_cy)
         } else {
-            (13.0, r.y + (r.h - 16.0) / 2.0)
+            (13.0, self.line_top(r, 13.0))
         };
         let tw = self.measure(label, FontKind::Sans, fs);
         self.text(r.x + (r.w - tw) / 2.0, ty, label, FontKind::Sans, fs, fg);
@@ -628,7 +639,7 @@ impl<'a> Ui<'a> {
             self.st.palette.text
         };
         let tw = self.measure(label, FontKind::Sans, 13.0);
-        self.text(r.x + (r.w - tw) / 2.0, r.y + (r.h - 16.0) / 2.0, label, FontKind::Sans, 13.0, fg);
+        self.text(r.x + (r.w - tw) / 2.0, self.line_top(r, 13.0), label, FontKind::Sans, 13.0, fg);
         if self.released_inside(id, r) {
             self.st.active = None;
             return true;
@@ -659,7 +670,7 @@ impl<'a> Ui<'a> {
             self.fill_rrect(box_r, 3.5, self.st.palette.field_bg);
             self.stroke_rrect(box_r, 3.5, if hov { self.st.palette.accent } else { self.st.palette.border_strong }, 1.0);
         }
-        self.text(r.x + 20.0, r.y + (r.h - 16.0) / 2.0, label, FontKind::Sans, 13.0, self.st.palette.text);
+        self.text(r.x + 20.0, self.line_top(r, 13.0), label, FontKind::Sans, 13.0, self.st.palette.text);
         let clicked = self.released_inside(id, r);
         if clicked {
             *value = !*value;
@@ -688,7 +699,7 @@ impl<'a> Ui<'a> {
             self.ctx.arc(c.0, c.1, 3.2, 0.0, std::f64::consts::TAU);
             let _ = self.ctx.fill();
         }
-        self.text(r.x + 20.0, r.y + (r.h - 16.0) / 2.0, label, FontKind::Sans, 13.0, self.st.palette.text);
+        self.text(r.x + 20.0, self.line_top(r, 13.0), label, FontKind::Sans, 13.0, self.st.palette.text);
         let clicked = self.released_inside(id, r);
         if clicked {
             self.st.active = None;
@@ -945,7 +956,7 @@ impl<'a> Ui<'a> {
         self.ctx.rectangle(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0);
         let _ = self.ctx.clip();
         let fg = if enabled { self.st.palette.text } else { self.st.palette.text_dim };
-        self.text(r.x + 5.0 + dx, r.y + (r.h - 16.0) / 2.0, value, FontKind::Sans, 13.0, fg);
+        self.text(r.x + 5.0 + dx, self.line_top(r, 13.0), value, FontKind::Sans, 13.0, fg);
         if focused {
             let cx = r.x + 5.0 + w_before + dx;
             let cc = self.st.palette.text;
@@ -980,7 +991,7 @@ impl<'a> Ui<'a> {
         let is_open = self.st.open_combo.as_deref() == Some(id);
         self.fill_rrect(r, 4.0, if hovered || is_open { self.st.palette.button_hover } else { self.st.palette.button });
         self.stroke_rrect(r, 4.0, if is_open { self.st.palette.accent } else if hovered { self.st.palette.border_strong } else { self.st.palette.border }, 1.0);
-        self.text(r.x + 6.0, r.y + (r.h - 16.0) / 2.0, current, FontKind::Sans, 13.0, self.st.palette.text);
+        self.text(r.x + 6.0, self.line_top(r, 13.0), current, FontKind::Sans, 13.0, self.st.palette.text);
         // drawn dropdown arrow (the ▾ glyph is missing in some fonts)
         let ax = r.right() - 14.0;
         let ay = r.y + r.h / 2.0;
@@ -1035,7 +1046,7 @@ impl<'a> Ui<'a> {
             if *opt == current {
                 self.draw_check(ir.x + 6.0, ir.y + ir.h / 2.0, fg);
             }
-            self.text(ir.x + 16.0, ir.y + (ir.h - 16.0) / 2.0, opt, FontKind::Sans, 13.0, fg);
+            self.text(ir.x + 16.0, self.line_top(ir, 13.0), opt, FontKind::Sans, 13.0, fg);
             if self.claim_press(&format!("{id}#{i}"), ir) {
                 chosen = Some(i);
             }
@@ -1074,7 +1085,7 @@ impl<'a> Ui<'a> {
                 self.st.open_menu = Some(menu.label.to_string());
                 self.st.open_submenu = None;
             }
-            self.text(r.x + 8.0, y + (bar_h - 16.0) / 2.0 + 1.0, menu.label, FontKind::Sans, 13.0, self.st.palette.text);
+            self.text(r.x + 8.0, self.line_top(r, 13.0), menu.label, FontKind::Sans, 13.0, self.st.palette.text);
             if let Some((px, py)) = self.st.press {
                 if !self.st.press_claimed && r.contains(px, py) {
                     self.st.press_claimed = true;
@@ -1175,10 +1186,10 @@ impl<'a> Ui<'a> {
                             self.draw_check(ix + 3.0, iy + ITEM_H / 2.0, fg);
                         }
                     }
-                    self.text(ix + 24.0, iy + (ITEM_H - 16.0) / 2.0, label, FontKind::Sans, 13.0, fg);
+                    self.text(ix + 24.0, self.line_top(Rect::new(ix, iy, iw, ITEM_H), 13.0), label, FontKind::Sans, 13.0, fg);
                     if !shortcut.is_empty() {
                         let sw = self.measure(shortcut, FontKind::Sans, 13.0);
-                        self.text(ix + iw - sw - 10.0, iy + (ITEM_H - 16.0) / 2.0, shortcut, FontKind::Sans, 13.0, fg);
+                        self.text(ix + iw - sw - 10.0, self.line_top(Rect::new(ix, iy, iw, ITEM_H), 13.0), shortcut, FontKind::Sans, 13.0, fg);
                     }
                     if *enabled {
                         if let Some((px, py)) = self.st.press {
@@ -1205,7 +1216,7 @@ impl<'a> Ui<'a> {
                         self.fill_rrect(Rect::new(r.x, r.y + 1.0, r.w, r.h - 2.0), 4.0, self.st.palette.sel_bg);
                     }
                     let fg = if self.st.open_submenu.as_deref() == Some(id.as_str()) { self.st.palette.on_accent } else { self.st.palette.text };
-                    self.text(ix + 24.0, iy + (ITEM_H - 16.0) / 2.0, label, FontKind::Sans, 13.0, fg);
+                    self.text(ix + 24.0, self.line_top(Rect::new(ix, iy, iw, ITEM_H), 13.0), label, FontKind::Sans, 13.0, fg);
                     // submenu arrow (drawn; ▶ may be missing in some fonts)
                     let ax = ix + iw - 13.0;
                     let ay = iy + ITEM_H / 2.0;
@@ -1304,7 +1315,7 @@ impl<'a> Ui<'a> {
         self.fill_rrect(panel, 8.0, self.st.palette.window);
         self.stroke_rrect(panel, 8.0, self.st.palette.border, 1.0);
         let title_h = 28.0;
-        self.text(panel.x + 12.0, panel.y + (title_h - 16.0) / 2.0 + 1.0, title, FontKind::SansBold, 13.0, self.st.palette.text);
+        self.text(panel.x + 12.0, self.line_top(Rect::new(panel.x, panel.y, panel.w, title_h), 13.0), title, FontKind::SansBold, 13.0, self.st.palette.text);
         let close_r = Rect::new(panel.right() - 30.0, panel.y + 3.0, 24.0, 22.0);
         let closed = self.button("__dialog_close", close_r, "×", true);
         (panel.inset(12.0).with_top(panel.y + title_h + 10.0), closed)
