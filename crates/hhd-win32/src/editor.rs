@@ -240,7 +240,7 @@ pub unsafe extern "system" fn hex_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: i
                         tab.hscroll_bytes = (tab.hscroll_bytes + (step * 4) as i64).clamp(0, bpr as i64);
                     }
                 } else if let Some(tab) = app.active_tab_mut() {
-                    let total_rows = total_rows(tab.doc.len(), bpr);
+                    let total_rows = tab.disp_total_rows(bpr);
                     let max_scroll = total_rows.saturating_sub(tab.visible_rows);
                     let new = (tab.scroll_row as i64 - rows_delta as i64).clamp(0, max_scroll as i64) as u64;
                     tab.scroll_row = new;
@@ -254,7 +254,7 @@ pub unsafe extern "system" fn hex_wndproc(hwnd: HWND, msg: u32, wp: usize, lp: i
                 let code = wp & 0xFFFF;
                 let pos = ((wp >> 16) & 0xFFFF) as i32;
                 if let Some(tab) = app.active_tab_mut() {
-                    let total = total_rows(tab.doc.len(), bpr);
+                    let total = tab.disp_total_rows(bpr);
                     let vis = tab.visible_rows.max(1);
                     let max_scroll = total.saturating_sub(vis);
                     tab.scroll_row = match code as i32 {
@@ -360,7 +360,7 @@ fn caret_screen_point(app: &App, hwnd: HWND) -> POINT {
         let mut p = POINT { x: rc.left + 40, y: rc.top + 60 };
         if let Some(tab) = app.active_tab() {
             let bpr = app.effective_bpr(app.hex_client_w).max(1);
-            let row = (tab.caret / bpr as u64).saturating_sub(tab.scroll_row) as i32;
+            let row = tab.disp_row_of(bpr, tab.caret).saturating_sub(tab.scroll_row) as i32;
             p.y += row * app.row_h;
         }
         ClientToScreen(hwnd, &mut p);

@@ -132,7 +132,8 @@ pub fn pos_to_offset(
         return None;
     };
     let idx = if column == Column::Text { idx.min(bpr as i64 - 1) } else { idx };
-    let slot = row as i128 * bpr as i128 * 2 + idx as i128 * 2 + nibble as i128;
+    let row_va = tab.va_row_start(bpr, row);
+    let slot = row_va as i128 * 2 + idx as i128 * 2 + nibble as i128;
     let slot = slot.clamp(0, tab.doc.len() as i128 * 2);
     Some(((slot / 2) as u64, (slot % 2) as u8, column))
 }
@@ -315,9 +316,36 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
         fill_rect(hdc, 0, row_h - 1, client_w, 1, rgb(200, 200, 200));
 
         let visible_rows = tab.visible_rows.max(1);
-        let first_off = tab.scroll_row * bpr as u64;
-        let want = (visible_rows * bpr as u64).min(doc_len.saturating_sub(first_off));
-        let infos = tab.doc.read_range_info(first_off, want).unwrap_or_default();
+        // RAM folding: display rows map to defined VA rows only;
+        // per-row reads keep the infos indexing (r*bpr+c) uniform.
+        let (first_off, infos) = if tab.doc.is_ram() {
+            let mut v: Vec<hhd_core::document::ByteInfo> = Vec::new();
+            let mut fo: u64 = tab.va_row_start(bpr, tab.scroll_row);
+            for r in 0..visible_rows {
+                let va = match tab.doc.display_row_offset(bpr as u64, tab.scroll_row + r) {
+                    Some(va) => va,
+                    None => break,
+                };
+                if r == 0 {
+                    fo = va;
+                }
+                let mut row_infos = tab.doc.read_range_info(va, bpr as u64).unwrap_or_default();
+                row_infos.resize(
+                    bpr,
+                    hhd_core::document::ByteInfo {
+                        value: 0,
+                        modified: false,
+                        undefined: true,
+                    },
+                );
+                v.extend(row_infos);
+            }
+            (fo, v)
+        } else {
+            let fo = tab.scroll_row * bpr as u64;
+            let want = (visible_rows * bpr as u64).min(doc_len.saturating_sub(fo));
+            (fo, tab.doc.read_range_info(fo, want).unwrap_or_default())
+        };
         let selection = tab.selection_range();
         let mut caret_hex: Option<(i32, i32)> = None; // (x,y)
         let mut caret_text: Option<(i32, i32)> = None;
@@ -327,7 +355,14 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
             if y >= client_h {
                 break;
             }
-            let row_off = first_off + r as u64 * bpr as u64;
+            let row_off = if tab.doc.is_ram() {
+                match tab.doc.display_row_offset(bpr as u64, tab.scroll_row + r) {
+                    Some(va) => va,
+                    None => break,
+                }
+            } else {
+                first_off + r as u64 * bpr as u64
+            };
             if tab.bookmarks.iter().flatten().any(|&bk| bk == row_off) {
                 // orange triangle in the marker column
                 unsafe {
@@ -470,7 +505,7 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
 
         // inspector-range highlight (multi-byte types only, and only
         // while the inspector pane is actually visible)
-        if app.show_inspector && tab.caret < doc_len {
+        if app.show_inspector && tab.caret < doc_len && !tab.doc.is_ram() {
             if let Some((hl_start, hl_len)) = app.inspector_highlight(tab) {
                 let hl_end = (hl_start + hl_len as u64).min(doc_len);
                 if hl_end > hl_start {
@@ -537,7 +572,7 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
                 }
             }
             // EOF caret
-            if tab.caret == doc_len && doc_len > 0 || (doc_len == 0 && tab.caret == 0) {
+            if !tab.doc.is_ram() && (tab.caret == doc_len && doc_len > 0 || (doc_len == 0 && tab.caret == 0)) {
                 let eof_row = doc_len / bpr as u64;
                 let eof_col = (doc_len % bpr as u64) as usize;
                 let r = eof_row as i64 - tab.scroll_row as i64;
@@ -567,10 +602,14 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
         // so it stands apart from the other amber diffs.
         if let Some(cmp) = &app.compare {
             if let Some(&off) = cmp.diffs.get(cmp.idx) {
-                let drow = off / bpr as u64;
+                let (drow, c) = if tab.doc.is_ram() {
+                    let d = tab.disp_row_of(bpr, off);
+                    (d, (off - tab.va_row_start(bpr, d)) as usize)
+                } else {
+                    (off / bpr as u64, (off % bpr as u64) as usize)
+                };
                 let r = drow as i64 - tab.scroll_row as i64;
                 if r >= 0 && (r as u64) < visible_rows {
-                    let c = (off % bpr as u64) as usize;
                     let y = row_h + r as i32 * row_h;
                     let frame = |x0: i32, wdt: i32| {
                         fill_rect(hdc, x0 - 1, y + 1, wdt + 2, 2, COL_DIFF_FRAME);

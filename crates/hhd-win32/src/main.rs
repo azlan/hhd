@@ -1080,7 +1080,7 @@ impl App {
         }
         let Some(tab) = self.active_tab() else { return };
         let bpr = self.effective_bpr(cw).max(1);
-        let total = editor::total_rows(tab.doc.len(), bpr);
+        let total = tab.disp_total_rows(bpr);
         let vis = tab.visible_rows.max(1);
         unsafe {
             let mut info = SCROLLINFO {

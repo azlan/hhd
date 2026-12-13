@@ -1094,7 +1094,61 @@ impl Editor {
         Some((lo / 2, ((hi + 1) / 2).min(self.len())))
     }
 
+    /// Display-row helpers for RAM folding (undefined rows skipped).
+    fn disp_row_of(&self, off: u64) -> u64 {
+        let bpr = self.metrics.bpr.max(1);
+        if self.doc.is_ram() {
+            self.doc.offset_display_row(bpr, off)
+        } else {
+            off / bpr
+        }
+    }
+
+    fn va_row_start(&self, disp_row: u64) -> u64 {
+        let bpr = self.metrics.bpr.max(1);
+        if self.doc.is_ram() {
+            self.doc.display_row_offset(bpr, disp_row).unwrap_or(self.len())
+        } else {
+            disp_row * bpr
+        }
+    }
+
+    fn disp_total_rows(&self) -> u64 {
+        let bpr = self.metrics.bpr.max(1);
+        if self.doc.is_ram() {
+            self.doc.display_row_count(bpr)
+        } else if self.len() == 0 {
+            1
+        } else {
+            self.len().div_ceil(bpr)
+        }
+    }
+
     fn move_plain(&mut self, delta: i64) {
+        if self.doc.is_ram() {
+            if delta >= 0 {
+                let mut t = self.caret + 1;
+                while t < self.len() && self.doc.is_undefined(t) {
+                    t += 1;
+                }
+                self.caret = t.min(self.len());
+                self.slot = 0;
+            } else if self.slot == 1 && delta == -1 {
+                self.slot = 0;
+            } else {
+                let mut t = self.caret;
+                while t > 0 {
+                    t -= 1;
+                    if !self.doc.is_undefined(t) {
+                        break;
+                    }
+                }
+                self.caret = t;
+                self.slot = 0;
+            }
+            self.anchor = None;
+            return;
+        }
         if delta >= 0 {
             self.caret = (self.caret as i64 + delta).clamp(0, self.len() as i64) as u64;
             self.slot = 0;
@@ -1108,6 +1162,25 @@ impl Editor {
     }
 
     fn move_slot(&mut self, delta: i64, extend: bool) {
+        if self.doc.is_ram() {
+            if extend && self.anchor.is_none() {
+                self.anchor = Some(self.caret_g());
+            }
+            if !extend {
+                self.anchor = None;
+            }
+            let len2 = (self.len() * 2) as i64;
+            let mut g = (self.caret_g() as i64 + delta).clamp(0, len2);
+            let step = delta.signum();
+            while g > 0 && g < len2 && self.doc.is_undefined((g / 2) as u64) {
+                g += step;
+            }
+            self.set_caret_g(g as u64);
+            if extend && self.anchor == Some(self.caret_g()) {
+                self.anchor = None;
+            }
+            return;
+        }
         if extend && self.anchor.is_none() {
             self.anchor = Some(self.caret_g());
         }
@@ -1141,17 +1214,15 @@ impl Editor {
         self.caret = off.min(self.len());
         self.slot = 0;
         self.anchor = None;
-        let bpr = self.metrics.bpr.max(1);
         let vis = self.metrics.rows.max(1);
-        let row = self.caret / bpr;
-        let total = if self.len() == 0 { 1 } else { self.len().div_ceil(bpr) };
+        let row = self.disp_row_of(self.caret);
+        let total = self.disp_total_rows().max(1);
         let max_scroll = total.saturating_sub(vis);
         self.scroll_row = row.saturating_sub(vis / 2).min(max_scroll);
     }
 
     fn ensure_visible(&mut self) {
-        let bpr = self.metrics.bpr.max(1);
-        let row = self.caret / bpr;
+        let row = self.disp_row_of(self.caret);
         let rows = self.metrics.rows.max(1);
         if row < self.scroll_row {
             self.scroll_row = row;
@@ -1234,11 +1305,15 @@ impl Editor {
     fn caret_screen_pos(&self) -> Option<(f64, f64)> {
         let m = &self.metrics;
         let bpr = m.bpr.max(1);
-        let row = self.caret / bpr;
+        let row = self.disp_row_of(self.caret);
         if row < self.scroll_row || row >= self.scroll_row + m.rows {
             return None;
         }
-        let idx = self.caret % bpr;
+        let idx = if self.doc.is_ram() {
+            self.caret - self.va_row_start(row)
+        } else {
+            self.caret % bpr
+        };
         let x = if self.text_col {
             self.byte_text_x(idx)
         } else {
@@ -1272,7 +1347,7 @@ impl Editor {
             return None;
         }
         let row = self.scroll_row + rowf.floor() as u64;
-        let row_start = row * m.bpr;
+        let row_start = self.va_row_start(row);
         let vis_count = if m.vis == 0 && m.hscroll == 0 { m.bpr } else { m.vis };
         if vis_count == 0 {
             return None;
@@ -1439,7 +1514,14 @@ impl Editor {
         let mut cur_text: Option<(f64, f64)> = None;
         for r in 0..rows {
             let row_idx = self.scroll_row + r;
-            let row_start = row_idx * bpr;
+            let row_start = if self.doc.is_ram() {
+                match self.doc.display_row_offset(bpr, row_idx) {
+                    Some(va) => va,
+                    None => break,
+                }
+            } else {
+                row_idx * bpr
+            };
             if row_start > self.len() {
                 break;
             }
@@ -1603,7 +1685,7 @@ impl Editor {
 
         // Inspector byte-range highlight: blue outline around the
         // selected row's bytes, segmented per row (both columns).
-        if let Some((hstart, hlen)) = highlight {
+        if let Some((hstart, hlen)) = highlight.filter(|_| !self.doc.is_ram()) {
             let hend = hstart + hlen;
             ctx.set_source_rgb(61.0 / 255.0, 174.0 / 255.0, 233.0 / 255.0);
             ctx.set_line_width(1.5);
@@ -1636,10 +1718,10 @@ impl Editor {
         // caret (blinking bar; steady dashed ghost in the inactive
         // column). Hidden entirely while a dialog/text field owns
         // the keyboard (show_caret = false from the App).
-        let caret_row = self.caret / bpr;
+        let caret_row = self.disp_row_of(self.caret);
         let caret_idx = self
             .caret
-            .checked_sub(caret_row * bpr + hs)
+            .checked_sub(self.va_row_start(caret_row) + hs)
             .filter(|d| *d < vis);
         if show_caret
             && caret_row >= self.scroll_row
@@ -1697,7 +1779,7 @@ impl Editor {
             let sb = self.metrics.sb_rect;
             if sb.h > 0.0 {
                 fill_rounded_ctx(ctx, Rect::new(sb.x + 1.0, sb.y + 2.0, sb.w - 2.0, (sb.h - 4.0).max(0.0)), 4.0, (233.0 / 255.0, 238.0 / 255.0, 241.0 / 255.0));
-                let total_rows = (self.len() / bpr).saturating_add(1);
+                let total_rows = self.disp_total_rows();
                 let max_scroll = total_rows.saturating_sub(rows);
                 let thumb_h = if total_rows > 0 {
                     ((rows as f64 / total_rows as f64) * sb.h).clamp(20.0, sb.h)
@@ -4400,7 +4482,9 @@ impl App {
             }
             Action::MemorySections => {
                 if !self.editor().doc.is_ram() {
-                    self.status_msg = Some("Memory sections are available in RAM documents".to_string());
+                    self.dialog = Some(Dialog::Info {
+                        text: "Memory sections are available in RAM documents only.\nOpen main memory first (Tools > Open main memory...).".to_string(),
+                    });
                     self.dirty = true;
                 } else {
                     let caret = self.editor().caret;
@@ -5115,15 +5199,37 @@ impl App {
                 self.move_rows(r, shift)
             }
             s if s == KEY_Home => {
-                let bpr = self.editor().metrics.bpr.max(1);
-                let c = self.editor().caret;
-                self.active_editor().move_byte_abs(c - c % bpr, 0, shift);
+                if self.editor().doc.is_ram() {
+                    let ed = self.editor();
+                    let t = ed.va_row_start(ed.disp_row_of(ed.caret));
+                    self.active_editor().move_byte_abs(t, 0, shift);
+                } else {
+                    let bpr = self.editor().metrics.bpr.max(1);
+                    let c = self.editor().caret;
+                    self.active_editor().move_byte_abs(c - c % bpr, 0, shift);
+                }
             }
             s if s == KEY_End => {
-                let bpr = self.editor().metrics.bpr.max(1);
-                let c = self.editor().caret;
-                let end = (c - c % bpr + bpr).min(self.editor().len());
-                self.active_editor().move_byte_abs(end, 0, shift);
+                if self.editor().doc.is_ram() {
+                    let ed = self.editor();
+                    let bpr = ed.metrics.bpr.max(1);
+                    let row_start = ed.va_row_start(ed.disp_row_of(ed.caret));
+                    let mut end = (row_start + bpr).min(ed.len());
+                    if let Some((s, l)) = ed
+                        .doc
+                        .defined_ranges()
+                        .into_iter()
+                        .find(|(s, l)| row_start >= *s && row_start < s + l)
+                    {
+                        end = end.min(s + l);
+                    }
+                    self.active_editor().move_byte_abs(end, 0, shift);
+                } else {
+                    let bpr = self.editor().metrics.bpr.max(1);
+                    let c = self.editor().caret;
+                    let end = (c - c % bpr + bpr).min(self.editor().len());
+                    self.active_editor().move_byte_abs(end, 0, shift);
+                }
             }
             s if s == KEY_Insert => {
                 if shift {
@@ -5231,6 +5337,33 @@ impl App {
     }
 
     fn move_rows(&mut self, delta: i64, shift: bool) {
+        if self.tabs[self.active].doc.is_ram() {
+            let ed = &mut self.tabs[self.active];
+            let total = ed.disp_total_rows();
+            if total > 0 {
+                let bpr = ed.metrics.bpr.max(1);
+                let cur = ed.disp_row_of(ed.caret);
+                let target_disp =
+                    (cur as i64 + delta).clamp(0, total.saturating_sub(1) as i64) as u64;
+                if let Some(row_start) = ed.doc.display_row_offset(bpr, target_disp) {
+                    let col = ed.caret % bpr;
+                    let mut target = row_start + col;
+                    if let Some((s, l)) = ed
+                        .doc
+                        .defined_ranges()
+                        .into_iter()
+                        .find(|(s, l)| row_start >= *s && row_start < s + l)
+                    {
+                        target = target.min(s + l);
+                    }
+                    let slot = ed.slot;
+                    ed.move_byte_abs(target, slot, shift);
+                    ed.ensure_visible();
+                }
+            }
+            self.dirty = true;
+            return;
+        }
         let ed = &mut self.tabs[self.active];
         let bpr = ed.metrics.bpr.max(1) as i64;
         let slot = ed.slot;
@@ -5799,8 +5932,7 @@ impl App {
     fn scroll_from_sb(&mut self, tab: usize, py: f64) {
         let ed = &mut self.tabs[tab];
         let sb = ed.metrics.sb_rect;
-        let bpr = ed.metrics.bpr.max(1);
-        let total = (ed.len() / bpr).saturating_add(1);
+        let total = ed.disp_total_rows();
         let max_scroll = total.saturating_sub(ed.metrics.rows);
         let ratio = ((py - sb.y) / sb.h.max(1.0)).clamp(0.0, 1.0);
         ed.scroll_row = ((ratio * total as f64) as u64).min(max_scroll);
@@ -6928,7 +7060,7 @@ impl App {
                     let bpr = ed.metrics.bpr.max(1) as i64;
                     ed.hscroll_bytes = (ed.hscroll_bytes + steps).clamp(0, bpr);
                 } else {
-                    let max_row = (ed.len() / ed.metrics.bpr.max(1)).saturating_add(1);
+                    let max_row = ed.disp_total_rows();
                     let cur = ed.scroll_row as i64;
                     ed.scroll_row = (cur + steps * 3).clamp(0, max_row as i64) as u64;
                 }

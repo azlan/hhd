@@ -184,19 +184,53 @@ impl Tab {
     /// (Go-to behaviour), clamped to the document's scroll range.
     pub fn move_to_centered(&mut self, offset: Offset, bpr: usize) {
         self.move_to(offset, bpr, false);
-        let bpru = bpr.max(1) as u64;
         let vis = self.visible_rows.max(1);
-        let row = self.caret / bpru;
-        let total = if self.doc.len() == 0 { 1 } else { self.doc.len().div_ceil(bpru) };
+        let row = self.disp_row_of(bpr, self.caret);
+        let total = self.disp_total_rows(bpr).max(1);
         let max_scroll = total.saturating_sub(vis);
         self.scroll_row = row.saturating_sub(vis / 2).min(max_scroll);
     }
 
+    // RAM folding helpers: next/prev defined byte (slot 0).
+    fn ram_next_defined(&self, from: Offset) -> Offset {
+        let len = self.doc.len();
+        let mut t = from.saturating_add(1);
+        while t < len && self.doc.is_undefined(t) {
+            t += 1;
+        }
+        t
+    }
+
+    fn ram_prev_defined(&self, from: Offset) -> Offset {
+        let mut t = from;
+        while t > 0 {
+            t -= 1;
+            if !self.doc.is_undefined(t) {
+                return t;
+            }
+        }
+        0
+    }
+
     pub fn plain_right(&mut self, bpr: usize, extend: bool) {
+        if self.doc.is_ram() {
+            let t = self.ram_next_defined(self.caret);
+            self.apply_slot_move(t, 0, extend, bpr);
+            return;
+        }
         self.apply_slot_move(self.caret + 1, 0, extend, bpr);
     }
 
     pub fn plain_left(&mut self, bpr: usize, extend: bool) {
+        if self.doc.is_ram() {
+            if self.nibble_pos == 1 {
+                self.apply_slot_move(self.caret, 0, extend, bpr);
+            } else {
+                let t = self.ram_prev_defined(self.caret);
+                self.apply_slot_move(t, 0, extend, bpr);
+            }
+            return;
+        }
         if self.nibble_pos == 1 {
             self.apply_slot_move(self.caret, 0, extend, bpr);
         } else {
@@ -205,16 +239,64 @@ impl Tab {
     }
 
     pub fn ctrl_right(&mut self, bpr: usize, extend: bool) {
+        if self.doc.is_ram() {
+            if self.nibble_pos == 0 && !self.doc.is_undefined(self.caret) {
+                self.apply_slot_move(self.caret, 1, extend, bpr);
+            } else {
+                let t = self.ram_next_defined(self.caret);
+                self.apply_slot_move(t, 0, extend, bpr);
+            }
+            return;
+        }
         let s = self.slot() + 1;
         self.set_slot(s, extend, bpr);
     }
 
     pub fn ctrl_left(&mut self, bpr: usize, extend: bool) {
+        if self.doc.is_ram() {
+            if self.nibble_pos == 1 {
+                self.apply_slot_move(self.caret, 0, extend, bpr);
+            } else {
+                let t = self.ram_prev_defined(self.caret);
+                self.apply_slot_move(t, 1, extend, bpr);
+            }
+            return;
+        }
         let s = self.slot() - 1;
         self.set_slot(s, extend, bpr);
     }
 
+    /// RAM folding: move by display rows (undefined VA rows skipped).
+    fn ram_move_display_rows(&mut self, delta_rows: i64, bpr: usize, extend: bool) {
+        let bpru = bpr.max(1) as u64;
+        let total = self.doc.display_row_count(bpru);
+        if total == 0 {
+            return;
+        }
+        let cur = self.doc.offset_display_row(bpru, self.caret);
+        let target_disp = (cur as i64 + delta_rows).clamp(0, total.saturating_sub(1) as i64) as u64;
+        if let Some(row_start) = self.doc.display_row_offset(bpru, target_disp) {
+            let col = self.caret % bpru;
+            let mut target = row_start + col;
+            // Clamp into the defined range overlapping this row.
+            if let Some((s, l)) = self
+                .doc
+                .defined_ranges()
+                .into_iter()
+                .find(|(s, l)| row_start >= *s && row_start < s + l)
+            {
+                target = target.min(s + l);
+            }
+            let pos = self.nibble_pos;
+            self.apply_slot_move(target, pos, extend, bpr);
+        }
+    }
+
     pub fn move_vertical(&mut self, down: bool, bpr: usize, extend: bool) {
+        if self.doc.is_ram() {
+            self.ram_move_display_rows(if down { 1 } else { -1 }, bpr, extend);
+            return;
+        }
         let bpru = bpr.max(1) as u64;
         let target = if down {
             self.caret + bpru
@@ -226,6 +308,12 @@ impl Tab {
     }
 
     pub fn move_home(&mut self, bpr: usize, extend: bool) {
+        if self.doc.is_ram() {
+            let disp = self.disp_row_of(bpr, self.caret);
+            let row_start = self.va_row_start(bpr, disp);
+            self.apply_slot_move(row_start, 0, extend, bpr);
+            return;
+        }
         let bpru = bpr.max(1) as u64;
         let row_start = (self.caret / bpru) * bpru;
         self.apply_slot_move(row_start, 0, extend, bpr);
@@ -233,12 +321,33 @@ impl Tab {
 
     /// HxD End: caret moves to *after* the last byte of the row.
     pub fn move_end(&mut self, bpr: usize, extend: bool) {
+        if self.doc.is_ram() {
+            let bpru = bpr.max(1) as u64;
+            let disp = self.disp_row_of(bpr, self.caret);
+            let row_start = self.va_row_start(bpr, disp);
+            let mut target = row_start + bpru;
+            if let Some((s, l)) = self
+                .doc
+                .defined_ranges()
+                .into_iter()
+                .find(|(s, l)| row_start >= *s && row_start < s + l)
+            {
+                target = target.min(s + l);
+            }
+            self.apply_slot_move(target, 0, extend, bpr);
+            return;
+        }
         let bpru = bpr.max(1) as u64;
         let row_start = (self.caret / bpru) * bpru;
         self.apply_slot_move(row_start + bpru, 0, extend, bpr);
     }
 
     pub fn move_page(&mut self, down: bool, bpr: usize, extend: bool) {
+        if self.doc.is_ram() {
+            let delta = self.visible_rows.max(1) as i64;
+            self.ram_move_display_rows(if down { delta } else { -delta }, bpr, extend);
+            return;
+        }
         let bpru = bpr.max(1) as u64;
         let delta = bpru * self.visible_rows.max(1);
         let target = if down {
@@ -250,9 +359,39 @@ impl Tab {
         self.apply_slot_move(target, pos, extend, bpr);
     }
 
+    /// Display row for a VA offset (RAM docs fold undefined rows:
+    /// display rows count defined VA rows only; file docs: VA row).
+    pub fn disp_row_of(&self, bpr: usize, off: Offset) -> u64 {
+        if self.doc.is_ram() {
+            self.doc.offset_display_row(bpr.max(1) as u64, off)
+        } else {
+            off / bpr.max(1) as u64
+        }
+    }
+
+    /// VA start of a display row.
+    pub fn va_row_start(&self, bpr: usize, disp_row: u64) -> Offset {
+        if self.doc.is_ram() {
+            self.doc
+                .display_row_offset(bpr.max(1) as u64, disp_row)
+                .unwrap_or(self.doc.len())
+        } else {
+            disp_row * bpr.max(1) as u64
+        }
+    }
+
+    pub fn disp_total_rows(&self, bpr: usize) -> u64 {
+        if self.doc.is_ram() {
+            self.doc.display_row_count(bpr.max(1) as u64)
+        } else if self.doc.len() == 0 {
+            1
+        } else {
+            self.doc.len().div_ceil(bpr.max(1) as u64)
+        }
+    }
+
     pub fn ensure_visible(&mut self, bpr: usize) {
-        let bpru = bpr.max(1) as u64;
-        let row = self.caret / bpru;
+        let row = self.disp_row_of(bpr, self.caret);
         let vis = self.visible_rows.max(1);
         if row < self.scroll_row {
             self.scroll_row = row;
