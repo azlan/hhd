@@ -20,6 +20,10 @@ use std::fmt;
 #[derive(Debug, Clone)]
 pub enum Value {
     Int(i128),
+    /// Unsigned 128-bit integer (signed fields use two's-complement bits).
+    /// Decoding and comparison/to_s are supported; arithmetic reports a
+    /// clear error rather than truncating to the engine's i128.
+    WideInt(u128),
     /// Floating-point number (float literal or float field). Compared
     /// bitwise so `Eq` stays total (0.0 != -0.0, NaN == NaN here).
     Float(f64),
@@ -38,6 +42,13 @@ impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::WideInt(a), Self::WideInt(b)) => a == b,
+            (Self::WideInt(a), Self::Int(b)) | (Self::Int(b), Self::WideInt(a)) => {
+                *a == (*b as u128)
+            }
+            (Self::WideInt(a), Self::Bool(b)) | (Self::Bool(b), Self::WideInt(a)) => {
+                *a == u128::from(*b)
+            }
             (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::Str(a), Self::Str(b)) => a == b,
@@ -73,6 +84,7 @@ impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Int(v) => write!(f, "{v}"),
+            Self::WideInt(v) => write!(f, "{v}"),
             Self::Float(v) => write!(f, "{v}"),
             Self::Bool(v) => write!(f, "{}", if *v { "true" } else { "false" }),
             Self::Str(v) => write!(f, "\"{v}\""),
@@ -113,6 +125,8 @@ impl Scope {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BinOp {
+    /// Comma operator: evaluates both sides, yields the right one.
+    Comma,
     Add,
     Sub,
     Mul,
@@ -136,6 +150,7 @@ enum BinOp {
 impl BinOp {
     fn text(self) -> &'static str {
         match self {
+            Self::Comma => ",",
             Self::Add => "+",
             Self::Sub => "-",
             Self::Mul => "*",
@@ -403,8 +418,13 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
     Ok(out)
 }
 
+/// Binding power of the comma operator: looser than a ternary, but
+/// tighter than a statement separator. Call arguments parse above it.
+const COMMA_BP: u8 = 5;
+
 fn binding_power(tok: &Tok) -> Option<(u8, BinOp)> {
     let (bp, op) = match tok {
+        Tok::Sym(s) if s == "," => (COMMA_BP, BinOp::Comma),
         Tok::Word(w) if w == "or" => (20, BinOp::Or),
         Tok::Word(w) if w == "and" => (30, BinOp::And),
         Tok::Sym(s) if s == "==" => (40, BinOp::Eq),
@@ -484,7 +504,7 @@ impl Parser {
                         self.take();
                     } else {
                         loop {
-                            args.push(self.parse_bp(0)?);
+                            args.push(self.parse_bp(COMMA_BP + 1)?);
                             match self.take() {
                                 Some(Tok::Sym(s)) if s == "," => continue,
                                 Some(Tok::Sym(s)) if s == ")" => break,
@@ -523,7 +543,7 @@ impl Parser {
                     break;
                 }
                 self.take();
-                let yes = self.parse_bp(0)?;
+                let yes = self.parse_bp(COMMA_BP + 1)?;
                 self.expect(":")?;
                 let no = self.parse_bp(10)?;
                 lhs = Node::Ternary {
@@ -611,7 +631,7 @@ impl Parser {
                         self.take();
                     } else {
                         loop {
-                            args.push(self.parse_bp(0)?);
+                            args.push(self.parse_bp(COMMA_BP + 1)?);
                             match self.take() {
                                 Some(Tok::Sym(s)) if s == "," => continue,
                                 Some(Tok::Sym(s)) if s == ")" => break,
@@ -646,7 +666,7 @@ impl Parser {
                     self.take();
                 } else {
                     loop {
-                        items.push(self.parse_bp(0)?);
+                        items.push(self.parse_bp(COMMA_BP + 1)?);
                         match self.take() {
                             Some(Tok::Sym(s)) if s == "," => continue,
                             Some(Tok::Sym(s)) if s == "]" => break,
@@ -846,8 +866,24 @@ pub(crate) struct FnParam {
     pub(crate) ty: VarType,
 }
 
+/// A local placed pattern declaration (Type name @ expr;) inside a fn
+/// body. The pattern is decoded at the placed offset when the statement
+/// executes; the decoded node's fields become members of the local struct
+/// variable.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PlacedDecl {
+    pub(crate) name: String,
+    pub(crate) type_name: String,
+    pub(crate) place: Expr,
+    /// True for a user pattern type; false for an engine primitive.
+    pub(crate) user_type: bool,
+    pub(crate) line: usize,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum FnStmt {
+    /// Decode a pattern at a placement inside a fn body (see PlacedDecl).
+    PlacedDecl(PlacedDecl),
     Decl {
         name: String,
         ty: VarType,
@@ -881,9 +917,41 @@ pub(crate) enum FnStmt {
         step: Option<Box<FnStmt>>,
         body: Vec<FnStmt>,
     },
+    /// Range-for (`for (x in array) { ... }`): binds one element per
+    /// iteration in a fresh scope.
+    ForIn {
+        var: String,
+        iterable: Expr,
+        body: Vec<FnStmt>,
+    },
     Return(Option<Expr>),
     Break,
     Continue,
+}
+
+/// Elements of a range-for iterable: arrays/lists, bytes, strings and
+/// struct fields (sorted by name so enum-style iteration is deterministic).
+pub(crate) fn value_items(value: Value, what: &str) -> Result<Vec<Value>, String> {
+    match value {
+        Value::List(items) => Ok(items),
+        Value::Bytes(bytes) => Ok(bytes
+            .into_iter()
+            .map(|b| Value::Int(i128::from(b)))
+            .collect()),
+        Value::Str(s) => Ok(s
+            .chars()
+            .map(|c| Value::Int(i128::from(c as u32)))
+            .collect()),
+        Value::Struct(s) => {
+            let mut fields: Vec<_> = s.fields.into_iter().collect();
+            fields.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok(fields.into_iter().map(|(_, value)| value).collect())
+        }
+        other => Err(format!(
+            "'for {what} in ...' needs an array, string, bytes or struct, got {}",
+            short_kind(&other)
+        )),
+    }
 }
 
 /// Hard cap on iterations of any single loop execution in a .hexpat fn
@@ -1721,6 +1789,9 @@ impl Env {
     fn exec_fn_stmts(&mut self, stmts: &[FnStmt], fname: &str) -> Result<FnFlow, String> {
         for stmt in stmts {
             match stmt {
+                FnStmt::PlacedDecl(decl) => {
+                    crate::template::decode_fn_placed(self, decl)?;
+                }
                 FnStmt::Decl { name, ty, init } => {
                     let value = match init {
                         Some(expr) => Some(self.eval(expr)?),
@@ -1825,6 +1896,31 @@ impl Env {
                     match outcome? {
                         FnFlow::Normal | FnFlow::Break => {}
                         flow => return Ok(flow),
+                    }
+                }
+                FnStmt::ForIn {
+                    var,
+                    iterable,
+                    body,
+                } => {
+                    let items = value_items(self.eval(iterable)?, var)?;
+                    let mut iterations: u64 = 0;
+                    for item in items {
+                        iterations += 1;
+                        if iterations > MAX_FN_LOOP_ITERATIONS {
+                            return Err(loop_limit_error(fname));
+                        }
+                        self.push();
+                        let outcome = (|| -> Result<FnFlow, String> {
+                            self.declare_var(var, VarType::Any, Some(item))?;
+                            self.exec_fn_stmts(body, fname)
+                        })();
+                        self.pop();
+                        match outcome? {
+                            FnFlow::Normal | FnFlow::Continue => {}
+                            FnFlow::Break => break,
+                            flow @ FnFlow::Return(_) => return Ok(flow),
+                        }
                     }
                 }
                 FnStmt::Return(expr) => {
@@ -2434,12 +2530,17 @@ fn call_method(base: Value, method: &str, _args: &[Value]) -> Result<Value, Stri
             Value::Str(s) => Value::Str(s),
             Value::Bytes(bytes) => Value::Str(String::from_utf8_lossy(&bytes).into_owned()),
             Value::Int(v) => Value::Str(v.to_string()),
+            Value::WideInt(v) => Value::Str(v.to_string()),
             Value::Float(v) => Value::Str(v.to_string()),
             Value::Bool(v) => Value::Str(v.to_string()),
             other => return Err(format!("to_s is not defined for {}", short_kind(&other))),
         }),
         "to_i" => match base {
             Value::Int(v) => Ok(Value::Int(v)),
+            Value::WideInt(v) => v
+                .try_into()
+                .map(Value::Int)
+                .map_err(|_| format!("128-bit value {v} is too large for to_i")),
             // Float -> int truncates toward zero, like Kaitai/Python.
             Value::Float(v) => Ok(Value::Int(v as i128)),
             Value::Bool(v) => Ok(Value::Int(i128::from(v))),
@@ -2583,6 +2684,13 @@ fn normalize_var_value(ty: &VarType, value: Value, name: &str) -> Result<Value, 
         VarType::UInt(bits) | VarType::SInt(bits) => {
             let v = match &value {
                 Value::Int(v) => *v,
+                Value::WideInt(v) if *v <= i128::MAX as u128 => *v as i128,
+                Value::WideInt(v) => {
+                    return Err(format!(
+                        "128-bit value {v} does not fit in {} variable '{name}'",
+                        ty.display()
+                    ))
+                }
                 Value::Bool(b) => i128::from(*b),
                 _ => return Err(mismatch(&value)),
             };
@@ -2597,6 +2705,7 @@ fn normalize_var_value(ty: &VarType, value: Value, name: &str) -> Result<Value, 
         }
         VarType::Float(_) => match value {
             Value::Float(f) => Ok(Value::Float(f)),
+            Value::WideInt(v) => Ok(Value::Float(v as f64)),
             Value::Int(v) => Ok(Value::Float(v as f64)),
             Value::Bool(b) => Ok(Value::Float(f64::from(b))),
             other => Err(mismatch(&other)),
@@ -2609,6 +2718,7 @@ fn normalize_var_value(ty: &VarType, value: Value, name: &str) -> Result<Value, 
         },
         VarType::Str => match value {
             Value::Str(s) => Ok(Value::Str(s)),
+            Value::WideInt(v) => Ok(Value::Str(v.to_string())),
             Value::Int(v) => {
                 let c = u32::try_from(v)
                     .ok()
@@ -2620,6 +2730,7 @@ fn normalize_var_value(ty: &VarType, value: Value, name: &str) -> Result<Value, 
         },
         VarType::Bytes => match value {
             Value::Bytes(b) => Ok(Value::Bytes(b)),
+            Value::WideInt(v) => Ok(Value::Bytes(v.to_le_bytes().to_vec())),
             Value::Str(s) => Ok(Value::Bytes(s.into_bytes())),
             other => Err(mismatch(&other)),
         },
@@ -2648,7 +2759,7 @@ fn int_range(signed: bool, bits: u32) -> (i128, i128) {
 /// widen a float variable).
 fn auto_normalize(current: Value, computed: Value, name: &str) -> Result<Value, String> {
     let family = |v: &Value| match v {
-        Value::Int(_) | Value::Bool(_) => 0,
+        Value::Int(_) | Value::Bool(_) | Value::WideInt(_) => 0,
         Value::Float(_) => 1,
         Value::Str(_) => 2,
         Value::Bytes(_) => 3,
@@ -2657,7 +2768,10 @@ fn auto_normalize(current: Value, computed: Value, name: &str) -> Result<Value, 
     };
     match (&current, &computed) {
         (Value::Float(_), Value::Int(v)) => Ok(Value::Float(*v as f64)),
+        (Value::Float(_), Value::WideInt(v)) => Ok(Value::Float(*v as f64)),
         (Value::Int(_), Value::Bool(b)) => Ok(Value::Int(i128::from(*b))),
+        (Value::WideInt(_), Value::Int(v)) => Ok(Value::WideInt(*v as u128)),
+        (Value::Int(_), Value::WideInt(v)) => Ok(Value::WideInt(*v as u128)),
         _ if family(&current) == family(&computed) => Ok(computed),
         _ => Err(format!(
             "type mismatch: cannot assign {} value {} to auto variable '{name}' (currently {})",
@@ -2670,6 +2784,9 @@ fn auto_normalize(current: Value, computed: Value, name: &str) -> Result<Value, 
 fn as_int(value: Value, op: &str) -> Result<i128, String> {
     match value {
         Value::Int(v) => Ok(v),
+        Value::WideInt(_) => Err(format!(
+            "128-bit arithmetic is not supported by the template engine"
+        )),
         Value::Float(_) => Err(format!("operator '{op}' requires an integer, got a float")),
         // .hexpat treats bool as a 1-byte C-like integer in arithmetic.
         Value::Bool(v) => Ok(i128::from(v)),
@@ -2686,6 +2803,7 @@ fn as_int(value: Value, op: &str) -> Result<i128, String> {
 fn as_number(value: &Value) -> Option<f64> {
     match value {
         Value::Int(v) => Some(*v as f64),
+        Value::WideInt(v) => Some(*v as f64),
         Value::Float(v) => Some(*v),
         Value::Bool(v) => Some(f64::from(*v)),
         _ => None,
@@ -2696,6 +2814,7 @@ fn short_kind(value: &Value) -> &'static str {
     match value {
         Value::Float(_) => "a float",
         Value::Int(_) | Value::Bool(_) => "a number",
+        Value::WideInt(_) => "a 128-bit integer",
         Value::Str(_) => "a string",
         Value::Bytes(_) => "bytes",
         Value::List(_) => "a list",
@@ -2706,6 +2825,7 @@ fn short_kind(value: &Value) -> &'static str {
 fn truthy(value: &Value) -> bool {
     match value {
         Value::Int(v) => *v != 0,
+        Value::WideInt(v) => *v != 0,
         Value::Float(v) => *v != 0.0,
         Value::Bool(v) => *v,
         Value::Str(s) => !s.is_empty(),
@@ -2740,6 +2860,18 @@ pub fn is_truthy(value: Value) -> bool {
     truthy(&value)
 }
 
+/// Integer view of a comparison operand for 128-bit comparisons. Negative
+/// i128 values map to their two's-complement u128 bits, matching how
+/// signed 128-bit fields are stored.
+fn wide_number(value: &Value) -> Option<u128> {
+    match value {
+        Value::WideInt(v) => Some(*v),
+        Value::Int(v) => Some(*v as u128),
+        Value::Bool(v) => Some(u128::from(*v)),
+        _ => None,
+    }
+}
+
 fn eval_binary(op: BinOp, left: Value, right: Value) -> Result<Value, String> {
     // String concatenation (`"0" + second.to_s`, dos_datetime padding).
     if op == BinOp::Add {
@@ -2748,9 +2880,19 @@ fn eval_binary(op: BinOp, left: Value, right: Value) -> Result<Value, String> {
         }
     }
     match op {
+        // Both operands are already evaluated by eval_node; only the
+        // last value of a comma sequence is observable.
+        BinOp::Comma => Ok(right),
         BinOp::And => Ok(Value::Bool(truthy(&left) && truthy(&right))),
         BinOp::Or => Ok(Value::Bool(truthy(&left) || truthy(&right))),
         BinOp::Eq | BinOp::Ne => {
+            if matches!(left, Value::WideInt(_)) || matches!(right, Value::WideInt(_)) {
+                let equal = match (wide_number(&left), wide_number(&right)) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => false,
+                };
+                return Ok(Value::Bool(if op == BinOp::Eq { equal } else { !equal }));
+            }
             // Mixed int/float equality compares numerically (2.0 == 2).
             let numeric_eq = if matches!(left, Value::Float(_)) || matches!(right, Value::Float(_)) {
                 match (as_number(&left), as_number(&right)) {
@@ -2787,6 +2929,28 @@ fn eval_binary(op: BinOp, left: Value, right: Value) -> Result<Value, String> {
             Ok(Value::Bool(if op == BinOp::Eq { equal } else { !equal }))
         }
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            if matches!(left, Value::WideInt(_)) || matches!(right, Value::WideInt(_)) {
+                let bad = |v: &Value| match v {
+                    Value::Float(_) => Some("cannot compare a 128-bit integer with a float".to_string()),
+                    other if wide_number(other).is_none() => Some(format!(
+                        "operator '{}' cannot be applied to {}",
+                        op.text(),
+                        short_kind(other)
+                    )),
+                    _ => None,
+                };
+                if let Some(message) = bad(&left).or_else(|| bad(&right)) {
+                    return Err(message);
+                }
+                let a = wide_number(&left).unwrap();
+                let b = wide_number(&right).unwrap();
+                return Ok(Value::Bool(match op {
+                    BinOp::Lt => a < b,
+                    BinOp::Le => a <= b,
+                    BinOp::Gt => a > b,
+                    _ => a >= b,
+                }));
+            }
             if matches!(left, Value::Float(_)) || matches!(right, Value::Float(_)) {
                 let (av, bv) = (&left, &right);
                 let a = as_number(av).ok_or_else(|| match av {
@@ -2902,6 +3066,16 @@ mod tests {
             .unwrap_or_else(|e| panic!("eval({src:?}): {e}"))
     }
 
+
+    #[test]
+    fn comma_expression_yields_last_value() {
+        assert_eq!(val("(1, 2, 3)"), Value::Int(3));
+        assert_eq!(val("1, 2 + 3"), Value::Int(5));
+        assert_eq!(val("(0, 1) and 1"), Value::Bool(true));
+        // Commas still separate call arguments and list items.
+        assert_eq!(val("_max(1, 7)"), Value::Int(7));
+        assert_eq!(val("[1, 2, 3].length"), Value::Int(3));
+    }
     #[test]
     fn precedence_and_parens() {
         assert_eq!(val("1 + 2 * 3"), Value::Int(7));

@@ -4,8 +4,8 @@
 //! resulting field tree if they choose to.
 
 use crate::expr::{
-    is_truthy, parse_expr, AssignOp, AssignTarget, Env, Expr, FnBody, IoSnapshot, StructVal,
-    Value as ExprValue, VarType,
+    is_truthy, parse_expr, AssignOp, AssignTarget, Env, Expr, FnBody, IoSnapshot, PlacedDecl,
+    value_items, StructVal, Value as ExprValue, VarType,
 };
 use crate::inspector::Endian;
 use std::collections::HashMap;
@@ -105,7 +105,7 @@ pub(crate) enum StrEnc {
     Other(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Kind {
     Prim(Prim, Endian),
     Bytes {
@@ -141,6 +141,13 @@ pub(crate) enum Kind {
     /// .hexpat fn call statement: evaluates the compiled call (for its
     /// side effects) and produces no field node.
     FnCall(Expr),
+    /// .hexpat `for (x in iterable) { ... }` in a pattern body: decodes
+    /// the body fields once per element with `x` bound in a fresh scope.
+    ForIn {
+        var: String,
+        iterable: Expr,
+        body: Vec<FieldSpec>,
+    },
     /// Kaitai instance `value:`: a lazily-resolved expression.
     Value(Expr),
     /// An instance whose expression could not be compiled; shows an error
@@ -203,7 +210,7 @@ pub(crate) enum ValidCheck {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct FieldSpec {
     pub(crate) name: String,
     /// Expression as written in the template, e.g. "u1[4]" or "f8le".
@@ -367,6 +374,12 @@ impl Template {
     /// Decode `data` from offset 0. Failures keep the fields decoded so far
     /// and stop the affected scope; no field ever indexes out of bounds.
     pub fn apply(&self, data: &[u8]) -> TemplateTree {
+        let previous_ctx = FN_DECODE_CTX.with(|slot| {
+            slot.borrow_mut().replace((
+                std::rc::Rc::new(self.types.clone()),
+                std::rc::Rc::from(data),
+            ))
+        });
         let mut env = Env::new(data.len() as u64);
         env.set_data(data);
         env.set_outer_names_visible(self.outer_names_visible);
@@ -393,6 +406,7 @@ impl Template {
             .map(|(name, msg)| format!("{name}: {msg}"))
             .into_iter()
             .collect();
+        FN_DECODE_CTX.with(|slot| *slot.borrow_mut() = previous_ctx);
         TemplateTree {
             fields,
             consumed,
@@ -808,8 +822,28 @@ fn read_uint(bytes: &[u8], endian: Endian) -> u64 {
     }
 }
 
+/// Bytes of a 128-bit field are kept verbatim in the public tree so the
+/// front-ends can display them; expression binding turns them into a
+/// `WideInt` for comparisons and stringification.
+fn read_u128(bytes: &[u8], endian: Endian) -> u128 {
+    let mut buf = [0u8; 16];
+    match endian {
+        Endian::Little => {
+            buf[..bytes.len()].copy_from_slice(bytes);
+            u128::from_le_bytes(buf)
+        }
+        Endian::Big => {
+            buf[16 - bytes.len()..].copy_from_slice(bytes);
+            u128::from_be_bytes(buf)
+        }
+    }
+}
+
 fn decode(kind: &Kind, type_name: &str, bytes: &[u8]) -> TemplateValue {
     match kind {
+        Kind::Prim(Prim::UInt(16) | Prim::Int(16), _) => {
+            TemplateValue::Bytes(bytes.to_vec())
+        }
         Kind::Prim(Prim::UInt(size), endian) => {
             TemplateValue::UInt(read_uint(bytes, *endian) & prim_mask(*size))
         }
@@ -837,6 +871,7 @@ fn decode(kind: &Kind, type_name: &str, bytes: &[u8]) -> TemplateValue {
         | Kind::VarDecl { .. }
         | Kind::VarAssign { .. }
         | Kind::FnCall(_)
+        | Kind::ForIn { .. }
         | Kind::Seek(_) => {
             // User types never carry a scalar value; only their children do.
             let _ = type_name;
@@ -878,6 +913,7 @@ fn resolve_count(count: &Count, env: &mut Env) -> Result<u64, String> {
                 "array count is too large".to_string()
             }
         }),
+        ExprValue::WideInt(v) => u64::try_from(v).map_err(|_| "array count is too large".to_string()),
         ExprValue::Bool(_)
         | ExprValue::Float(_)
         | ExprValue::Str(_)
@@ -1090,6 +1126,26 @@ fn apply_valid(spec: &FieldSpec, decoded: &mut FieldNode) {
     }
 }
 
+/// Expression view of a decoded node. 128-bit fields carry their raw 16
+/// bytes in the public tree and become WideInt values in the evaluator.
+fn node_expr(node: &FieldNode) -> ExprValue {
+    if let Some(TemplateValue::Bytes(bytes)) = &node.value {
+        let name = node.type_name.to_ascii_lowercase();
+        if bytes.len() == 16 && name.contains("128") {
+            let endian = if name.contains("be") {
+                Endian::Big
+            } else {
+                Endian::Little
+            };
+            return ExprValue::WideInt(read_u128(bytes, endian));
+        }
+    }
+    match &node.value {
+        Some(value) => expr_of(value),
+        None => struct_of_node(node),
+    }
+}
+
 /// Convert a decoded value for expression evaluation. Floats stay floats;
 /// bytes stay bytes (comparable with list literals).
 fn expr_of(value: &TemplateValue) -> ExprValue {
@@ -1109,10 +1165,7 @@ fn struct_of_node(decoded: &FieldNode) -> ExprValue {
     let mut sizes = HashMap::new();
     let mut offsets = HashMap::new();
     for child in &decoded.children {
-        let value = match &child.value {
-            Some(value) => expr_of(value),
-            None => struct_of_node(child),
-        };
+        let value = node_expr(child);
         sizes.insert(child.name.clone(), child.len);
         offsets.insert(child.name.clone(), child.offset);
         fields.insert(child.name.clone(), value);
@@ -1134,6 +1187,11 @@ fn expr_to_template(value: &ExprValue) -> Option<TemplateValue> {
             TemplateValue::UInt(*v as u64)
         } else {
             TemplateValue::Int(*v as i64)
+        }),
+        ExprValue::WideInt(v) => Some(if *v <= u64::MAX as u128 {
+            TemplateValue::UInt(*v as u64)
+        } else {
+            TemplateValue::Bytes(v.to_le_bytes().to_vec())
         }),
         ExprValue::Float(v) => Some(TemplateValue::Float(*v)),
         ExprValue::Bool(v) => Some(TemplateValue::UInt(u64::from(*v))),
@@ -1177,22 +1235,28 @@ fn bind_field(env: &mut Env, spec: &FieldSpec, decoded: &FieldNode) {
         // user types give per-element structs.
         let mut items = Vec::with_capacity(decoded.children.len());
         for (index, child) in decoded.children.iter().enumerate() {
-            let mut item = match &child.value {
-                Some(value) => expr_of(value),
-                None => struct_of_node(child),
-            };
+            let mut item = node_expr(child);
             stamp_scope(env, spec, Some(index), &mut item);
             items.push(item);
         }
         env.set(&spec.name, ExprValue::List(items));
         return;
     }
-    let value = match &decoded.value {
-        Some(value) => expr_of(value),
-        None => match spec.kind {
-            Kind::User(_) | Kind::Switch { .. } => struct_of_node(decoded),
-            _ => return,
-        },
+    let value = if let Some(TemplateValue::Bytes(bytes)) = &decoded.value {
+        match spec.kind {
+            Kind::Prim(Prim::UInt(16) | Prim::Int(16), endian) if bytes.len() == 16 => {
+                ExprValue::WideInt(read_u128(bytes, endian))
+            }
+            _ => expr_of(decoded.value.as_ref().unwrap()),
+        }
+    } else {
+        match &decoded.value {
+            Some(value) => expr_of(value),
+            None => match spec.kind {
+                Kind::User(_) | Kind::Switch { .. } => struct_of_node(decoded),
+                _ => return,
+            },
+        }
     };
     let mut value = value;
     stamp_scope(env, spec, None, &mut value);
@@ -1579,6 +1643,103 @@ fn eval_instances(
     }
 }
 
+// Decoding context for placed declarations executed inside .hexpat fn
+// bodies. The compiler's type table and the document bytes are installed
+// for the duration of one Template::apply call.
+thread_local! {
+    static FN_DECODE_CTX: std::cell::RefCell<
+        Option<(std::rc::Rc<HashMap<String, TypeDef>>, std::rc::Rc<[u8]>)>,
+    > = std::cell::RefCell::new(None);
+}
+
+/// Decode a `Type name @ expr;` local declaration from a running fn body.
+/// The declaration is bound in the fn scope like a regular field: the
+/// struct value is available as `name`, and its decoded children are its
+/// members (`name.child`). No cursor movement leaks back to the caller.
+pub(crate) fn decode_fn_placed(env: &mut Env, decl: &PlacedDecl) -> Result<(), String> {
+    let result = FN_DECODE_CTX.with(|slot| {
+        let borrowed = slot.borrow();
+        let Some((types, data)) = borrowed.as_ref() else {
+            return Err("placed pattern declaration needs an active template decode".to_string());
+        };
+        let offset = resolve_place(&decl.place, env)?;
+        let bound = data.len() as u64;
+        if offset > bound {
+            return Err(format!(
+                "out of bounds: placement at 0x{offset:08X} is past the end of the stream (limit 0x{bound:08X})"
+            ));
+        }
+        let (kind, type_name) = if decl.user_type {
+            (Kind::User(decl.type_name.clone()), decl.type_name.clone())
+        } else {
+            placed_prim_kind(&decl.type_name)?
+        };
+        let spec = FieldSpec {
+            name: decl.name.clone(),
+            type_name,
+            kind,
+            count: None,
+            repeat_count: None,
+            repeat_eos: false,
+            repeat_until: None,
+            repeat_while: None,
+            condition: None,
+            size: None,
+            pos: None,
+            io: None,
+            type_params: Vec::new(),
+            contents: None,
+            enum_labels: None,
+            valid: None,
+            place: None,
+            overlay: false,
+            pointer: None,
+            line: decl.line,
+        };
+        let mut stack = EvalCtx::default();
+        env.set_pos(offset);
+        let (decoded, _) = eval_field(&spec, offset, data, bound, env, types, &mut stack)
+            .map_err(|(_, message)| message)?;
+        bind_field(env, &spec, &decoded);
+        flush_deferred(env, data, types, &mut stack, &mut Vec::new(), false);
+        Ok(())
+    });
+    result.map_err(|message| format!("line {}: {message}", decl.line))
+}
+
+/// Primitive type of a placed local declaration that is not a user pattern.
+fn placed_prim_kind(name: &str) -> Result<(Kind, String), String> {
+    let (endian, rest) = if let Some(rest) = name.strip_prefix("le") {
+        (Endian::Little, rest)
+    } else if let Some(rest) = name.strip_prefix("be") {
+        (Endian::Big, rest)
+    } else {
+        (Endian::Little, name)
+    };
+    let prim = match rest {
+        "bool" => Prim::Bool,
+        "char" => return Ok((Kind::Str { size: Some(Count::Literal(1)), terminator: None, encoding: StrEnc::Ascii }, name.to_string())),
+        "f32" | "float" => Prim::Float(4),
+        "f64" | "double" => Prim::Float(8),
+        _ => {
+            let (signed, digits) = if let Some(digits) = rest.strip_prefix('u') {
+                (false, digits)
+            } else if let Some(digits) = rest.strip_prefix('s') {
+                (true, digits)
+            } else {
+                return Err(format!("unknown placed declaration type '{name}'"));
+            };
+            let bits: usize = digits.parse().map_err(|_| format!("unknown placed declaration type '{name}'"))?;
+            let bytes = bits / 8;
+            if !matches!(bytes, 1 | 2 | 4 | 8 | 16) || bits % 8 != 0 {
+                return Err(format!("placed declaration type '{name}' is not supported"));
+            }
+            if signed { Prim::Int(bytes) } else { Prim::UInt(bytes) }
+        }
+    };
+    Ok((Kind::Prim(prim, endian), name.to_string()))
+}
+
 /// Resolve an instance `io:` handle (`chunk.data_slot._io`, `_root._io`,
 /// `_io`) to its absolute base offset and size in the document.
 ///
@@ -1714,6 +1875,7 @@ fn seek_value(value: ExprValue) -> Result<u64, String> {
 fn expr_kind(value: &ExprValue) -> &'static str {
     match value {
         ExprValue::Int(_) => "an integer",
+        ExprValue::WideInt(_) => "a 128-bit integer",
         ExprValue::Float(_) => "a float",
         ExprValue::Bool(_) => "a bool",
         ExprValue::Str(_) => "a string",
@@ -1811,6 +1973,62 @@ fn eval_scope(
                     );
                 }
             }
+        }
+        if let Kind::ForIn { var, iterable, body } = &spec.kind {
+            env.set_pos(cursor);
+            let evaluated = env.eval(iterable);
+            let items = evaluated.and_then(|value| value_items(value, var));
+            let items = match items {
+                Ok(items) => items,
+                Err(message) => {
+                    let mut failed = node(spec, cursor, 0, None, Vec::new());
+                    failed.error = Some(format!("line {}: {message}", spec.line));
+                    out.push(failed);
+                    return (
+                        out,
+                        cursor.saturating_sub(start),
+                        Some((spec.name.clone(), message)),
+                    );
+                }
+            };
+            let mut loop_cursor = cursor;
+            for item in items {
+                env.push();
+                let outcome = (|| -> Result<(Vec<FieldNode>, u64, Option<(String, String)>), String> {
+                    env.declare_var(var, VarType::Any, Some(item))?;
+                    Ok(eval_scope(
+                        body,
+                        &[],
+                        data,
+                        loop_cursor,
+                        limit,
+                        env,
+                        types,
+                        stack,
+                    ))
+                })();
+                env.pop();
+                let (nodes, used, failure) = match outcome {
+                    Ok(result) => result,
+                    Err(message) => {
+                        let mut failed = node(spec, loop_cursor, 0, None, Vec::new());
+                        failed.error = Some(message.clone());
+                        out.push(failed);
+                        return (
+                            out,
+                            loop_cursor.saturating_sub(start),
+                            Some((spec.name.clone(), message)),
+                        );
+                    }
+                };
+                out.extend(nodes);
+                loop_cursor = loop_cursor.saturating_add(used);
+                if let Some(failure) = failure {
+                    return (out, loop_cursor.saturating_sub(start), Some(failure));
+                }
+            }
+            cursor = loop_cursor;
+            continue;
         }
         // .hexpat variable actions: declarations, assignments and fn call
         // statements execute in place (honoring the branch condition
@@ -2370,6 +2588,10 @@ fn eval_field(
             node(spec, offset, 0, None, Vec::new()),
             "variable declarations, assignments and fn call statements cannot be decoded as fields"
                 .to_string(),
+        ),
+        Kind::ForIn { .. } => fail(
+            node(spec, offset, 0, None, Vec::new()),
+            "range-for loops are only supported in top-level pattern scopes".to_string(),
         ),
         Kind::Bits(..) | Kind::Value(_) => fail(
             node(spec, offset, 0, None, Vec::new()),
