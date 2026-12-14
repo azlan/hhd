@@ -135,6 +135,9 @@ pub(crate) enum Kind {
         op: AssignOp,
         expr: Expr,
     },
+    /// .hexpat '$ = expr;': move the current scope cursor to an absolute
+    /// stream offset (sets a struct's used size when it jumps back/forward).
+    Seek(Expr),
     /// .hexpat fn call statement: evaluates the compiled call (for its
     /// side effects) and produces no field node.
     FnCall(Expr),
@@ -304,6 +307,8 @@ pub struct Template {
     /// Compiled .hexpat fn bodies for '_call_fn(...)', keyed by the
     /// call-site name. Empty for the DSL and .ksy front-ends.
     fns: HashMap<String, std::rc::Rc<FnBody>>,
+    /// .hexpat: plain names resolve through enclosing scopes' fields.
+    outer_names_visible: bool,
 }
 
 impl Template {
@@ -350,7 +355,13 @@ impl Template {
             instances,
             types,
             fns,
+            outer_names_visible: false,
         }
+    }
+
+    /// Mark the template as .hexpat (globals visible by plain name).
+    pub(crate) fn set_outer_names_visible(&mut self, visible: bool) {
+        self.outer_names_visible = visible;
     }
 
     /// Decode `data` from offset 0. Failures keep the fields decoded so far
@@ -358,6 +369,7 @@ impl Template {
     pub fn apply(&self, data: &[u8]) -> TemplateTree {
         let mut env = Env::new(data.len() as u64);
         env.set_data(data);
+        env.set_outer_names_visible(self.outer_names_visible);
         for (name, body) in &self.fns {
             env.register_fn(name, body.clone());
         }
@@ -769,6 +781,7 @@ pub fn parse_template(src: &str) -> Result<Template, TemplateError> {
             })
             .collect(),
         fns: HashMap::new(),
+        outer_names_visible: false,
     })
 }
 
@@ -823,7 +836,8 @@ fn decode(kind: &Kind, type_name: &str, bytes: &[u8]) -> TemplateValue {
         | Kind::Switch { .. }
         | Kind::VarDecl { .. }
         | Kind::VarAssign { .. }
-        | Kind::FnCall(_) => {
+        | Kind::FnCall(_)
+        | Kind::Seek(_) => {
             // User types never carry a scalar value; only their children do.
             let _ = type_name;
             TemplateValue::Bytes(Vec::new())
@@ -1684,8 +1698,29 @@ fn eval_instance(
 fn is_var_action(spec: &FieldSpec) -> bool {
     matches!(
         spec.kind,
-        Kind::VarDecl { .. } | Kind::VarAssign { .. } | Kind::FnCall(_)
+        Kind::VarDecl { .. } | Kind::VarAssign { .. } | Kind::Seek(_) | Kind::FnCall(_)
     )
+}
+
+/// Integer offset from a '$ = expr;' seek value.
+fn seek_value(value: ExprValue) -> Result<u64, String> {
+    match value {
+        ExprValue::Int(v) if v >= 0 => Ok(v as u64),
+        ExprValue::Int(v) => Err(format!("'$ = ...' offset must not be negative (got {v})")),
+        other => Err(format!("'$ = ...' requires an integer offset, got {}", expr_kind(&other))),
+    }
+}
+
+fn expr_kind(value: &ExprValue) -> &'static str {
+    match value {
+        ExprValue::Int(_) => "an integer",
+        ExprValue::Float(_) => "a float",
+        ExprValue::Bool(_) => "a bool",
+        ExprValue::Str(_) => "a string",
+        ExprValue::Bytes(_) => "bytes",
+        ExprValue::List(_) => "a list",
+        ExprValue::Struct(_) => "a struct",
+    }
 }
 
 /// Execute one .hexpat variable action against the environment. A
@@ -1711,6 +1746,8 @@ fn eval_var_action(spec: &FieldSpec, env: &mut Env) -> Result<(), String> {
             env.eval(expr)?;
             Ok(())
         }
+        // Handled by eval_scope/eval_union_scope, which own the cursor.
+        Kind::Seek(_) => Ok(()),
         _ => Err("not a variable action".to_string()),
     }
 }
@@ -1781,6 +1818,38 @@ fn eval_scope(
         // pending bitfield run are untouched.
         if is_var_action(spec) {
             env.set_pos(cursor);
+            if let Kind::Seek(expr) = &spec.kind {
+                match env.eval(expr).and_then(seek_value) {
+                    Ok(target) if target <= limit.min(data.len() as u64) => {
+                        cursor = target;
+                        continue;
+                    }
+                    Ok(target) => {
+                        let message = format!(
+                            "'$ = ...' seeks past the end of the stream (0x{target:08X})"
+                        );
+                        let mut failed = node(spec, cursor, 0, None, Vec::new());
+                        failed.error = Some(message.clone());
+                        out.push(failed);
+                        return (
+                            out,
+                            cursor.saturating_sub(start),
+                            Some((spec.name.clone(), message)),
+                        );
+                    }
+                    Err(message) => {
+                        let message = format!("line {}: {}", spec.line, message);
+                        let mut failed = node(spec, cursor, 0, None, Vec::new());
+                        failed.error = Some(message.clone());
+                        out.push(failed);
+                        return (
+                            out,
+                            cursor.saturating_sub(start),
+                            Some((spec.name.clone(), message)),
+                        );
+                    }
+                }
+            }
             match eval_var_action(spec, env) {
                 Ok(()) => continue,
                 Err(message) => {
@@ -1795,17 +1864,17 @@ fn eval_scope(
                     );
                 }
             }
-        } // .hexpat '@ expr' placement: seek before decoding; the cursor
-          // resumes after the decoded bytes. (ImHex calculated pointers
-          // inside a struct do not move the struct cursor; this engine's
-          // documented choice is the seek-and-continue cursor.)
+        } // .hexpat '@ expr' placement: a calculated pointer inside a
+          // struct body is a view (it does not contribute to the struct's
+          // size, so the cursor is restored); at the top level the cursor
+          // advances past the placed field. Overlays never advance.
         let mut restore_to: Option<u64> = None;
         if let Some(place) = &spec.place {
             if bit > 0 {
                 cursor += (bit + 7) / 8;
                 bit = 0;
             }
-            if spec.overlay {
+            if spec.overlay || env.in_struct() {
                 restore_to = Some(cursor);
             }
             env.set_pos(cursor);
@@ -1970,6 +2039,9 @@ fn eval_union_scope(
         // at the union offset, no node, no size contribution.
         if is_var_action(spec) {
             env.set_pos(start);
+            if matches!(spec.kind, Kind::Seek(_)) {
+                continue;
+            }
             match eval_var_action(spec, env) {
                 Ok(()) => continue,
                 Err(message) => {
@@ -2089,7 +2161,8 @@ fn eval_body_scope(
     types: &HashMap<String, TypeDef>,
     stack: &mut EvalCtx,
 ) -> (Vec<FieldNode>, u64, Option<(String, String)>) {
-    if body.is_union {
+    env.enter_struct();
+    let result = if body.is_union {
         eval_union_scope(&body.fields, data, start, limit, env, types, stack)
     } else {
         eval_scope(
@@ -2102,7 +2175,9 @@ fn eval_body_scope(
             types,
             stack,
         )
-    }
+    };
+    env.leave_struct();
+    result
 }
 
 fn first_child_error(children: &[FieldNode]) -> Option<String> {
@@ -2286,7 +2361,7 @@ fn eval_field(
         Kind::Unsupported(message) => {
             fail(node(spec, offset, 0, None, Vec::new()), message.clone())
         }
-        Kind::VarDecl { .. } | Kind::VarAssign { .. } | Kind::FnCall(_) => fail(
+        Kind::VarDecl { .. } | Kind::VarAssign { .. } | Kind::FnCall(_) | Kind::Seek(_) => fail(
             node(spec, offset, 0, None, Vec::new()),
             "variable declarations, assignments and fn call statements cannot be decoded as fields"
                 .to_string(),
@@ -3037,6 +3112,7 @@ fn eval_user_type(
                 env.push_io(n, cursor);
             }
             env.push_named(&spec.name);
+            env.set_scope_offset(cursor);
             env.set("_index", ExprValue::Int(i as i128));
             bind_type_params(env, &body.params, call_args);
             env.set_pos(cursor);
@@ -3082,6 +3158,7 @@ fn eval_user_type(
                 env.push_io(n, elem_offset);
             }
             env.push_named(&spec.name);
+            env.set_scope_offset(elem_offset);
             env.set("_index", ExprValue::Int(i as i128));
             bind_type_params(env, &body.params, call_args);
             env.set_pos(elem_offset);
@@ -3115,6 +3192,7 @@ fn eval_user_type(
         }
     } else {
         env.push_named(&spec.name);
+        env.set_scope_offset(offset);
         bind_type_params(env, &body.params, call_args);
         stack.stack.push((name.to_string(), offset));
         let (children, used, failure) =

@@ -601,7 +601,8 @@ impl Parser {
                 }
                 "_read_unsigned" | "_read_signed" | "_read_string" | "_pow" | "_min" | "_max"
                 | "_abs" | "_call_fn" | "_find_sequence" | "_find_sequence_in_range"
-                | "_find_string" | "_find_string_in_range" | "_member_count"
+                | "_find_string" | "_find_string_in_range" | "_member_count" | "_strlen"
+                | "_substr" | "_starts_with" | "_ends_with" | "_contains" | "_to_str"
                     if self.peek() == Some(&Tok::Sym("(".to_string())) =>
                 {
                     self.take(); // '('
@@ -925,6 +926,8 @@ pub struct Env {
     child_scopes: Vec<HashMap<String, Vec<usize>>>,
     /// Per arena scope: (parent id, field name, index among same-name pushes).
     scope_links: Vec<Option<(usize, String, usize)>>,
+    /// Absolute start offset of each scope (backing 'addressof(this)').
+    scope_offsets: Vec<Option<u64>>,
     /// Instances currently being resolved, for cycle detection/reporting.
     resolving: Vec<(usize, String)>,
     /// Current stream position, exposed as `_io.pos`.
@@ -939,7 +942,7 @@ pub struct Env {
     data: std::rc::Rc<[u8]>,
     /// Mutable pattern variables per arena scope (.hexpat locals/globals),
     /// parallel to 'scopes'. Plain-name lookup falls back to enclosing
-    /// live scopes for variables only; fields stay current-scope-only.
+    /// live scopes for variables and, in .hexpat, fields.
     variables: Vec<HashMap<String, Value>>,
     /// Declared types of 'variables', parallel to the arena.
     variable_types: Vec<HashMap<String, VarType>>,
@@ -947,6 +950,14 @@ pub struct Env {
     fns: HashMap<String, std::rc::Rc<FnBody>>,
     /// Active '_call_fn' nesting depth (recursion guard).
     fn_depth: usize,
+    /// .hexpat: fields of enclosing scopes are visible by plain name
+    /// (ImHex exposes top-level patterns as globals); .ksy keeps the
+    /// strict `_root`/`_parent` scoping.
+    outer_names_visible: bool,
+    /// Nesting depth of user-type struct/union bodies. Inside them a
+    /// placed field is a view (does not advance the cursor); at the top
+    /// level a placement advances like a regular field.
+    struct_depth: u32,
 }
 
 impl Env {
@@ -960,6 +971,7 @@ impl Env {
             lazy: vec![HashMap::new()],
             child_scopes: vec![HashMap::new()],
             scope_links: vec![None],
+            scope_offsets: vec![Some(0)],
             resolving: Vec::new(),
             pos: 0,
             sizes: vec![size],
@@ -969,6 +981,8 @@ impl Env {
             variable_types: vec![HashMap::new()],
             fns: HashMap::new(),
             fn_depth: 0,
+            outer_names_visible: false,
+            struct_depth: 0,
         }
     }
 
@@ -979,6 +993,7 @@ impl Env {
         self.lazy.push(HashMap::new());
         self.child_scopes.push(HashMap::new());
         self.scope_links.push(None);
+        self.scope_offsets.push(None);
         self.variables.push(HashMap::new());
         self.variable_types.push(HashMap::new());
         let id = self.scopes.len() - 1;
@@ -1191,6 +1206,25 @@ impl Env {
         self.pos = pos;
     }
 
+    /// Enable plain-name visibility of enclosing scopes' fields (.hexpat).
+    pub fn set_outer_names_visible(&mut self, visible: bool) {
+        self.outer_names_visible = visible;
+    }
+
+    /// Enter/leave a user-type body (calculated-pointer placement scope).
+    pub fn enter_struct(&mut self) {
+        self.struct_depth += 1;
+    }
+
+    pub fn leave_struct(&mut self) {
+        self.struct_depth = self.struct_depth.saturating_sub(1);
+    }
+
+    /// True inside a user-type body, where '@' is a non-advancing view.
+    pub fn in_struct(&self) -> bool {
+        self.struct_depth > 0
+    }
+
     /// Current position relative to the innermost substream.
     pub fn pos(&self) -> u64 {
         let base = self.bases.last().copied().unwrap_or(0);
@@ -1220,7 +1254,12 @@ impl Env {
     /// Enter a fresh local scope (e.g. one user-type element). The arena
     /// entry stays alive after `pop` for lazy resolution.
     pub fn push(&mut self) {
-        self.fresh_scope();
+        // Plain scopes (fn bodies, blocks, per-element bindings) are not
+        // new patterns, so 'addressof(this)' keeps the enclosing pattern's
+        // start offset.
+        let offset = self.scope_offsets[self.scope_id()];
+        let id = self.fresh_scope();
+        self.scope_offsets[id] = offset;
     }
 
     /// Enter a fresh local scope as the `name` child of the current scope
@@ -1234,6 +1273,13 @@ impl Env {
         let index = siblings.len();
         siblings.push(child);
         self.scope_links[child] = Some((parent, name.to_string(), index));
+    }
+
+    /// Record the absolute start offset of the current scope
+    /// (backs 'addressof(this)' inside a struct/array element).
+    pub fn set_scope_offset(&mut self, offset: u64) {
+        let id = self.scope_id();
+        self.scope_offsets[id] = Some(offset);
     }
 
     /// Leave the innermost scope, unless it is the root. The arena entry
@@ -1364,6 +1410,12 @@ impl Env {
                     format!("unknown identifier '{}.{name}' in _offsetof", scope.keyword())
                 })?
             }
+            Node::Scope(Scope::This) => self
+                .scope_offsets
+                .get(self.scope_id())
+                .copied()
+                .flatten()
+                .ok_or_else(|| "cannot take _offsetof(this): scope offset is unknown".to_string())?,
             Node::Member { base, field } => match self.eval_node(base)? {
                 Value::Struct(s) => {
                     if let Some(n) = s.offsets.get(field).copied() {
@@ -1813,6 +1865,15 @@ impl Env {
             if let Some(v) = self.variables[sid].get(name).cloned() {
                 return Ok(v);
             }
+            if self.outer_names_visible {
+                // .hexpat: a struct/fn body reads globals by plain name.
+                if let Some(v) = self.scopes[sid].get(name).cloned() {
+                    return Ok(v);
+                }
+                if self.lazy[sid].contains_key(name) {
+                    return self.resolve_lazy(sid, name, true);
+                }
+            }
         }
         Err(format!("unknown identifier '{name}'"))
     }
@@ -1927,7 +1988,7 @@ impl Env {
                     .map(Value::Int)
                     .ok_or_else(|| "integer overflow in unary '-'".to_string()),
                 Value::Float(v) => Ok(Value::Float(-v)),
-                Value::Bool(_) => Err("operator '-' requires integers".to_string()),
+                Value::Bool(v) => Ok(Value::Int(-i128::from(v))),
                 Value::Str(_) => Err("operator '-' cannot be applied to a string".to_string()),
                 other => Err(format!(
                     "operator '-' cannot be applied to {}",
@@ -2072,6 +2133,98 @@ impl Env {
                 let size = i128::try_from(self.size()).unwrap_or(i128::MAX);
                 self.find_sequence(name, occurrence, 0, size, &sequence)
             }
+            "_to_str" => {
+                if values.len() != 1 {
+                    return Err(arity("1"));
+                }
+                match values.into_iter().next().unwrap() {
+                    Value::Str(s) => Ok(Value::Str(s)),
+                    Value::Int(v) => {
+                        let bytes = (v as u64).to_le_bytes();
+                        let len = bytes
+                            .iter()
+                            .rposition(|b| *b != 0)
+                            .map_or(0, |p| p + 1);
+                        let mut text: String = bytes[..len].iter().map(|b| *b as char).collect();
+                        if v < 0 {
+                            text.clear();
+                        }
+                        Ok(Value::Str(text))
+                    }
+                    Value::Bytes(bytes) => Ok(Value::Str(bytes.iter().map(|b| *b as char).collect())),
+                    other => Err(format!(
+                        "str() cast is not defined for {}",
+                        short_kind(&other)
+                    )),
+                }
+            }
+            "_strlen" => {
+                if values.len() != 1 {
+                    return Err(arity("1"));
+                }
+                match values.into_iter().next().unwrap() {
+                    Value::Str(s) => Ok(Value::Int(s.chars().count() as i128)),
+                    Value::Bytes(b) => Ok(Value::Int(b.len() as i128)),
+                    other => Err(format!(
+                        "std::string::length is not defined for {}",
+                        short_kind(&other)
+                    )),
+                }
+            }
+            "_substr" => {
+                if values.len() != 3 {
+                    return Err(arity("3 (string, offset, count)"));
+                }
+                let mut values = values.into_iter();
+                let text = match values.next().unwrap() {
+                    Value::Str(s) => s,
+                    other => {
+                        return Err(format!(
+                            "std::string::substr requires a string, got {}",
+                            short_kind(&other)
+                        ))
+                    }
+                };
+                let offset = as_int(values.next().unwrap(), name)?;
+                let count = as_int(values.next().unwrap(), name)?;
+                if offset < 0 || count < 0 {
+                    return Err("std::string::substr offset/count must not be negative".to_string());
+                }
+                let chars: Vec<char> = text.chars().collect();
+                let start = (offset as usize).min(chars.len());
+                let end = start.saturating_add(count as usize).min(chars.len());
+                Ok(Value::Str(chars[start..end].iter().collect()))
+            }
+            "_starts_with" | "_ends_with" | "_contains" => {
+                if values.len() != 2 {
+                    return Err(arity("2"));
+                }
+                let mut values = values.into_iter();
+                let hay = match values.next().unwrap() {
+                    Value::Str(s) => s,
+                    other => {
+                        return Err(format!(
+                            "std::string::{name} requires a string, got {}",
+                            short_kind(&other)
+                        ))
+                    }
+                };
+                let needle = match values.next().unwrap() {
+                    Value::Str(s) => s,
+                    other => {
+                        return Err(format!(
+                            "std::string::{name} requires a string argument, got {}",
+                            short_kind(&other)
+                        ))
+                    }
+                };
+                let result = match name {
+                    "_starts_with" => hay.starts_with(&needle),
+                    "_ends_with" => hay.ends_with(&needle),
+                    _ => hay.contains(&needle),
+                };
+                Ok(Value::Bool(result))
+            }
             "_member_count" => {
                 if values.len() != 1 {
                     return Err(arity("1"));
@@ -2165,7 +2318,10 @@ impl Env {
                 }
                 let pos = as_int(values[0].clone(), name)?;
                 let n = as_int(values[1].clone(), name)?;
-                if pos < 0 || n < 0 || n > 8 {
+                // Unsigned reads go up to 16 bytes (the value fits i128);
+                // signed reads stay at 8 so sign extension is well-defined.
+                let max = if name == "_read_unsigned" { 16 } else { 8 };
+                if pos < 0 || n < 0 || n > max {
                     return Err(format!(
                         "{name} offset/size out of range (offset {pos}, size {n})"
                     ));
@@ -2211,17 +2367,18 @@ impl Env {
                         } else {
                             1
                         };
-                        let mut v: i128 = 0;
+                        // u128 accumulation keeps 9..16-byte reads exact.
+                        let mut v: u128 = 0;
                         if endian == 0 {
                             for &b in raw {
-                                v = (v << 8) | i128::from(b);
+                                v = (v << 8) | u128::from(b);
                             }
                         } else {
                             for &b in raw.iter().rev() {
-                                v = (v << 8) | i128::from(b);
+                                v = (v << 8) | u128::from(b);
                             }
                         }
-                        Ok(Value::Int(v))
+                        Ok(Value::Int(v as i128))
                     }
                 }
             }
@@ -2514,7 +2671,8 @@ fn as_int(value: Value, op: &str) -> Result<i128, String> {
     match value {
         Value::Int(v) => Ok(v),
         Value::Float(_) => Err(format!("operator '{op}' requires an integer, got a float")),
-        Value::Bool(_) => Err(format!("operator '{op}' requires integers")),
+        // .hexpat treats bool as a 1-byte C-like integer in arithmetic.
+        Value::Bool(v) => Ok(i128::from(v)),
         Value::Str(_) => Err(format!("operator '{op}' cannot be applied to a string")),
         other => Err(format!(
             "operator '{op}' cannot be applied to {}",

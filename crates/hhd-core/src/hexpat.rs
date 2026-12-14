@@ -51,14 +51,18 @@
 //!   'std::mem::size()' (data size), 'std::mem::eof()',
 //!   'std::mem::read_unsigned(offset, size[, endian])' /
 //!   'read_signed' / 'read_string' (peek at stream-relative offsets;
-//!   endian 0 = big, 1/little/native = little),
+//!   unsigned reads take 1..16 bytes, signed 1..8; endian 0 = big,
+//!   1/little/native = little),
 //!   'std::mem::find_sequence_in_range(occurrence, from, to, ...bytes)' /
 //!   'find_sequence(occurrence, ...bytes)' (and the 'find_string' /
 //!   'find_string_in_range' string siblings): the occurrence-th match
 //!   in the stream-relative range, or -1 when absent,
 //!   'std::core::member_count(x)' (list/bytes/struct size),
+//!   'std::core::array_index()' (current array element index),
 //!   'std::math::pow' /
-//!   'min' / 'max' / 'abs', 'std::string::to_string(x)',
+//!   'min' / 'max' / 'abs', 'std::string::to_string' / 'length' /
+//!   'substr' / 'starts_with' / 'ends_with' / 'contains' (plus the
+//!   'str(x)' cast for integer-to-character conversion),
 //!   'std::endian::little'/'big' (= 1/0) and
 //!   'std::mem::Endian::Little'/'Big'/'Native' (= 1/0/2, the std
 //!   enum order), 'builtin::std::...' (prefix dropped) and
@@ -84,11 +88,11 @@
 //! - Placement: `Type name @ expr;` (also on arrays, structs, pointers
 //!   and `padding[N] @ expr;`) seeks before decoding. The expression
 //!   is absolute within the current stream (stream base + value; base 0
-//!   at the top level), and after decoding the cursor continues right
-//!   after the decoded bytes - this engine's documented choice, which
-//!   differs from ImHex calculated pointers inside a struct (those do
-//!   not contribute to the struct's size there). An out-of-bounds
-//!   placement is a field error node, like other out-of-bounds reads.
+//!   at the top level). At the top level the cursor advances past the
+//!   placed field; inside a struct/union body it is a calculated-pointer
+//!   view that does not contribute to the struct's size (cursor
+//!   restored), matching ImHex. An out-of-bounds placement is a field
+//!   error node, like other out-of-bounds reads.
 //! - Pointers (real ImHex syntax `Type *name : PtrType @ expr;`, plus
 //!   the shorthands `Type *name @ expr;` and `Type *name;` with a
 //!   default `u32` storage type): the integer storage (the `: PtrType`
@@ -113,8 +117,10 @@
 //!   `day`/`month`/`year`; `year` is an offset from 1980 and available
 //!   to expressions via member access);
 //!   `type::Magic<"GIF">` / `type::Magic<u8[N]>` (raw bytes of the
-//!   given size) and `type::Size<T>` (decodes as T). Other generics
-//!   are deferred.
+//!   given size) and `type::Size<T>` (decodes as T);
+//!   `std::string::SizedString<SizeType>` / `SizedString16<SizeType>`
+//!   (a size field plus that many char/char16 elements). Other
+//!   generics are deferred.
 //! - Functions: `fn name(params) { ... }` definitions are inlined at
 //!   call sites. Pure straight-line bodies (`Type local = expr;`
 //!   locals plus one final `return expr;`) are substituted into the
@@ -168,12 +174,19 @@
 //!   `sizeof(...)` for built-in targets.
 //! - `$` in expressions is the current stream-relative offset
 //!   (`_io.pos` here), evaluated at the field/seek point; `$[expr]`
-//!   reads the byte at `$ + expr`.
+//!   reads the byte at that absolute stream address. `$ = expr;` moves
+//!   the cursor (a struct's used size when it seeks past its fields).
 //! - Conditionals: `if (expr) { ... }` blocks, single-statement forms
 //!   (`if (expr) u8 x;`), `else if` chains and `else`, at the top level
-//!   and inside structs. Branch fields get the branch condition (with
-//!   earlier conditions negated for `else` branches); a field whose
-//!   condition is false produces no node.
+//!   and inside structs. The condition is evaluated once at the branch
+//!   point into a hidden bool (so a later field's cursor or a mutated
+//!   variable cannot change it); earlier conditions are negated for
+//!   `else` branches. A field whose condition is false produces no node.
+//! - `Type name in;` / `Type name out;`: configurable variables (the
+//!   ImHex settings tab) that decode nothing; they default to the
+//!   type's zero value.
+//! - Globals: top-level fields are visible by plain name from nested
+//!   structs and fn bodies (ImHex pattern semantics), innermost wins.
 //! - Expressions are translated token-wise into the shared expression
 //!   subset ([`crate::expr`]): `&&` -> `and`, `||` -> `or`, prefix `!`
 //!   -> `not`, `true`/`false` -> `1`/`0`, `Enum::Member` -> its numeric
@@ -939,7 +952,6 @@ const RESERVED_NAMES: &[&str] = &[
     "static",
     "let",
     "typedef",
-    "template",
     "le",
     "be",
     "true",
@@ -1238,6 +1250,8 @@ struct Parser {
     enum_names: HashSet<String>,
     pad_counter: usize,
     anon_counter: usize,
+    /// Unique names for branch-condition snapshot variables.
+    cond_counter: usize,
     depth: usize,
     /// Directory of the root file, for resolving quoted #includes.
     /// None for parse_hexpat (source string), where includes error.
@@ -1311,6 +1325,7 @@ impl Parser {
             attr_no_unique: false,
             break_guards: Vec::new(),
             assigned_names: HashSet::new(),
+            cond_counter: 0,
             in_top_level: false,
             compiled_fns: std::cell::RefCell::new(HashMap::new()),
             compiling_fns: std::cell::RefCell::new(HashSet::new()),
@@ -2262,6 +2277,14 @@ impl Parser {
                         i += 1;
                         continue;
                     }
+                    // 'str(expr)' cast (ImHex C-like cast syntax): the
+                    // evaluator turns an integer into its little-endian
+                    // character bytes and passes strings/bytes through.
+                    if name == "str" && sym_at(i + 1, "(") {
+                        out.push_str("_to_str ");
+                        i += 1;
+                        continue;
+                    }
                     // `builtin::std::...` is the same std subset.
                     if name == "builtin" && sym_at(i + 1, "::") && ident_at(i + 2) == Some("std") {
                         let rest = self.tokens_to_src(&toks[i + 2..], local_enum)?;
@@ -2431,6 +2454,16 @@ impl Parser {
                                         i = close + 1;
                                         continue;
                                     }
+                                    (Some("core"), "array_index")
+                                        if sym_at(i + 5, "(") && sym_at(i + 6, ")") =>
+                                    {
+                                        // Index of the current array element
+                                        // (the Kaitai-style _index binding
+                                        // repeat decoding installs).
+                                        out.push_str("_index ");
+                                        i += 7;
+                                        continue;
+                                    }
                                     (Some("core"), "member_count")
                                         if sym_at(i + 5, "(") =>
                                     {
@@ -2470,6 +2503,26 @@ impl Parser {
                                             "min" => "_min",
                                             "max" => "_max",
                                             _ => "_abs",
+                                        };
+                                        out.push_str(&format!("{fname}({inner}) "));
+                                        i = close + 1;
+                                        continue;
+                                    }
+                                    (
+                                        Some("string"),
+                                        "length" | "substr" | "starts_with" | "ends_with"
+                                        | "contains",
+                                    ) if sym_at(i + 5, "(") => {
+                                        let close = find_close_paren(toks, i + 5).ok_or_else(|| {
+                                            err(tok.line, format!("unterminated call to std::string::{last}"))
+                                        })?;
+                                        let inner = self.tokens_to_src(&toks[i + 6..close], local_enum)?;
+                                        let fname = match last.as_str() {
+                                            "length" => "_strlen",
+                                            "substr" => "_substr",
+                                            "starts_with" => "_starts_with",
+                                            "ends_with" => "_ends_with",
+                                            _ => "_contains",
                                         };
                                         out.push_str(&format!("{fname}({inner}) "));
                                         i = close + 1;
@@ -2657,7 +2710,9 @@ impl Parser {
                                 err(tok.line, "unterminated '$[...]' byte read")
                             })?;
                             let inner = self.tokens_to_src(&toks[i + 2..close], local_enum)?;
-                            out.push_str(&format!("_read_unsigned(_io.pos + ({inner}), 1) "));
+                            // '$[addr]' reads the byte at that absolute address
+                            // (docs: '$[0]' is the byte at address 0x00).
+                            out.push_str(&format!("_read_unsigned(({inner}), 1) "));
                             i = close + 1;
                             continue;
                         }
@@ -2992,7 +3047,7 @@ impl Parser {
                 return Err(err(tok.line, "pointers ('*') are not supported in this hexpat subset yet (deferred)"))
             }
             TokKind::Sym(s) if s == "$" => {
-                return Err(err(tok.line, "'$' assignment statements are not supported in this hexpat subset yet (deferred)"))
+                self.parse_seek_stmt(out, cond_stack)?
             }
             TokKind::Sym(s) if s == "@" => {
                 return Err(err(tok.line, "unexpected '@' (placement follows a field declaration)"))
@@ -3007,6 +3062,35 @@ impl Parser {
                 ))
             }
         }
+        Ok(())
+    }
+
+    /// '$ = expr;': move the current scope cursor (sets the size of the
+    /// enclosing struct when it seeks past the fields already decoded).
+    fn parse_seek_stmt(
+        &mut self,
+        out: &mut Vec<FieldSpec>,
+        cond_stack: &[String],
+    ) -> Result<(), TemplateError> {
+        let line = self.peek().line;
+        self.bump(); // '$'
+        self.expect_sym("=", "after '$' in a cursor assignment")?;
+        let toks = self.collect_until(&[";"])?;
+        if toks.is_empty() {
+            return Err(err(line, "'$' assignment is missing its offset value"));
+        }
+        self.expect_sym(";", "after the '$' assignment")?;
+        let src = self.tokens_to_src(&toks, None)?;
+        let expr = self.parse_expr_src(&src, line, "'$' assignment offset")?;
+        let condition = self.build_condition(cond_stack, line)?;
+        out.push(field_spec(
+            "$".to_string(),
+            "$".to_string(),
+            Kind::Seek(expr),
+            None,
+            condition,
+            line,
+        ));
         Ok(())
     }
 
@@ -4245,14 +4329,22 @@ impl Parser {
         }
         self.expect_sym(")", "to close the 'if' condition")?;
         let cond_src = self.tokens_to_src(&toks, None)?;
+        // Snapshot the condition once at the branch point: attachment to
+        // each field must not re-evaluate it with a later '$' or mutated
+        // variable (ImHex evaluates the branch condition once).
+        let cond_var = self.branch_condition_var(&cond_src, cond_stack, out, open_line)?;
         let mut then_stack: Vec<String> = cond_stack.to_vec();
-        then_stack.push(cond_src.clone());
+        then_stack.push(cond_var.clone());
         self.parse_branch(out, &then_stack)?;
         if self.eat_ident("else") {
             let mut guards = prior_guards;
-            guards.push(cond_src);
+            guards.push(cond_var);
             if self.at_ident("if") {
-                self.parse_if(out, cond_stack, guards)?;
+                // An else-if arm is guarded by the negations of every
+                // earlier arm as well as its own condition.
+                let mut nested_stack: Vec<String> = cond_stack.to_vec();
+                nested_stack.extend(guards.iter().map(|g| format!("not ({g})")));
+                self.parse_if(out, &nested_stack, guards)?;
             } else {
                 let guard_src = guards
                     .iter()
@@ -4265,6 +4357,33 @@ impl Parser {
             }
         }
         Ok(())
+    }
+
+    /// Emit a hidden bool variable holding a branch condition evaluated
+    /// at the branch point, and return its name for use as a condition.
+    fn branch_condition_var(
+        &mut self,
+        cond_src: &str,
+        cond_stack: &[String],
+        out: &mut Vec<FieldSpec>,
+        line: usize,
+    ) -> Result<String, TemplateError> {
+        self.cond_counter += 1;
+        let name = format!("__cond_{}", self.cond_counter);
+        let expr = self.parse_expr_src(cond_src, line, "branch condition")?;
+        let condition = self.build_condition(cond_stack, line)?;
+        out.push(field_spec(
+            name.clone(),
+            "bool".to_string(),
+            Kind::VarDecl {
+                ty: VarType::Bool,
+                init: Some(expr),
+            },
+            None,
+            condition,
+            line,
+        ));
+        Ok(name)
     }
 
     /// `match (expr) { (pat): decls ... (_): decls }`: each arm's fields
@@ -4496,13 +4615,25 @@ impl Parser {
         if dims.is_empty() {
             return Err(err(line, "'padding' requires a size: padding[N]"));
         }
-        if dims.iter().any(|d| d.while_src.is_some()) {
+        // 'padding[while (cond)]': one byte per iteration, repeated while
+        // the condition holds (the condition sees each byte's offset).
+        let while_dim = if dims.len() == 1 {
+            dims[0].while_src.clone()
+        } else {
+            None
+        };
+        if dims.iter().any(|d| d.while_src.is_some()) && while_dim.is_none() {
             return Err(err(
                 line,
-                "'padding[while (...)]' is not supported; give an explicit size",
+                "'padding[while (...)]' only supports a single while dimension",
             ));
         }
-        let (count, suffix, _) = self.combine_dims(&dims)?;
+        let (count, suffix) = if while_dim.is_some() {
+            (Some(Count::Literal(1)), "[while]".to_string())
+        } else {
+            let (count, suffix, _) = self.combine_dims(&dims)?;
+            (count, suffix)
+        };
         self.pad_counter += 1;
         let name = format!("_pad_{}", self.pad_counter);
         let type_name = format!("padding{suffix}");
@@ -4522,6 +4653,10 @@ impl Parser {
             line,
         );
         spec.place = place;
+        spec.repeat_while = match &while_dim {
+            Some(src) => Some(self.parse_expr_src(src, line, "'while' padding condition")?),
+            None => None,
+        };
         Ok(spec)
     }
 
@@ -4708,7 +4843,9 @@ impl Parser {
     ) -> Result<(Count, Option<String>), TemplateError> {
         if gen.len() == 1 {
             if let TokKind::Str(s) = &gen[0].kind {
-                return Ok((Count::Literal(s.len() as u64), None));
+                // Each char is one byte on the wire ('ÿ' is 1 byte even
+                // though it occupies two UTF-8 bytes in a Rust String).
+                return Ok((Count::Literal(s.chars().count() as u64), None));
             }
         }
         if let Some(open) = gen.iter().position(|t| t.is_sym("[")) {
@@ -4790,6 +4927,28 @@ impl Parser {
                 "Magic" => {
                     let (count, src) = self.magic_count(gen, type_line)?;
                     ty_override = Some(TyInfo::RawBytes(count, src));
+                }
+                "SizedString" | "SizedString16" => {
+                    // std.string::SizedString<SizeType> / SizedString16:
+                    // a length field followed by that many chars. The
+                    // synthetic struct is shared across uses.
+                    let mut inner_name = String::new();
+                    for t in gen {
+                        if let Some(id) = t.ident() {
+                            inner_name.push_str(id);
+                        } else if t.is_sym("::") {
+                            inner_name.push_str("::");
+                        }
+                    }
+                    if inner_name.is_empty() {
+                        return Err(err(
+                            type_line,
+                            format!("generic type '{display_name}' needs a size type argument"),
+                        ));
+                    }
+                    let wide = last == "SizedString16";
+                    let synthetic = self.make_sized_string_type(&inner_name, wide, type_line)?;
+                    ty_override = Some(TyInfo::User(synthetic));
                 }
                 _ => {
                     return Err(err(
@@ -4885,6 +5044,15 @@ impl Parser {
                     ));
                 }
             }
+            // 'Type name in;' / 'Type name out;': a configurable variable
+            // (ImHex settings tab) rather than a field; defaults to the
+            // type's zero value here.
+            let io_var = if self.at_ident("in") || self.at_ident("out") {
+                self.bump();
+                true
+            } else {
+                false
+            };
             let mut ptr_type: Option<(Prim, Endian, String)> = None;
             let mut bit_slice: Option<usize> = None;
             if self.at_sym(":") {
@@ -4980,6 +5148,30 @@ impl Parser {
                         TyInfo::Prim(_) | TyInfo::Bool | TyInfo::Char(_) | TyInfo::RawBytes(_, _)
                     ),
                 };
+            if io_var {
+                if is_pointer || bit_slice.is_some() || !dims.is_empty() || place.is_some() {
+                    return Err(err(
+                        name_line,
+                        format!("'in'/'out' variable '{name}' cannot be a pointer, array, bit slice or placed field"),
+                    ));
+                }
+                let condition = self.build_condition(cond_stack, name_line)?;
+                specs.push(field_spec(
+                    name.clone(),
+                    base_type_name.clone(),
+                    Kind::VarDecl {
+                        ty: self.var_type_of_ty(&ty),
+                        init,
+                    },
+                    None,
+                    condition,
+                    name_line,
+                ));
+                if self.eat_sym(",") {
+                    continue;
+                }
+                break;
+            }
             if init.is_some() {
                 if is_pointer {
                     return Err(err(name_line, "a pointer variable cannot have an initializer in this hexpat subset yet (deferred)"));
@@ -5371,6 +5563,82 @@ impl Parser {
                 Ok(spec)
             }
         }
+    }
+
+    /// Register (once) the synthetic struct behind
+    /// `std::string::SizedString<SizeType>`/`SizedString16<SizeType>`:
+    /// a `size` field and a char array of that many elements.
+    fn make_sized_string_type(
+        &mut self,
+        size_name: &str,
+        wide: bool,
+        line: usize,
+    ) -> Result<String, TemplateError> {
+        let key = format!(
+            "std::string::{}{}",
+            if wide { "SizedString16" } else { "SizedString" },
+            if size_name.is_empty() {
+                String::new()
+            } else {
+                format!("<{size_name}>")
+            }
+        );
+        if self.types.contains_key(&key) {
+            return Ok(key);
+        }
+        let (size_ty, endian) = self.classify_named(size_name, line)?;
+        let size_prim = match size_ty {
+            TyInfo::Prim(p @ Prim::UInt(_)) => p,
+            _ => {
+                return Err(err(
+                    line,
+                    format!("SizedString size type '{size_name}' must be an unsigned integer type"),
+                ))
+            }
+        };
+        let elem = if wide { 2 } else { 1 };
+        let size_field = field_spec(
+            "size".to_string(),
+            size_name.to_string(),
+            Kind::Prim(size_prim, endian.unwrap_or(self.endian)),
+            None,
+            None,
+            line,
+        );
+        let data_count = self.parse_expr_src(
+            &format!("size * {elem}"),
+            line,
+            "SizedString data length",
+        )?;
+        let encoding = if !wide {
+            StrEnc::Ascii
+        } else if self.endian == Endian::Little {
+            StrEnc::Utf16Le
+        } else {
+            StrEnc::Utf16Be
+        };
+        let data_field = field_spec(
+            "data".to_string(),
+            format!("char{}[size]", if wide { "16" } else { "" }),
+            Kind::Str {
+                size: Some(Count::Expr(data_count)),
+                terminator: None,
+                encoding,
+            },
+            None,
+            None,
+            line,
+        );
+        self.types.insert(
+            key.clone(),
+            TypeDef {
+                fields: vec![size_field, data_field],
+                instances: Vec::new(),
+                params: Vec::new(),
+                is_union: false,
+            },
+        );
+        Ok(key)
     }
 
     fn parse_struct_def(&mut self) -> Result<(), TemplateError> {
@@ -6484,14 +6752,16 @@ fn parse_hexpat_inner(
     }
     let endian = parser.template_endian.unwrap_or(Endian::Little);
     let compiled_fns = parser.compiled_fns.borrow().clone();
-    Ok(Template::from_parts(
+    let mut template = Template::from_parts(
         None,
         endian,
         root,
         Vec::new(),
         parser.types,
         compiled_fns,
-    ))
+    );
+    template.set_outer_names_visible(true);
+    Ok(template)
 }
 
 #[cfg(test)]
@@ -7446,7 +7716,7 @@ Rec r;
         let at = |i: usize| (tree.fields[i].offset, tree.fields[i].value.clone());
         assert_eq!(at(0), (0, Some(TemplateValue::UInt(0xA0))));
         assert_eq!(at(1), (3, Some(TemplateValue::UInt(0xA3))));
-        // Cursor continues after the placed field, not where it was.
+        // Top-level placements advance the cursor past the placed field.
         assert_eq!(at(2), (4, Some(TemplateValue::UInt(0xA4))));
         assert_eq!(at(3), (1, Some(TemplateValue::UInt(0xA1))));
         assert_eq!(at(4), (2, Some(TemplateValue::UInt(0xA2))));
@@ -7485,10 +7755,10 @@ Rec r;
         let entry = field(holder, "entry");
         assert_eq!(entry.offset, 5);
         assert_eq!(field(entry, "tag").value, Some(TemplateValue::UInt(0x77)));
-        // Cursor continued after the placed member.
-        assert_eq!(field(holder, "tail").offset, 6);
-        assert_eq!(field(holder, "tail").value, Some(TemplateValue::UInt(0x66)));
-        assert_eq!(holder.len, 7);
+        // The placed member is a view: the cursor stays after 'off'.
+        assert_eq!(field(holder, "tail").offset, 4);
+        assert_eq!(field(holder, "tail").value, Some(TemplateValue::UInt(0x99)));
+        assert_eq!(holder.len, 5);
     }
 
     #[test]
@@ -7959,7 +8229,7 @@ S s;
         let tree2 = parse_hexpat(src2).unwrap().apply(&[5u8, 6, 7]);
         assert!(tree2.errors.is_empty(), "{:?}", tree2.errors);
         assert_eq!(field(&tree2.fields[0], "rest").children.len(), 3);
-        let src3 = "struct S { u8 a; u8 b[$[0] == 0xBB ? 1 : 0]; u8 c[addressof(a) == 0 ? 1 : 0]; };\nS s;\n";
+        let src3 = "struct S { u8 a; u8 b[$[$] == 0xBB ? 1 : 0]; u8 c[addressof(a) == 0 ? 1 : 0]; };\nS s;\n";
         let tree3 = parse_hexpat(src3).unwrap().apply(&[0xAAu8, 0xBB, 5, 6]);
         assert!(tree3.errors.is_empty(), "{:?}", tree3.errors);
         let s3 = &tree3.fields[0];
@@ -8486,5 +8756,93 @@ u8 root_after[n];
         assert_eq!(field(s, "after").children.len(), 5);
         assert_eq!(field(s, "tail").children.len(), 1);
         assert_eq!(tree.fields[1].children.len(), 2);
+    }
+
+    #[test]
+    fn in_variable_and_global_visible_from_fn() {
+        let src = r##"
+bool show in;
+u16 value;
+fn bumped() { return value + 1; };
+struct S { if (!show) u8 a[bumped()]; };
+S s @ 2;
+"##;
+        let data = [0x01, 0x00, 0x10, 0x20, 0x30];
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        // No node for the in-variable; the global is decoded normally.
+        assert_eq!(
+            tree.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            vec!["value", "s"]
+        );
+        let s = &tree.fields[1];
+        assert_eq!(s.offset, 2);
+        // bumped() sees the global (1 + 1), so two bytes follow.
+        let a = field(s, "a");
+        assert_eq!(a.children.len(), 2);
+        assert_eq!(a.children[0].value, Some(TemplateValue::UInt(0x10)));
+    }
+
+    #[test]
+    fn dollar_assignment_moves_cursor_and_sizes_struct() {
+        let src = "struct S { u8 a; $ = 10; u8 b; };
+S s;
+";
+        let data = [0xAA, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xBB];
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let s = &tree.fields[0];
+        assert_eq!(field(s, "a").offset, 0);
+        assert_eq!(field(s, "b").offset, 10);
+        assert_eq!(field(s, "b").value, Some(TemplateValue::UInt(0xBB)));
+        assert_eq!(s.len, 11);
+    }
+
+    #[test]
+    fn branch_condition_evaluates_once_at_branch_entry() {
+        // The condition uses '$', which later fields move: it must still
+        // pick the branch that was true at the branch point.
+        let src = "struct S { if ($[$+3] >= 0x80) { u32 hi; } else { u32 lo; } };
+S s;
+";
+        let data = [0x00, 0x00, 0x00, 0x80, 0x11, 0x22, 0x33, 0x44];
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let s = &tree.fields[0];
+        assert_eq!(names(s), vec!["hi"]);
+        assert_eq!(field(s, "hi").value, Some(TemplateValue::UInt(0x80000000)));
+    }
+
+    #[test]
+    fn else_if_chain_arms_are_mutually_exclusive() {
+        let src = "struct S { u32 n; if (n == 1) { u8 a; } else if (n == 2) { u16 b; } else { u32 c; } };
+S s;
+";
+        let data = [2, 0, 0, 0, 0x34, 0x12, 0xEE, 0xEE];
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let s = &tree.fields[0];
+        assert_eq!(names(s), vec!["n", "b"]);
+        assert_eq!(field(s, "b").value, Some(TemplateValue::UInt(0x1234)));
+    }
+
+    #[test]
+    fn std_sized_string16_decodes_size_and_utf16_data() {
+        let src = "struct S { std::string::SizedString16<u16> name; };
+S s;
+";
+        let data = [0x02, 0x00, b'h', 0x00, b'i', 0x00];
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let s = &tree.fields[0];
+        assert_eq!(s.type_name, "S");
+        let name = field(s, "name");
+        assert_eq!(name.type_name, "std::string::SizedString16<u16>");
+        assert_eq!(field(name, "size").value, Some(TemplateValue::UInt(2)));
+        assert_eq!(
+            field(name, "data").value,
+            Some(TemplateValue::Str("hi".to_string()))
+        );
+        assert_eq!(name.len, 6);
     }
 }
