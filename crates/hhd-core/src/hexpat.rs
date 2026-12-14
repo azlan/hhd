@@ -3051,6 +3051,7 @@ impl Parser {
                     }
                 }
                 "match" => self.parse_match(out, cond_stack)?,
+                "try" => self.parse_try_catch(out, cond_stack)?,
                 "for" => self.parse_top_for_in(out, cond_stack)?,
                 "while" | "do" => self.parse_pattern_loop_stmt(out, cond_stack)?,
                 "break" => {
@@ -4777,6 +4778,38 @@ impl Parser {
         }
     }
 
+    fn parse_try_catch(
+        &mut self,
+        out: &mut Vec<FieldSpec>,
+        cond_stack: &[String],
+    ) -> Result<(), TemplateError> {
+        let try_line = self.peek().line;
+        self.bump(); // 'try'
+        if !self.at_sym("{") {
+            return Err(err(
+                self.peek().line,
+                format!("expected '{{' after 'try', found '{}'", self.peek().text()),
+            ));
+        }
+        self.parse_branch(out, cond_stack)?;
+        if !self.eat_ident("catch") {
+            return Err(err(try_line, "expected 'catch' after the 'try' block"));
+        }
+        if self.at_sym("(") {
+            self.collect_until(&[")"])?;
+            self.expect_sym(")", "to close the 'catch' parameter list")?;
+        }
+        if !self.at_sym("{") {
+            return Err(err(
+                self.peek().line,
+                format!("expected '{{' after 'catch', found '{}'", self.peek().text()),
+            ));
+        }
+        // The catch body decodes like the try body: field errors are
+        // isolated on their nodes in this engine, so nothing needs to
+        // run it conditionally (documented divergence).
+        self.parse_branch(out, cond_stack)
+    }
     fn parse_if(
         &mut self,
         out: &mut Vec<FieldSpec>,
@@ -5486,13 +5519,41 @@ impl Parser {
                     (n, name_tok.line)
                 }
                 None => {
-                    return Err(err(
-                        name_tok.line,
-                        format!(
-                            "expected a field name after type '{type_name}', found '{}'",
-                            name_tok.text()
-                        ),
-                    ))
+                    // Attributes may sit between the type and the
+                    // declarator (`Type [[inline]] x;`), and match arms
+                    // use anonymous declarations (`Type [[inline]];`).
+                    self.skip_all_attributes()?;
+                    let next = self.peek().clone();
+                    if let Some(n) = next.ident() {
+                        let n = n.to_string();
+                        self.bump();
+                        (n, next.line)
+                    } else if next.is_sym(";")
+                        || next.is_sym("[")
+                        || next.is_sym(":")
+                        || next.is_sym("=")
+                    {
+                        let base = type_name
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or(&type_name)
+                            .to_lowercase();
+                        let mut generated = format!("_{base}");
+                        let mut suffix = 2;
+                        while seen.contains(&generated) {
+                            generated = format!("_{base}_{suffix}");
+                            suffix += 1;
+                        }
+                        (generated, name_tok.line)
+                    } else {
+                        return Err(err(
+                            name_tok.line,
+                            format!(
+                                "expected a field name after type '{type_name}', found '{}'",
+                                name_tok.text()
+                            ),
+                        ));
+                    }
                 }
             };
             self.check_name(&name, name_line, "field")?;
@@ -7489,6 +7550,28 @@ u8 b;
         assert_eq!(top(&tree, "b").value, Some(TemplateValue::UInt(0x22)));
     }
 
+    #[test]
+    fn try_catch_and_anonymous_match_arm_declarations() {
+        // try { } catch { } decodes the try body fields.
+        let src = "struct S { try { u8 a; } catch {} u8 b; };\nS s;\n";
+        let tree = parse_hexpat(src).unwrap().apply(&[0x11, 0x22]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.fields.len(), 1);
+        let s = &tree.fields[0];
+        assert_eq!(field(s, "a").value, Some(TemplateValue::UInt(0x11)));
+        assert_eq!(field(s, "b").value, Some(TemplateValue::UInt(0x22)));
+        // Anonymous inline declaration in a match arm (RAR style).
+        let src = "enum T : u8 { A = 1, B = 2 };\nstruct Inner { u8 x; };\nstruct Outer { T t; match (t) { (T::A): Inner [[inline]]; } };\nOuter o;\n";
+        let tree = parse_hexpat(src).unwrap().apply(&[1, 0xAA]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let o = &tree.fields[0];
+        let inner = o
+            .children
+            .iter()
+            .find(|c| c.name == "_inner")
+            .unwrap_or_else(|| panic!("no _inner in {:?}", names(o)));
+        assert_eq!(field(inner, "x").value, Some(TemplateValue::UInt(0xAA)));
+    }
     #[test]
     fn top_level_fields_decode_sequentially() {
         let src = "u8 a;\n u16 b[0x2];\n char tag[2];\n";
