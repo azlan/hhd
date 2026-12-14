@@ -1,12 +1,15 @@
 //! Kaitai-style expression subset used by the `.ksy` compiler.
 //!
-//! Supports integer/bool literals, identifiers, `_root`/`_parent`/`this`
-//! scope references, `_io.size`, unary `-`/`not`, the usual arithmetic,
-//! comparison, bitwise, shift and logical operators, parentheses and a
-//! ternary. Binding powers (loose -> tight) are: ternary, `or`, `and`,
-//! `not`, comparisons, `|`, `^`, `&`, shifts, `+ -`, `* / %`, unary `-`.
-//! All identifiers except explicitly scoped ones resolve in the current
-//! scope only, matching the template DSL's local-scope rule.
+//! Supports integer/bool/string literals (hex, binary, `_` separators),
+//! list literals, identifiers, `_root`/`_parent`/`this` scope references,
+//! `_io.size`/`_io.pos`/`_io.eof`, member access (`foo.bar`), calls
+//! (`.to_s()`/`.to_i()`/`.length()`), indexing (`bytes[0]`), unary
+//! `-`/`not`, the usual arithmetic, comparison, bitwise, shift and logical
+//! operators, parentheses and a ternary. Binding powers (loose -> tight) are:
+//! ternary, `or`, `and`, `not`, comparisons, `|`, `^`, `&`, shifts,
+//! `+ -`, `* / %`, unary `-`. All identifiers except explicitly scoped ones
+//! resolve in the current scope only, matching the template DSL's local-scope
+//! rule.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -18,6 +21,12 @@ pub enum Value {
     Bool(bool),
     /// Text decoded from a str field; comparable with == / != only.
     Str(String),
+    /// Raw bytes of a bytes field; comparable with a list of integers.
+    Bytes(Vec<u8>),
+    /// Elements of an inline list literal (ksy array comparisons).
+    List(Vec<Value>),
+    /// Fields and instances of a decoded user type, for foo.bar access.
+    Struct(HashMap<String, Value>),
 }
 
 impl fmt::Display for Value {
@@ -26,6 +35,18 @@ impl fmt::Display for Value {
             Self::Int(v) => write!(f, "{v}"),
             Self::Bool(v) => write!(f, "{}", if *v { "true" } else { "false" }),
             Self::Str(v) => write!(f, "\"{v}\""),
+            Self::Bytes(bytes) => write!(f, "bytes({})", bytes.len()),
+            Self::List(items) => {
+                write!(f, "[")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                write!(f, "]")
+            }
+            Self::Struct(_) => write!(f, "{{...}}"),
         }
     }
 }
@@ -106,6 +127,20 @@ enum Node {
     Scoped(Scope, String),
     Neg(Box<Node>),
     Not(Box<Node>),
+    List(Vec<Node>),
+    Member {
+        base: Box<Node>,
+        field: String,
+    },
+    Call {
+        base: Box<Node>,
+        method: String,
+        args: Vec<Node>,
+    },
+    Index {
+        base: Box<Node>,
+        index: Box<Node>,
+    },
     Binary {
         op: BinOp,
         lhs: Box<Node>,
@@ -193,23 +228,39 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             if c == b'0' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'x' | b'X') {
                 i += 2;
                 let start = i;
-                while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                while i < bytes.len() && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
                     i += 1;
                 }
                 if i == start {
                     return Err("invalid hexadecimal literal".into());
                 }
+                let digits = src[start..i].replace('_', "");
                 out.push(Tok::Int(
-                    i128::from_str_radix(&src[start..i], 16)
+                    i128::from_str_radix(&digits, 16)
                         .map_err(|_| "hexadecimal literal is too large".to_string())?,
+                ));
+            } else if c == b'0' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'b' | b'B') {
+                i += 2;
+                let start = i;
+                while i < bytes.len() && matches!(bytes[i], b'0' | b'1' | b'_') {
+                    i += 1;
+                }
+                if i == start {
+                    return Err("invalid binary literal".into());
+                }
+                let digits = src[start..i].replace('_', "");
+                out.push(Tok::Int(
+                    i128::from_str_radix(&digits, 2)
+                        .map_err(|_| "binary literal is too large".to_string())?,
                 ));
             } else {
                 let start = i;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                     i += 1;
                 }
+                let digits = src[start..i].replace('_', "");
                 out.push(Tok::Int(
-                    src[start..i]
+                    digits
                         .parse::<i128>()
                         .map_err(|_| "integer literal is too large".to_string())?,
                 ));
@@ -235,7 +286,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 i += 2;
             } else {
                 let ch = c as char;
-                if !"+-*/%()?:.&|!^<>".contains(ch) {
+                if !"+-*/%()?:.&|!^<>[],".contains(ch) {
                     return Err(format!("unexpected character '{ch}' in expression"));
                 }
                 out.push(Tok::Sym(ch.to_string()));
@@ -299,6 +350,60 @@ impl Parser {
     fn parse_bp(&mut self, min_bp: u8) -> Result<Node, String> {
         let mut lhs = self.parse_prefix()?;
         loop {
+            if self.peek() == Some(&Tok::Sym("[".to_string())) {
+                self.take();
+                let index = self.parse_bp(0)?;
+                self.expect("]")?;
+                lhs = Node::Index {
+                    base: Box::new(lhs),
+                    index: Box::new(index),
+                };
+                continue;
+            }
+            if self.peek() == Some(&Tok::Sym(".".to_string())) {
+                self.take();
+                let field = match self.take() {
+                    Some(Tok::Word(name)) => name,
+                    other => {
+                        return Err(format!(
+                            "expected a field name after '.', found {}",
+                            describe(other.as_ref())
+                        ))
+                    }
+                };
+                if self.peek() == Some(&Tok::Sym("(".to_string())) {
+                    self.take();
+                    let mut args = Vec::new();
+                    if self.peek() == Some(&Tok::Sym(")".to_string())) {
+                        self.take();
+                    } else {
+                        loop {
+                            args.push(self.parse_bp(0)?);
+                            match self.take() {
+                                Some(Tok::Sym(s)) if s == "," => continue,
+                                Some(Tok::Sym(s)) if s == ")" => break,
+                                other => {
+                                    return Err(format!(
+                                        "expected ',' or ')' in call, found {}",
+                                        describe(other.as_ref())
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                    lhs = Node::Call {
+                        base: Box::new(lhs),
+                        method: field,
+                        args,
+                    };
+                } else {
+                    lhs = Node::Member {
+                        base: Box::new(lhs),
+                        field,
+                    };
+                }
+                continue;
+            }
             if self.peek() == Some(&Tok::Sym("?".to_string())) {
                 if min_bp > 10 {
                     break;
@@ -358,7 +463,7 @@ impl Parser {
                                 ))
                             }
                         };
-                        if scope == Scope::Io && field != "size" {
+                        if scope == Scope::Io && !matches!(field.as_str(), "size" | "pos" | "eof") {
                             return Err(format!("unknown _io field '{field}'"));
                         }
                         Ok(Node::Scoped(scope, field))
@@ -376,6 +481,27 @@ impl Parser {
                 let inner = self.parse_bp(0)?;
                 self.expect(")")?;
                 Ok(inner)
+            }
+            Some(Tok::Sym(s)) if s == "[" => {
+                let mut items = Vec::new();
+                if self.peek() == Some(&Tok::Sym("]".to_string())) {
+                    self.take();
+                } else {
+                    loop {
+                        items.push(self.parse_bp(0)?);
+                        match self.take() {
+                            Some(Tok::Sym(s)) if s == "," => continue,
+                            Some(Tok::Sym(s)) if s == "]" => break,
+                            other => {
+                                return Err(format!(
+                                    "expected ',' or ']' in list, found {}",
+                                    describe(other.as_ref())
+                                ))
+                            }
+                        }
+                    }
+                }
+                Ok(Node::List(items))
             }
             other => Err(format!("expected an expression, found {}", describe(other.as_ref()))),
         }
@@ -415,7 +541,13 @@ pub fn parse_expr(src: &str) -> Result<Expr, String> {
 #[derive(Debug, Clone)]
 pub struct Env {
     scopes: Vec<HashMap<String, Value>>,
-    size: u64,
+    /// Current stream position, exposed as `_io.pos`.
+    pos: u64,
+    /// Sizes of the active (sub)streams; the last one backs `_io.size`.
+    sizes: Vec<u64>,
+    /// Absolute offsets where the active substreams start; positions inside a
+    /// bounded substream are relative to its start.
+    bases: Vec<u64>,
 }
 
 impl Env {
@@ -423,13 +555,41 @@ impl Env {
     pub fn new(size: u64) -> Self {
         Self {
             scopes: vec![HashMap::new()],
-            size,
+            pos: 0,
+            sizes: vec![size],
+            bases: vec![0],
         }
     }
 
     /// Total document size, exposed as `_io.size`.
     pub fn size(&self) -> u64 {
-        self.size
+        *self.sizes.last().expect("Env always has an io size")
+    }
+
+    /// Set the stream position used by `_io.pos` and `_io.eof`.
+    pub fn set_pos(&mut self, pos: u64) {
+        self.pos = pos;
+    }
+
+    /// Current position relative to the innermost substream.
+    pub fn pos(&self) -> u64 {
+        let base = self.bases.last().copied().unwrap_or(0);
+        self.pos.saturating_sub(base)
+    }
+
+    /// Enter a bounded substream (`size:` on a user type) starting at the
+    /// absolute offset `base`.
+    pub fn push_io(&mut self, size: u64, base: u64) {
+        self.sizes.push(size);
+        self.bases.push(base);
+    }
+
+    /// Leave the current substream.
+    pub fn pop_io(&mut self) {
+        if self.sizes.len() > 1 {
+            self.sizes.pop();
+            self.bases.pop();
+        }
     }
 
     /// Number of live scopes (at least 1).
@@ -481,10 +641,12 @@ impl Env {
                 "bare '{}' is not a value",
                 scope.keyword()
             )),
-            Node::Scoped(Scope::Io, field) => {
-                debug_assert_eq!(field, "size");
-                Ok(Value::Int(self.size as i128))
-            }
+            Node::Scoped(Scope::Io, field) => match field.as_str() {
+                "size" => Ok(Value::Int(self.size() as i128)),
+                "pos" => Ok(Value::Int(self.pos() as i128)),
+                "eof" => Ok(Value::Bool(self.pos() >= self.size())),
+                _ => unreachable!("parser rejects other _io fields"),
+            },
             Node::Scoped(scope, field) => {
                 let idx = match scope {
                     Scope::Root => 0,
@@ -502,6 +664,58 @@ impl Env {
                     .cloned()
                     .ok_or_else(|| format!("unknown identifier '{}.{field}'", scope.keyword()))
             }
+            Node::List(items) => {
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    values.push(self.eval_node(item)?);
+                }
+                Ok(Value::List(values))
+            }
+            Node::Index { base, index } => {
+                let base = self.eval_node(base)?;
+                let index = as_int(self.eval_node(index)?, "[]")?;
+                if index < 0 {
+                    return Err("negative index".into());
+                }
+                let index = index as usize;
+                match base {
+                    Value::Bytes(bytes) => bytes
+                        .get(index)
+                        .map(|b| Value::Int(i128::from(*b)))
+                        .ok_or_else(|| format!("index {index} out of range")),
+                    Value::List(items) => items
+                        .get(index)
+                        .cloned()
+                        .ok_or_else(|| format!("index {index} out of range")),
+                    Value::Str(s) => s
+                        .chars()
+                        .nth(index)
+                        .map(|c| Value::Int(i128::from(c as u32)))
+                        .ok_or_else(|| format!("index {index} out of range")),
+                    other => Err(format!("cannot index {}", short_kind(&other))),
+                }
+            }
+            Node::Call {
+                base,
+                method,
+                args,
+            } => {
+                let base = self.eval_node(base)?;
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    values.push(self.eval_node(arg)?);
+                }
+                call_method(base, method, &values)
+            }
+            Node::Member { base, field } => match self.eval_node(base)? {
+                Value::Struct(mut fields) => fields
+                    .remove(field)
+                    .ok_or_else(|| format!("unknown member '{field}'")),
+                other => Err(format!(
+                    "cannot access member '{field}' of {}",
+                    short_kind(&other)
+                )),
+            },
             Node::Neg(inner) => {
                 let v = as_int(self.eval_node(inner)?, "-")?;
                 v.checked_neg()
@@ -531,11 +745,56 @@ impl Env {
     }
 }
 
+/// The small method subset used by real .ksy files: stringification and
+/// integer parsing. Encoding arguments are accepted but decoded as UTF-8.
+fn call_method(base: Value, method: &str, _args: &[Value]) -> Result<Value, String> {
+    match method {
+        "to_s" => Ok(match base {
+            Value::Str(s) => Value::Str(s),
+            Value::Bytes(bytes) => Value::Str(String::from_utf8_lossy(&bytes).into_owned()),
+            Value::Int(v) => Value::Str(v.to_string()),
+            Value::Bool(v) => Value::Str(v.to_string()),
+            other => return Err(format!("to_s is not defined for {}", short_kind(&other))),
+        }),
+        "to_i" => match base {
+            Value::Int(v) => Ok(Value::Int(v)),
+            Value::Bool(v) => Ok(Value::Int(i128::from(v))),
+            Value::Str(s) => s
+                .trim()
+                .parse::<i128>()
+                .map(Value::Int)
+                .map_err(|_| format!("cannot convert \"{s}\" to an integer")),
+            other => Err(format!("to_i is not defined for {}", short_kind(&other))),
+        },
+        "length" => match base {
+            Value::Str(s) => Ok(Value::Int(s.chars().count() as i128)),
+            Value::Bytes(b) => Ok(Value::Int(b.len() as i128)),
+            Value::List(items) => Ok(Value::Int(items.len() as i128)),
+            other => Err(format!("length is not defined for {}", short_kind(&other))),
+        },
+        other => Err(format!("unknown method '{other}'")),
+    }
+}
+
 fn as_int(value: Value, op: &str) -> Result<i128, String> {
     match value {
         Value::Int(v) => Ok(v),
         Value::Bool(_) => Err(format!("operator '{op}' requires integers")),
         Value::Str(_) => Err(format!("operator '{op}' cannot be applied to a string")),
+        other => Err(format!(
+            "operator '{op}' cannot be applied to {}",
+            short_kind(&other)
+        )),
+    }
+}
+
+fn short_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Int(_) | Value::Bool(_) => "a number",
+        Value::Str(_) => "a string",
+        Value::Bytes(_) => "bytes",
+        Value::List(_) => "a list",
+        Value::Struct(_) => "a struct",
     }
 }
 
@@ -544,7 +803,30 @@ fn truthy(value: &Value) -> bool {
         Value::Int(v) => *v != 0,
         Value::Bool(v) => *v,
         Value::Str(s) => !s.is_empty(),
+        Value::Bytes(b) => !b.is_empty(),
+        Value::List(items) => !items.is_empty(),
+        Value::Struct(_) => true,
     }
+}
+
+/// Element-wise equality for `bytes` vs a list of integer literals, as used
+/// by `.ksy` `value:` instances comparing magic byte arrays.
+fn bytes_like_eq(left: &Value, right: &Value) -> Option<bool> {
+    fn ints(value: &Value) -> Option<Vec<i128>> {
+        match value {
+            Value::Bytes(bytes) => Some(bytes.iter().map(|b| i128::from(*b)).collect()),
+            Value::List(items) => items
+                .iter()
+                .map(|item| match item {
+                    Value::Int(v) => Some(*v),
+                    Value::Bytes(b) if b.len() == 1 => Some(i128::from(b[0])),
+                    _ => None,
+                })
+                .collect(),
+            _ => None,
+        }
+    }
+    Some(ints(left)? == ints(right)?)
 }
 
 /// Truthiness used by `and`/`or`/`not`, ternaries and `.ksy` `if:` fields.
@@ -559,12 +841,22 @@ fn eval_binary(op: BinOp, left: Value, right: Value) -> Result<Value, String> {
         BinOp::Eq | BinOp::Ne => {
             let equal = match (left, right) {
                 (Value::Str(a), Value::Str(b)) => a == b,
-                // Cross-type equality is simply false rather than an error.
-                (Value::Str(_), _) | (_, Value::Str(_)) => false,
-                (Value::Int(a), Value::Int(b)) => a == b,
-                (Value::Bool(a), Value::Bool(b)) => a == b,
-                (Value::Int(a), Value::Bool(b)) | (Value::Bool(b), Value::Int(a)) => {
-                    a == i128::from(b)
+                (Value::Bytes(a), Value::Bytes(b)) => a == b,
+                (Value::List(a), Value::List(b)) => a == b,
+                (Value::Struct(a), Value::Struct(b)) => a == b,
+                (left, right) => {
+                    if let Some(equal) = bytes_like_eq(&left, &right) {
+                        equal
+                    } else {
+                        match (left, right) {
+                            (Value::Int(a), Value::Int(b)) => a == b,
+                            (Value::Bool(a), Value::Bool(b)) => a == b,
+                            (Value::Int(a), Value::Bool(b))
+                            | (Value::Bool(b), Value::Int(a)) => a == i128::from(b),
+                            // Cross-type equality is simply false.
+                            _ => false,
+                        }
+                    }
                 }
             };
             Ok(Value::Bool(if op == BinOp::Eq { equal } else { !equal }))

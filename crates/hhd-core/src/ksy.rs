@@ -1,47 +1,56 @@
 //! Kaitai Struct `.ksy` front-end for the template engine.
 //!
 //! A deliberately small, hand-written YAML subset (indentation-based maps and
-//! lists, `- key: value` list items, quoted scalars, integers, booleans and
-//! `#` comments) is compiled into the same [`Template`] AST the line-oriented
-//! DSL produces, so decoding, node names and partial-tree-on-OOB behaviour are
-//! shared. No new dependencies are required.
+//! lists, `- key: value` list items, flow lists/maps, quoted and plain
+//! multi-line scalars, block scalars, integers, booleans and `#` comments) is
+//! compiled into the same [`Template`] AST the line-oriented DSL produces, so
+//! decoding, node names and partial-tree-on-OOB behaviour are shared. No new
+//! dependencies are required.
 //!
-//! Supported MVP: `meta.id`, `meta.endian` (scalar or `{ default: ... }`),
-//! `meta.encoding`; root and per-type `enums`; `seq` entries with `id`,
-//! `type` (`u1..u8`, `s1..s8`, `f4`/`f8`, `str`, `bytes` or a user type),
-//! `type: { switch-on: ..., cases: ... }`, `size`, `terminator`, `encoding`,
-//! `contents` (int/string byte prefixes), `enum`, `repeat: expr ...`,
-//! `repeat: eos`, `repeat: until <expr>` and `if`; nested `types` with the
-//! same entry keys.
+//! Supported: `meta.id`, `meta.endian` (scalar or `{ default: ... }`),
+//! `meta.encoding`, `meta.bit-endian`; root and per-type `enums` (scalar or
+//! `{ id: ... }` labels); `seq` entries with `id`, `type` (`u1..u8`,
+//! `s1..s8`, `f4`/`f8`, `b1..b64`, `str`, `strz`, `bytes` or a user type),
+//! `type: { switch-on: ..., cases: ... }`, `size`, `size-eos`, `terminator`,
+//! `encoding`, `contents` (int/string byte prefixes), `enum`,
+//! `repeat: expr|eos|until` with both inline expressions and the separate
+//! `repeat-expr`/`repeat-until` keys, and `if`; nested `types` with the same
+//! entry keys; `instances` with `value`, `pos`, `type`, `size`, `repeat` and
+//! `if` (evaluated lazily after/among the seq fields and appended as nodes).
 //!
-//! Every repeated field binds `_index` (the 0-based element position) in the
-//! element's scope, so `size:`/`if:` inside an element may use it.
-//! `repeat: until` additionally binds `_` to the element's value for the
-//! condition (integer, float as its truncated integer, str text) and stops
-//! after the first element where it is true; if it never becomes true it
-//! behaves like `repeat: eos`. `_` never leaks outside the element.
+//! A field without a `type` is `bytes` when it has `size`/`contents`, `str`
+//! when it only has a `terminator`, and `u1` otherwise. `size:` on a user type
+//! (and `size-eos: true`) decodes it as a bounded substream: `_io.size`,
+//! `_io.pos` and `_io.eof` inside are relative to that substream, and a
+//! repeated `eos` type stops at its limit.
+//!
+//! Bit fields (`b1..b64`) share one byte cursor per scope; bit order follows
+//! `meta.bit-endian` (Kaitai defaults to big-endian bits). `repeat: expr` on
+//! `str`/`bytes` yields one child node per element, and `repeat: until` works
+//! on user types too, binding `_` to a struct so `_.field` conditions work.
 //! `valid: <value>` is an exact-match check and `valid: { min: ..., max: ... }`
-//! a numeric range, evaluated after decoding integer/float/str fields; a
-//! failure keeps the node and sets its error ("validity check failed: ...").
-//! `valid` on user types, switches and raw `bytes` fields is ignored.
-//! Text is decoded for ASCII, UTF-8, Latin-1 and UTF-16LE/BE; other
-//! encodings fall back to lossy UTF-8 with the name kept on the node.
-//! Expressions use the subset in [`crate::expr`].
+//! a numeric range (non-literal bounds and other keys such as `any-of` or
+//! `expr` are ignored). `enum_name::member` references in expressions and
+//! switch case keys are resolved to their numeric values.
 //!
-//! Deferred deliberately: `instances`/`process`; `repeat: expr` on
-//! `str`/`bytes` and `repeat: until` on user types (both rejected with a
-//! line-numbered error rather than silently reinterpreted); `size:` on
-//! primitives (likewise rejected); `select` types, endianness switches,
-//! bit-sized integer fields, anchors/tags and block scalar contents (a
-//! `doc: |` body is skipped). All unknown keys are ignored rather than
-//! rejected, so real-world `.ksy` files with extra metadata still decode
-//! their `seq`.
+//! Expressions use the subset in [`crate::expr`] (`_root`/`_parent`/`this`,
+//! `_io.size/pos/eof`, member access, `to_s`/`to_i`/`length`, list literals
+//! and indexing). Text is decoded for ASCII, UTF-8, Latin-1 and UTF-16LE/BE;
+//! other encodings fall back to lossy UTF-8 with the name kept on the node.
+//!
+//! Deferred deliberately: `process`; merging `meta.imports` (unresolved
+//! imported type names become decode-time errors instead of compile errors);
+//! `meta.endian` switches; type parameters/arguments (`type: foo(bar)`);
+//! primitive/`str` switch-case targets; `select` types; anchors/tags. Unknown
+//! keys are ignored rather than rejected, and an instance whose `value`
+//! expression cannot be compiled becomes an error node without failing the
+//! template.
 
 use crate::expr::{parse_expr, Expr};
 use crate::inspector::Endian;
 use crate::template::{
-    CaseKey, Count, FieldSpec, Kind, Prim, StrEnc, SwitchArm, Template, TemplateError, ValidCheck,
-    ValidValue,
+    CaseKey, Count, FieldSpec, Kind, Prim, StrEnc, SwitchArm, Template, TemplateError, TypeDef,
+    ValidCheck, ValidValue,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -226,6 +235,7 @@ fn split_flow_items(text: &str) -> Vec<&str> {
     let mut single = false;
     let mut double = false;
     let mut escaped = false;
+    let mut depth = 0i32;
     let mut start = 0;
     for (i, c) in text.char_indices() {
         if double {
@@ -244,7 +254,9 @@ fn split_flow_items(text: &str) -> Vec<&str> {
             match c {
                 '\'' => single = true,
                 '"' => double = true,
-                ',' => {
+                '[' | '{' => depth += 1,
+                ']' | '}' => depth -= 1,
+                ',' if depth == 0 => {
                     out.push(text[start..i].trim());
                     start = i + 1;
                 }
@@ -279,6 +291,27 @@ fn parse_scalar(text: &str, line: usize) -> Result<YNode, TemplateError> {
         return Ok(YNode {
             line,
             kind: YKind::List(items),
+        });
+    }
+    if t.starts_with('{') {
+        // Flow map: {switch-on: x, cases: {1: a}}
+        let inner = t[1..]
+            .strip_suffix('}')
+            .ok_or_else(|| err(line, "unterminated inline map"))?
+            .trim();
+        let mut entries = Vec::new();
+        if !inner.is_empty() {
+            for part in split_flow_items(inner) {
+                if part.is_empty() {
+                    continue;
+                }
+                let (key, value_text) = split_kv(part, line)?;
+                entries.push((key, parse_scalar(value_text, line)?));
+            }
+        }
+        return Ok(YNode {
+            line,
+            kind: YKind::Map(entries),
         });
     }
     if t.starts_with('|') || t.starts_with('>') {
@@ -327,7 +360,24 @@ fn parse_map(
         let value = if value_text.is_empty() {
             if *idx < lines.len() && lines[*idx].indent > indent {
                 let child_indent = lines[*idx].indent;
-                parse_block(lines, idx, child_indent)?
+                // A YAML plain multi-line scalar (`doc:` without `|`) has
+                // indented text that is not a key and not a list item.
+                if !looks_like_entry(&lines[*idx].text, lines[*idx].no) {
+                    let mut text = String::new();
+                    while *idx < lines.len() && lines[*idx].indent >= child_indent {
+                        if !text.is_empty() {
+                            text.push(' ');
+                        }
+                        text.push_str(&lines[*idx].text);
+                        *idx += 1;
+                    }
+                    YNode {
+                        line: entry_line,
+                        kind: YKind::Scalar(text),
+                    }
+                } else {
+                    parse_block(lines, idx, child_indent)?
+                }
             } else {
                 YNode {
                     line: entry_line,
@@ -335,15 +385,40 @@ fn parse_map(
                 }
             }
         } else if value_text.starts_with('|') || value_text.starts_with('>') {
+            // Block scalar: keep the body so multi-line `if:` / `value:`
+            // expressions work; `doc:` simply ignores the captured text.
+            let literal = value_text.starts_with('|');
+            let mut body = String::new();
             while *idx < lines.len() && lines[*idx].indent > indent {
+                if !body.is_empty() {
+                    body.push(if literal { '\n' } else { ' ' });
+                }
+                body.push_str(&lines[*idx].text);
                 *idx += 1;
             }
             YNode {
                 line: entry_line,
-                kind: YKind::Scalar(String::new()),
+                kind: YKind::Scalar(body),
             }
         } else {
-            parse_scalar(value_text, entry_line)?
+            let mut node = parse_scalar(value_text, entry_line)?;
+            // Fold a plain scalar continued on more-indented lines (common for
+            // long `value:` expressions and `if:` conditions).
+            if !value_text.starts_with(['"', '\'', '[', '{']) {
+                if let YKind::Scalar(text) = &mut node.kind {
+                    while *idx < lines.len()
+                        && lines[*idx].indent > indent
+                        && !looks_like_entry(&lines[*idx].text, lines[*idx].no)
+                    {
+                        if !text.is_empty() {
+                            text.push(' ');
+                        }
+                        text.push_str(&lines[*idx].text);
+                        *idx += 1;
+                    }
+                }
+            }
+            node
         };
         entries.push((key, value));
     }
@@ -351,6 +426,21 @@ fn parse_map(
         line,
         kind: YKind::Map(entries),
     })
+}
+
+fn looks_like_entry(text: &str, _line: usize) -> bool {
+    if text == "-" || text.starts_with("- ") {
+        return true;
+    }
+    match text.split_once(':') {
+        // A map key cannot contain whitespace or another colon; this keeps
+        // continuation lines like "or foo == bar::baz" out of the key path.
+        Some((key, _)) => {
+            let key = key.trim();
+            !key.is_empty() && !key.contains([' ', '\t', ':'])
+        }
+        None => false,
+    }
 }
 
 fn parse_list(
@@ -515,11 +605,116 @@ fn split_field_endian(ty: &str, default: Endian) -> (&str, Endian) {
     }
 }
 
-fn expression(node: &YNode, context: &str) -> Result<Expr, TemplateError> {
+/// Kaitai bit-sized unsigned integers: b1..b64.
+fn parse_bits(ty: &str) -> Option<usize> {
+    let rest = ty.strip_prefix('b')?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = rest.parse::<usize>().ok()?;
+    (1..=64).contains(&n).then_some(n)
+}
+
+/// Look up an `enum_name::member` reference in the type-local enum first and
+/// then in the root enums.
+fn enum_member(
+    local: &HashMap<String, EnumMap>,
+    root: &HashMap<String, EnumMap>,
+    name: &str,
+    member: &str,
+) -> Option<i128> {
+    let map = local.get(name).or_else(|| root.get(name))?;
+    map.iter()
+        .find(|(_, label)| label.as_str() == member)
+        .map(|(value, _)| *value)
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Replace `enum_name::member` references with their numeric value so the
+/// plain expression parser can handle `.ksy` expressions such as
+/// `block_type == block_type::end_of_file`.
+fn resolve_enum_refs(
+    src: &str,
+    local: &HashMap<String, EnumMap>,
+    root: &HashMap<String, EnumMap>,
+) -> String {
+    let mut out = String::with_capacity(src.len());
+    let chars: Vec<char> = src.chars().collect();
+    let mut i = 0;
+    let mut quote: Option<char> = None;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            out.push(c);
+            if c == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            quote = Some(c);
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len() && is_word_char(chars[i]) {
+                i += 1;
+            }
+            let name: String = chars[start..i].iter().collect();
+            let mut j = i;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j + 1 < chars.len() && chars[j] == ':' && chars[j + 1] == ':' {
+                let mut k = j + 2;
+                while k < chars.len() && chars[k].is_whitespace() {
+                    k += 1;
+                }
+                let astart = k;
+                while k < chars.len() && is_word_char(chars[k]) {
+                    k += 1;
+                }
+                if k > astart {
+                    let member: String = chars[astart..k].iter().collect();
+                    if let Some(value) = enum_member(local, root, &name, &member) {
+                        out.push_str(&value.to_string());
+                        i = k;
+                        continue;
+                    }
+                }
+            }
+            out.push_str(&name);
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// Compile an expression after resolving `enum::member` references.
+fn expression_enums(
+    node: &YNode,
+    context: &str,
+    local: &HashMap<String, EnumMap>,
+    root: &HashMap<String, EnumMap>,
+) -> Result<Expr, TemplateError> {
     let src = node
         .scalar()
         .ok_or_else(|| err(node.line, format!("{context} must be an expression string")))?;
-    parse_expr(src).map_err(|e| err(node.line, format!("invalid {context} '{src}': {e}")))
+    let resolved = resolve_enum_refs(src, local, root);
+    parse_expr(&resolved).map_err(|e| err(node.line, format!("invalid {context} '{src}': {e}")))
 }
 
 fn parse_terminator(node: &YNode) -> Result<u8, TemplateError> {
@@ -571,7 +766,11 @@ fn collect_type_names(
 
 struct Defaults {
     endian: Endian,
+    bit_endian: Endian,
     encoding: StrEnc,
+    /// True when meta.imports declares external types: unresolved type names
+    /// may come from those imports, so defer the error to decode time.
+    imports: bool,
 }
 
 /// Value-to-label maps of one enum; keys are the numeric values.
@@ -580,9 +779,9 @@ type EnumMap = HashMap<i128, String>;
 fn parse_int_literal(raw: &str) -> Option<i128> {
     let t = raw.trim();
     if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        return i128::from_str_radix(hex, 16).ok();
+        return i128::from_str_radix(&hex.replace('_', ""), 16).ok();
     }
-    t.parse::<i128>().ok()
+    t.replace('_', "").parse::<i128>().ok()
 }
 
 fn parse_enums(node: &YNode) -> Result<HashMap<String, EnumMap>, TemplateError> {
@@ -598,10 +797,17 @@ fn parse_enums(node: &YNode) -> Result<HashMap<String, EnumMap>, TemplateError> 
         for (key, label) in entries {
             let value = parse_int_literal(key)
                 .ok_or_else(|| err(label.line, format!("invalid enum value '{key}'")))?;
-            let text = label
-                .scalar()
-                .ok_or_else(|| err(label.line, "enum label must be a string"))?;
-            values.insert(value, text.to_string());
+            // Kaitai allows either a bare label or a map with an `id:` key
+            // (and docs); only the id is needed for a label.
+            let text = match &label.kind {
+                YKind::Scalar(s) => s.clone(),
+                YKind::Map(_) => match label.get("id").and_then(|n| n.scalar()) {
+                    Some(id) => id.to_string(),
+                    None => continue,
+                },
+                _ => return Err(err(label.line, "enum label must be a string or map")),
+            };
+            values.insert(value, text);
         }
         out.insert(name.clone(), values);
     }
@@ -688,36 +894,37 @@ fn parse_valid_scalar(node: &YNode) -> Result<ValidValue, TemplateError> {
     Ok(ValidValue::Str(s.to_string()))
 }
 
-fn parse_valid_bound(node: &YNode) -> Result<ValidValue, TemplateError> {
+/// A bound that is an expression rather than a literal is not evaluated here;
+/// returning None drops that side of the range instead of rejecting the file.
+fn parse_valid_bound(node: &YNode) -> Result<Option<ValidValue>, TemplateError> {
     match parse_valid_scalar(node)? {
-        ValidValue::Str(s) => Err(err(node.line, format!("valid bound '{s}' is not a number"))),
-        value => Ok(value),
+        ValidValue::Str(_) => Ok(None),
+        value => Ok(Some(value)),
     }
 }
 
 /// Compile a `valid:` node: a scalar is an exact-match check, a map yields a
 /// numeric range from `min`/`max`. Other Kaitai validity keys (`in`,
 /// `any-of`, ...) are ignored.
-fn parse_valid(node: &YNode) -> Result<ValidCheck, TemplateError> {
+fn parse_valid(node: &YNode) -> Result<Option<ValidCheck>, TemplateError> {
     let Some(entries) = node.as_map() else {
-        return Ok(ValidCheck::Exact(parse_valid_scalar(node)?));
+        return Ok(Some(ValidCheck::Exact(parse_valid_scalar(node)?)));
     };
     let mut min = None;
     let mut max = None;
     for (key, value) in entries {
         match key.as_str() {
-            "min" => min = Some(parse_valid_bound(value)?),
-            "max" => max = Some(parse_valid_bound(value)?),
+            "min" => min = parse_valid_bound(value)?,
+            "max" => max = parse_valid_bound(value)?,
+            // any-of, in-enum, expr and friends are not implemented; ignore
+            // the check instead of rejecting a real-world template.
             _ => {}
         }
     }
     if min.is_none() && max.is_none() {
-        return Err(err(
-            node.line,
-            "valid map requires 'min' and/or 'max'",
-        ));
+        return Ok(None);
     }
-    Ok(ValidCheck::Range { min, max })
+    Ok(Some(ValidCheck::Range { min, max }))
 }
 
 fn compile_types(
@@ -726,7 +933,7 @@ fn compile_types(
     names: &HashSet<String>,
     root_enums: &HashMap<String, EnumMap>,
     depth: usize,
-    out: &mut HashMap<String, Vec<FieldSpec>>,
+    out: &mut HashMap<String, TypeDef>,
 ) -> Result<(), TemplateError> {
     if depth >= 32 {
         return Err(err(node.line, "nested types are too deeply nested"));
@@ -743,12 +950,152 @@ fn compile_types(
             Some(seq) => compile_seq(seq, defaults, names, &local_enums, root_enums, depth)?,
             None => Vec::new(),
         };
-        out.insert(name.clone(), fields);
+        let instances = match def.get("instances") {
+            Some(node) => {
+                compile_instances(node, defaults, names, &local_enums, root_enums, depth)?
+            }
+            None => Vec::new(),
+        };
+        out.insert(
+            name.clone(),
+            TypeDef {
+                fields,
+                instances,
+            },
+        );
         if let Some(nested) = def.get("types") {
             compile_types(nested, defaults, names, root_enums, depth + 1, out)?;
         }
     }
     Ok(())
+}
+
+/// Compile a scope's `instances:` map. Instances that need a stream handle
+/// (`io:`) cannot be reproduced by this engine and are skipped so the rest of
+/// the template still decodes.
+fn compile_instances(
+    node: &YNode,
+    defaults: &Defaults,
+    names: &HashSet<String>,
+    local_enums: &HashMap<String, EnumMap>,
+    root_enums: &HashMap<String, EnumMap>,
+    depth: usize,
+) -> Result<Vec<FieldSpec>, TemplateError> {
+    let map = node
+        .as_map()
+        .ok_or_else(|| err(node.line, "instances must be a map"))?;
+    let mut out = Vec::new();
+    for (name, def) in map {
+        if def.get("io").is_some() {
+            continue;
+        }
+        if !is_ident(name) {
+            continue;
+        }
+        out.push(compile_instance(
+            name,
+            def,
+            defaults,
+            names,
+            local_enums,
+            root_enums,
+            depth,
+        )?);
+    }
+    Ok(out)
+}
+
+fn compile_instance(
+    name: &str,
+    item: &YNode,
+    defaults: &Defaults,
+    names: &HashSet<String>,
+    local_enums: &HashMap<String, EnumMap>,
+    root_enums: &HashMap<String, EnumMap>,
+    depth: usize,
+) -> Result<FieldSpec, TemplateError> {
+    let line = item.line;
+    if let Some(value_node) = item.get("value") {
+        let expr = match expression_enums(value_node, "instance value", local_enums, root_enums) {
+            Ok(expr) => expr,
+            Err(error) => {
+                return Ok(FieldSpec {
+                    name: name.to_string(),
+                    type_name: "instance".to_string(),
+                    kind: Kind::Unsupported(error.to_string()),
+                    count: None,
+                    repeat_count: None,
+                    repeat_eos: false,
+                    repeat_until: None,
+                    condition: None,
+                    size: None,
+                    pos: None,
+                    contents: None,
+                    enum_labels: None,
+                    valid: None,
+                    line,
+                });
+            }
+        };
+        let condition = match item.get("if") {
+            Some(node) => Some(expression_enums(node, "if expression", local_enums, root_enums)?),
+            None => None,
+        };
+        let enum_labels = match item.get("enum") {
+            Some(node) => {
+                let enum_name = node
+                    .scalar()
+                    .ok_or_else(|| err(node.line, "enum must be a name"))?;
+                local_enums
+                    .get(enum_name)
+                    .or_else(|| root_enums.get(enum_name))
+                    .cloned()
+            }
+            None => None,
+        };
+        return Ok(FieldSpec {
+            name: name.to_string(),
+            type_name: "instance".to_string(),
+            kind: Kind::Value(expr),
+            count: None,
+            repeat_count: None,
+            repeat_eos: false,
+            repeat_until: None,
+            condition,
+            size: None,
+            pos: None,
+            contents: None,
+            enum_labels,
+            valid: None,
+            line,
+        });
+    }
+    // Typed instance: reuse the seq compiler with a synthesized `id:` and drop
+    // instance-only keys. `pos:` is applied afterwards.
+    let mut entries = vec![(
+        String::from("id"),
+        YNode {
+            line,
+            kind: YKind::Scalar(name.to_string()),
+        },
+    )];
+    if let Some(map) = item.as_map() {
+        for (key, value) in map {
+            if matches!(key.as_str(), "pos" | "io" | "value") {
+                continue;
+            }
+            entries.push((key.clone(), value.clone()));
+        }
+    }
+    let synthetic = YNode {
+        line,
+        kind: YKind::Map(entries),
+    };
+    let mut spec = compile_field(&synthetic, defaults, names, local_enums, root_enums, depth)?;
+    if let Some(pos) = item.get("pos") {
+        spec.pos = Some(expression_enums(pos, "instance pos", local_enums, root_enums)?);
+    }
+    Ok(spec)
 }
 
 fn compile_seq(
@@ -798,14 +1145,23 @@ fn compile_field(
 
     let type_node = item.get("type");
     let is_switch = type_node.is_some_and(|n| n.get("switch-on").is_some());
+    let explicit_ty = type_node
+        .and_then(|n| n.scalar())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_size = item.get("size").is_some() || item.get("size-eos").is_some();
+    // Kaitai infers bytes for a sized field without a type (and for contents
+    // magic), and a terminated field without a type is text.
     let ty = if is_switch {
         String::new()
+    } else if let Some(ty) = explicit_ty {
+        ty.to_string()
+    } else if has_size || item.get("contents").is_some() {
+        "bytes".to_string()
+    } else if item.get("terminator").is_some() {
+        "str".to_string()
     } else {
-        type_node
-            .and_then(|n| n.scalar())
-            .unwrap_or("u1")
-            .trim()
-            .to_string()
+        "u1".to_string()
     };
     let type_line = type_node.map_or(line, |n| n.line);
     // Nested type references use `parent::child`; the flat registry uses the
@@ -814,50 +1170,68 @@ fn compile_field(
 
     let (base, field_endian) = split_field_endian(&ty, defaults.endian);
     let prim = parse_prim(base);
+    let bits = if is_switch { None } else { parse_bits(&ty) };
     let is_str = matches!(base, "str" | "strz");
     let is_bytes = base == "bytes";
-    if !is_switch && prim.is_none() && !is_str && !is_bytes && !names.contains(&simple_type) {
+    if !is_switch
+        && bits.is_none()
+        && prim.is_none()
+        && !is_str
+        && !is_bytes
+        && !names.contains(&simple_type)
+        && !defaults.imports
+    {
         return Err(err(type_line, format!("unknown type '{ty}'")));
     }
 
     let repeat_node = item.get("repeat");
     let repeat = repeat_node.and_then(|n| n.scalar()).map(str::trim);
-    let repeat_line = repeat_node.map_or(line, |n| n.line);
-    let mut repeat_count = None;
     let mut repeat_eos = false;
+    let mut repeat_count = None;
     let mut repeat_until = None;
     match repeat {
         None => {}
         Some("eos") => repeat_eos = true,
         Some(r) if r.starts_with("expr") => {
-            if is_str || is_bytes {
-                return Err(err(
-                    repeat_line,
-                    "repeat on str/bytes is not supported yet",
-                ));
-            }
-            let src = r.strip_prefix("expr").unwrap().trim();
-            let expr = parse_expr(src)
-                .map_err(|e| err(repeat_line, format!("invalid repeat expression '{src}': {e}")))?;
+            let inline = r.strip_prefix("expr").unwrap().trim();
+            let expr = if inline.is_empty() {
+                let node = item.get("repeat-expr").ok_or_else(|| {
+                    err(
+                        repeat_node.map_or(line, |n| n.line),
+                        "repeat: expr requires 'repeat-expr'",
+                    )
+                })?;
+                expression_enums(node, "repeat expression", local_enums, root_enums)?
+            } else {
+                let src = resolve_enum_refs(inline, local_enums, root_enums);
+                parse_expr(&src).map_err(|e| {
+                    err(
+                        repeat_node.map_or(line, |n| n.line),
+                        format!("invalid repeat expression '{inline}': {e}"),
+                    )
+                })?
+            };
             repeat_count = Some(Count::Expr(expr));
         }
         Some(r) if r.starts_with("until") => {
-            // Only scalar fields can bind `_` to a comparable value.
-            if prim.is_none() && !is_str && !is_bytes {
-                return Err(err(
-                    repeat_line,
-                    "repeat: until on user types is not supported yet",
-                ));
-            }
-            let src = r.strip_prefix("until").unwrap().trim();
-            if src.is_empty() {
-                return Err(err(
-                    repeat_line,
-                    "repeat: until requires an expression",
-                ));
-            }
-            let expr = parse_expr(src)
-                .map_err(|e| err(repeat_line, format!("invalid repeat expression '{src}': {e}")))?;
+            let inline = r.strip_prefix("until").unwrap().trim();
+            let expr = if inline.is_empty() {
+                let node = item.get("repeat-until").ok_or_else(|| {
+                    err(
+                        repeat_node.map_or(line, |n| n.line),
+                        "repeat: until requires 'repeat-until'",
+                    )
+                })?;
+                expression_enums(node, "repeat expression", local_enums, root_enums)?
+            } else {
+                let src = resolve_enum_refs(inline, local_enums, root_enums);
+                parse_expr(&src).map_err(|e| {
+                    err(
+                        repeat_node.map_or(line, |n| n.line),
+                        format!("invalid repeat expression '{inline}': {e}"),
+                    )
+                })?
+            };
             repeat_until = Some(expr);
         }
         Some(other) => {
@@ -869,7 +1243,7 @@ fn compile_field(
     };
 
     let condition = match item.get("if") {
-        Some(node) => Some(expression(node, "if expression")?),
+        Some(node) => Some(expression_enums(node, "if expression", local_enums, root_enums)?),
         None => None,
     };
 
@@ -877,7 +1251,7 @@ fn compile_field(
         let on_node = type_node
             .and_then(|n| n.get("switch-on"))
             .expect("is_switch checked above");
-        let on = expression(on_node, "switch-on expression")?;
+        let on = expression_enums(on_node, "switch-on expression", local_enums, root_enums)?;
         let cases_node = type_node
             .and_then(|n| n.get("cases"))
             .ok_or_else(|| err(type_line, "switch type requires 'cases'"))?;
@@ -890,13 +1264,18 @@ fn compile_field(
                 .scalar()
                 .ok_or_else(|| err(val.line, "switch case must name a user type"))?;
             let simple = target.rsplit("::").next().unwrap_or(target);
-            if !names.contains(simple) {
+            if !names.contains(simple) && !defaults.imports {
                 return Err(err(val.line, format!("unknown type '{target}'")));
             }
             let key = if key == "_" {
                 None
             } else if let Some(value) = parse_int_literal(key) {
                 Some(CaseKey::Int(value))
+            } else if let Some((enum_name, member)) = key.split_once("::") {
+                match enum_member(local_enums, root_enums, enum_name.trim(), member.trim()) {
+                    Some(value) => Some(CaseKey::Int(value)),
+                    None => Some(CaseKey::Str(key.clone())),
+                }
             } else {
                 Some(CaseKey::Str(key.clone()))
             };
@@ -916,24 +1295,49 @@ fn compile_field(
         None
     };
 
-    let terminator = match item.get("terminator") {
-        Some(node) if !is_switch => Some(parse_terminator(node)?),
-        _ => None,
-    };
-    let size_node = item.get("size");
-    if prim.is_some() {
-        if let Some(node) = size_node {
-            return Err(err(
-                node.line,
-                format!("size is not supported on primitive type '{base}'"),
-            ));
+    let terminator = if is_switch {
+        None
+    } else if base == "strz" {
+        match item.get("terminator") {
+            Some(node) => Some(parse_terminator(node)?),
+            None => Some(0),
         }
-    }
-    let size_count = match size_node {
-        Some(node) if !is_switch => Some(Count::Expr(expression(node, "size expression")?)),
-        _ => None,
+    } else {
+        match item.get("terminator") {
+            Some(node) => Some(parse_terminator(node)?),
+            None => None,
+        }
     };
-    if (is_str || is_bytes) && size_count.is_none() && terminator.is_none() && !repeat_eos {
+    let size_eos = item
+        .get("size-eos")
+        .and_then(|n| n.scalar())
+        .is_some_and(|s| s.trim() == "true");
+    let size_node = item.get("size");
+    if (prim.is_some() || bits.is_some()) && (size_node.is_some() || size_eos) {
+        let at = size_node.map_or(line, |n| n.line);
+        return Err(err(
+            at,
+            format!("size is not supported on primitive type '{base}'"),
+        ));
+    }
+    let size_count = if size_eos {
+        Some(Count::Expr(
+            parse_expr("_io.size - _io.pos").expect("built-in expression parses"),
+        ))
+    } else {
+        match size_node {
+            Some(node) if prim.is_none() && bits.is_none() => Some(Count::Expr(
+                expression_enums(node, "size expression", local_enums, root_enums)?,
+            )),
+            _ => None,
+        }
+    };
+    if (is_str || is_bytes)
+        && size_count.is_none()
+        && terminator.is_none()
+        && !repeat_eos
+        && item.get("contents").is_none()
+    {
         return Err(err(
             type_line,
             format!("type '{base}' requires 'size' or 'terminator'"),
@@ -948,6 +1352,16 @@ fn compile_field(
     let contents = match item.get("contents") {
         Some(node) if !is_switch => Some(parse_contents(node, &encoding)?),
         _ => None,
+    };
+    // A `contents:` magic without a type or size implies a bytes field of the
+    // magic's own length (GIF/PNG/ELF signatures).
+    let size_count = if is_bytes && size_count.is_none() {
+        match &contents {
+            Some(expected) => Some(Count::Literal(expected.len() as u64)),
+            None => None,
+        }
+    } else {
+        size_count
     };
     let enum_labels = match (prim, item.get("enum")) {
         (Some(_), Some(node)) => {
@@ -965,15 +1379,27 @@ fn compile_field(
 
     // Validity checks are evaluated against decoded scalar values; on user
     // types, switches and raw byte fields they are ignored.
+    // A valid: {expr: ...} byte predicate is not supported; ignore that check
+    // rather than failing the whole template.
     let valid = match item.get("valid") {
-        Some(node) if prim.is_some() || is_str => Some(parse_valid(node)?),
+        Some(node) if node.get("expr").is_some() => None,
+        Some(node) if prim.is_some() || is_str => parse_valid(node)?,
         _ => None,
     };
 
-    let (kind, count) = if let Some(kind) = switch {
-        (kind, repeat_count)
+    // `size:` on a user type bounds the substream; on str/bytes it is already
+    // part of Kind.
+    let user_size = if prim.is_none() && bits.is_none() && !is_str && !is_bytes {
+        size_count.clone()
+    } else {
+        None
+    };
+    let (kind, count, repeat_count) = if let Some(kind) = switch {
+        (kind, repeat_count, None)
+    } else if let Some(n) = bits {
+        (Kind::Bits(n, defaults.bit_endian), None, None)
     } else if let Some(p) = prim {
-        (Kind::Prim(p, field_endian), repeat_count)
+        (Kind::Prim(p, field_endian), repeat_count, None)
     } else if is_str {
         (
             Kind::Str {
@@ -982,6 +1408,7 @@ fn compile_field(
                 encoding,
             },
             None,
+            repeat_count,
         )
     } else if is_bytes {
         (
@@ -990,9 +1417,10 @@ fn compile_field(
                 terminator,
             },
             None,
+            repeat_count,
         )
     } else {
-        (Kind::User(simple_type.clone()), repeat_count)
+        (Kind::User(simple_type.clone()), repeat_count, None)
     };
 
     let type_name = if is_switch {
@@ -1013,9 +1441,12 @@ fn compile_field(
         type_name,
         kind,
         count,
+        repeat_count,
         repeat_eos,
         repeat_until,
         condition,
+        size: user_size,
+        pos: None,
         contents,
         enum_labels,
         valid,
@@ -1044,7 +1475,17 @@ pub fn parse_ksy(src: &str) -> Result<Template, TemplateError> {
         Some(node) => parse_encoding(node)?,
         None => StrEnc::Utf8,
     };
-    let defaults = Defaults { endian, encoding };
+    // Kaitai bit fields default to big-endian bit order.
+    let bit_endian = match meta.and_then(|m| m.get("bit-endian")) {
+        Some(node) => parse_endian(node)?,
+        None => Endian::Big,
+    };
+    let defaults = Defaults {
+        endian,
+        bit_endian,
+        encoding,
+        imports: meta.and_then(|m| m.get("imports")).is_some(),
+    };
     let root_enums = match root.get("enums") {
         Some(node) => parse_enums(node)?,
         None => HashMap::new(),
@@ -1060,11 +1501,17 @@ pub fn parse_ksy(src: &str) -> Result<Template, TemplateError> {
         Some(node) => compile_seq(node, &defaults, &names, &root_local_enums, &root_enums, 0)?,
         None => Vec::new(),
     };
+    let instances = match root.get("instances") {
+        Some(node) => {
+            compile_instances(node, &defaults, &names, &root_local_enums, &root_enums, 0)?
+        }
+        None => Vec::new(),
+    };
     let mut types = HashMap::new();
     if let Some(node) = types_node {
         compile_types(node, &defaults, &names, &root_enums, 0, &mut types)?;
     }
-    Ok(Template::from_parts(id, endian, fields, types))
+    Ok(Template::from_parts(id, endian, fields, instances, types))
 }
 
 #[cfg(test)]
@@ -1106,7 +1553,11 @@ mod tests {
             .as_list()
             .unwrap();
         assert_eq!(chunk[0].get("type").unwrap().scalar(), Some("u1"));
-        assert_eq!(root.get("doc").unwrap().scalar(), Some(""));
+        // Block scalars are captured (doc text is otherwise ignored).
+        assert_eq!(
+            root.get("doc").unwrap().scalar(),
+            Some("ignored line one\nignored line two")
+        );
     }
 
     #[test]
@@ -1241,13 +1692,24 @@ mod tests {
         assert!(err.message.contains("requires 'size'"));
     }
     #[test]
-    fn repeat_expr_on_str_and_bytes_is_rejected() {
-        for ty in ["str", "bytes"] {
-            let src = format!("seq:\n  - id: s\n    type: {ty}\n    repeat: expr 3\n");
-            let err = parse_ksy(&src).unwrap_err();
-            assert_eq!(err.line, 4, "source: {src:?}, error: {err}");
-            assert_eq!(err.message, "repeat on str/bytes is not supported yet");
-        }
+    fn repeat_expr_on_str_and_bytes_decodes_elements() {
+        let ksy = "seq:\n  - id: names\n    type: str\n    size: 2\n    repeat: expr 2\n  - id: chunks\n    type: bytes\n    size: 1\n    repeat: expr\n    repeat-expr: 3\n";
+        let tree = parse_ksy(ksy).unwrap().apply(b"ABCDXYZ");
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.consumed, 7);
+        let names = &tree.fields[0];
+        assert_eq!(names.children.len(), 2);
+        assert_eq!(names.children[0].name, "names[0]");
+        assert_eq!(
+            names.children[1].value,
+            Some(TemplateValue::Str("CD".to_string()))
+        );
+        let chunks = &tree.fields[1];
+        assert_eq!(chunks.children.len(), 3);
+        assert_eq!(
+            chunks.children[2].value,
+            Some(TemplateValue::Bytes(vec![b'Z']))
+        );
     }
 
     #[test]
@@ -1344,13 +1806,13 @@ mod tests {
         let nomatch = "seq:\n  - id: kind\n    type: u1\n  - id: body\n    type:\n      switch-on: kind\n      cases:\n        1: one\ntypes:\n  one:\n    seq:\n      - id: value\n        type: u1\n";
         let tree = parse_ksy(nomatch).unwrap().apply(&[9, 0xAA]);
         let body = &tree.fields[1];
+        // Kaitai leaves an unmatched switch without a default as null and
+        // reads nothing; it is not a decode error.
         assert_eq!(body.len, 0);
         assert_eq!(body.value, None);
-        assert_eq!(body.error.as_deref(), Some("no case matched for 9"));
-        assert!(tree
-            .errors
-            .iter()
-            .any(|e| e.contains("no case matched for 9")));
+        assert_eq!(body.error, None);
+        assert!(tree.errors.is_empty());
+        assert_eq!(tree.consumed, 1);
     }
 
     #[test]
@@ -1632,14 +2094,16 @@ mod tests {
     }
 
     #[test]
-    fn repeat_until_on_user_type_is_rejected() {
-        let ksy = "seq:\n  - id: items\n    type: item\n    repeat: until true\ntypes:\n  item:\n    seq:\n      - id: v\n        type: u1\n";
-        let err = parse_ksy(ksy).unwrap_err();
-        assert_eq!(err.line, 4, "error: {err}");
-        assert_eq!(
-            err.message,
-            "repeat: until on user types is not supported yet"
-        );
+    fn repeat_until_on_user_type_uses_member_access() {
+        let ksy = "seq:\n  - id: items\n    type: item\n    repeat: until _.kind == 0\n  - id: tail\n    type: u1\ntypes:\n  item:\n    seq:\n      - id: kind\n        type: u1\n";
+        let tree = parse_ksy(ksy).unwrap().apply(&[1, 2, 0, 9]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let items = &tree.fields[0];
+        assert_eq!(items.children.len(), 3);
+        assert_eq!(items.children[2].children[0].value, Some(TemplateValue::UInt(0)));
+        assert_eq!(tree.fields[1].name, "tail");
+        assert_eq!(tree.fields[1].value, Some(TemplateValue::UInt(9)));
+        assert_eq!(tree.consumed, 4);
     }
 
     #[test]
@@ -1700,16 +2164,174 @@ mod tests {
     }
 
     #[test]
-    fn malformed_valid_reports_its_line() {
-        let no_bounds = "seq:\n  - id: a\n    type: u1\n    valid:\n      any-of: [1, 2]\n";
-        let err = parse_ksy(no_bounds).unwrap_err();
-        // The map node reports its first entry's line.
-        assert_eq!(err.line, 5);
-        assert!(err.message.contains("'min' and/or 'max'"), "{err}");
+    fn malformed_valid_is_ignored_or_reports_its_line() {
+        // Kaitai supports validity keys beyond min/max (any-of, in-enum, ...).
+        // Those checks are ignored so the rest of a real template decodes.
+        let unsupported = "seq:\n  - id: a\n    type: u1\n    valid:\n      any-of: [1, 2]\n";
+        let tree = parse_ksy(unsupported).unwrap().apply(&[7]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.fields[0].error, None);
 
-        let bad_bound = "seq:\n  - id: a\n    type: u1\n    valid:\n      min: low\n";
-        let err = parse_ksy(bad_bound).unwrap_err();
-        assert_eq!(err.line, 5);
-        assert!(err.message.contains("not a number"), "{err}");
+        // A non-literal bound (an expression) is ignored as well.
+        let expr_bound = "seq:\n  - id: a\n    type: u1\n    valid:\n      min: other_value\n";
+        let tree = parse_ksy(expr_bound).unwrap().apply(&[0]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.fields[0].error, None);
+    }
+
+    #[test]
+    fn yaml_flow_map_and_plain_multiline_scalar() {
+        let src = "meta: {id: flow}\ndoc:\n  first line\n  second line\nseq:\n  - id: kind\n    type: u1\n  - id: body\n    type: {switch-on: kind, cases: {1: one}}\ntypes:\n  one:\n    seq:\n      - id: v\n        type: u1\n";
+        let tree = parse_ksy(src).unwrap().apply(&[1, 0xAA]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.fields[1].type_name, "one");
+        assert_eq!(tree.fields[1].children[0].value, Some(TemplateValue::UInt(0xAA)));
+        assert_eq!(parse_ksy(src).unwrap().id(), Some("flow"));
+    }
+
+    #[test]
+    fn implicit_bytes_and_terminated_str_types() {
+        let ksy = "seq:\n  - id: sig\n    contents: 'BM'\n  - id: raw\n    size: 2\n  - id: name\n    terminator: 0\n";
+        let tree = parse_ksy(ksy).unwrap().apply(b"BMxyhi\0");
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.fields[0].type_name, "bytes");
+        assert_eq!(tree.fields[0].len, 2);
+        assert_eq!(tree.fields[0].value, Some(TemplateValue::Bytes(b"BM".to_vec())));
+        assert_eq!(tree.fields[1].value, Some(TemplateValue::Bytes(b"xy".to_vec())));
+        assert_eq!(tree.fields[2].type_name, "str");
+        assert_eq!(tree.fields[2].value, Some(TemplateValue::Str("hi".to_string())));
+        assert_eq!(tree.fields[2].len, 3);
+    }
+
+    #[test]
+    fn instances_value_and_pos_append_nodes() {
+        let ksy = "seq:\n  - id: off\n    type: u4\n  - id: n\n    type: u1\ninstances:\n  doubled:\n    value: n * 2\n  at_off:\n    pos: off\n    type: u1\n";
+        let tree = parse_ksy(ksy).unwrap().apply(&[6, 0, 0, 0, 3, 0xAA, 0x77]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.consumed, 5);
+        let inst = |name: &str| tree.fields.iter().find(|f| f.name == name).unwrap();
+        assert_eq!(inst("doubled").value, Some(TemplateValue::UInt(6)));
+        assert_eq!(inst("at_off").offset, 6);
+        assert_eq!(inst("at_off").value, Some(TemplateValue::UInt(0x77)));
+    }
+
+    #[test]
+    fn lazy_instance_bounds_a_sized_user_type() {
+        let ksy = "seq:\n  - id: rec\n    type: item\n  - id: table\n    type: blob\n    size: rec.doubled\ntypes:\n  item:\n    seq:\n      - id: n\n        type: u1\n    instances:\n      doubled:\n        value: n * 2\n  blob:\n    seq:\n      - id: data\n        type: bytes\n        size-eos: true\n";
+        let data = [2, 0xAA, 0xBB, 0xCC, 0xDD];
+        let tree = parse_ksy(ksy).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let table = &tree.fields[1];
+        assert_eq!(table.len, 4);
+        assert_eq!(
+            table.children[0].value,
+            Some(TemplateValue::Bytes(vec![0xAA, 0xBB, 0xCC, 0xDD]))
+        );
+        assert_eq!(tree.consumed, 5);
+    }
+
+    #[test]
+    fn bit_fields_honour_bit_endian() {
+        let be = "seq:\n  - id: a\n    type: b3\n  - id: b\n    type: b2\n  - id: c\n    type: b3\n  - id: next\n    type: u1\n";
+        let tree = parse_ksy(be).unwrap().apply(&[0b1011_1001, 0x42]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let val = |name: &str| tree.fields.iter().find(|f| f.name == name).unwrap().value.clone();
+        assert_eq!(val("a"), Some(TemplateValue::UInt(5)));
+        assert_eq!(val("b"), Some(TemplateValue::UInt(3)));
+        assert_eq!(val("c"), Some(TemplateValue::UInt(1)));
+        assert_eq!(val("next"), Some(TemplateValue::UInt(0x42)));
+        assert_eq!(tree.fields[2].len, 1);
+
+        let le = "meta:\n  bit-endian: le\nseq:\n  - id: a\n    type: b3\n  - id: b\n    type: b5\n";
+        let tree = parse_ksy(le).unwrap().apply(&[0xE5]);
+        let val = |name: &str| tree.fields.iter().find(|f| f.name == name).unwrap().value.clone();
+        assert_eq!(val("a"), Some(TemplateValue::UInt(5)));
+        assert_eq!(val("b"), Some(TemplateValue::UInt(28)));
+    }
+
+    #[test]
+    fn enum_refs_in_conditions_and_case_keys() {
+        let ksy = "meta:\n  endian: be\nenums:\n  kind:\n    1: one\n    2: two\nseq:\n  - id: k\n    type: u1\n    enum: kind\n  - id: body\n    type:\n      switch-on: k\n      cases:\n        'kind::one': one_t\n        'kind::two': two_t\n  - id: flag\n    type: u1\n    if: k == kind::two\ntypes:\n  one_t:\n    seq:\n      - id: v\n        type: u1\n  two_t:\n    seq:\n      - id: v\n        type: u2\n";
+        let one = parse_ksy(ksy).unwrap().apply(&[1, 0xAA, 0x99]);
+        assert!(one.errors.is_empty(), "{:?}", one.errors);
+        assert_eq!(one.fields[1].type_name, "one_t");
+        assert_eq!(one.fields.len(), 2);
+        assert_eq!(one.consumed, 2);
+
+        let two = parse_ksy(ksy).unwrap().apply(&[2, 0x12, 0x34, 0x07]);
+        assert!(two.errors.is_empty(), "{:?}", two.errors);
+        assert_eq!(two.fields[1].type_name, "two_t");
+        assert_eq!(two.fields[2].value, Some(TemplateValue::UInt(7)));
+    }
+
+    #[test]
+    fn list_literal_compares_byte_arrays() {
+        let ksy = "seq:\n  - id: magic\n    type: bytes\n    size: 3\ninstances:\n  is_tga:\n    value: magic == [0x54, 0x47, 0x41]\n";
+        let hit = parse_ksy(ksy).unwrap().apply(b"TGA");
+        assert!(hit.errors.is_empty(), "{:?}", hit.errors);
+        let inst = |tree: &crate::template::TemplateTree, name: &str| {
+            tree.fields.iter().find(|f| f.name == name).unwrap().value.clone()
+        };
+        assert_eq!(inst(&hit, "is_tga"), Some(TemplateValue::UInt(1)));
+        let miss = parse_ksy(ksy).unwrap().apply(b"TGB");
+        assert_eq!(inst(&miss, "is_tga"), Some(TemplateValue::UInt(0)));
+    }
+
+    #[test]
+    fn strz_with_size_stops_at_terminator() {
+        let ksy = "seq:\n  - id: s\n    type: strz\n    size: 6\n  - id: tail\n    type: u1\n";
+        let tree = parse_ksy(ksy).unwrap().apply(b"hi\0xxx\x7f");
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.fields[0].value, Some(TemplateValue::Str("hi".to_string())));
+        assert_eq!(tree.fields[0].len, 6);
+        assert_eq!(tree.fields[1].offset, 6);
+        assert_eq!(tree.fields[1].value, Some(TemplateValue::UInt(0x7F)));
+    }
+
+    #[test]
+    fn repeat_until_io_eof_and_unsupported_instance() {
+        let ksy = "seq:\n  - id: values\n    type: u1\n    repeat: until _io.eof\ninstances:\n  odd:\n    value: undefined_method()\n";
+        let tree = parse_ksy(ksy).unwrap().apply(&[1, 2, 3]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.fields[0].children.len(), 3);
+        assert_eq!(tree.consumed, 3);
+        let odd = tree.fields.iter().find(|f| f.name == "odd").unwrap();
+        assert!(odd.error.is_some(), "unsupported instance keeps an error node");
+    }
+
+    #[test]
+    fn typed_instance_waits_for_its_value_condition() {
+        let ksy = "seq:\n  - id: magic\n    type: bytes\n    size: 2\ninstances:\n  valid:\n    value: magic == [0x4F, 0x4B]\n  tail:\n    pos: 0\n    type: u1\n    if: valid\n";
+        let ok = parse_ksy(ksy).unwrap().apply(b"OK");
+        assert!(ok.errors.is_empty(), "{:?}", ok.errors);
+        let tail = ok.fields.iter().find(|f| f.name == "tail");
+        assert_eq!(tail.and_then(|t| t.value.clone()), Some(TemplateValue::UInt(u64::from(b'O'))));
+        let bad = parse_ksy(ksy).unwrap().apply(b"NO");
+        assert!(bad.fields.iter().all(|f| f.name != "tail"));
+        let valid = bad.fields.iter().find(|f| f.name == "valid").unwrap();
+        assert_eq!(valid.value, Some(TemplateValue::UInt(0)));
+    }
+
+    #[test]
+    fn repeat_eos_on_terminated_str_collects_elements() {
+        let ksy = "seq:\n  - id: words\n    type: strz\n    repeat: eos\n";
+        let tree = parse_ksy(ksy).unwrap().apply(b"a\0bb\0");
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let words = &tree.fields[0];
+        assert_eq!(words.children.len(), 2);
+        assert_eq!(words.children[0].value, Some(TemplateValue::Str("a".to_string())));
+        assert_eq!(words.children[1].value, Some(TemplateValue::Str("bb".to_string())));
+        assert_eq!(tree.consumed, 5);
+    }
+
+    #[test]
+    fn block_scalar_condition_expression() {
+        let ksy = "seq:\n  - id: a\n    type: u1\n  - id: b\n    type: u1\n    if: |\n      a == 1\n      or a == 2\n";
+        let two = parse_ksy(ksy).unwrap().apply(&[2, 0x55]);
+        assert!(two.errors.is_empty(), "{:?}", two.errors);
+        assert_eq!(two.fields.len(), 2);
+        assert_eq!(two.fields[1].value, Some(TemplateValue::UInt(0x55)));
+        let three = parse_ksy(ksy).unwrap().apply(&[3, 0x55]);
+        assert_eq!(three.fields.len(), 1);
     }
 }
