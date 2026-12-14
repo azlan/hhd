@@ -36,6 +36,9 @@ pub struct Tab {
     pub editor_focused: bool,
     /// Opened read-only (via --readonly): saves go through Save As.
     pub readonly: bool,
+    /// Binary template loaded for this document (Results > Template
+    /// pane); the tree is a snapshot flagged `stale` on edits.
+    pub template: Option<crate::template_pane::TemplateState>,
 }
 
 impl Tab {
@@ -60,6 +63,7 @@ impl Tab {
             title_override: None,
             editor_focused: true,
             readonly: false,
+            template: None,
         }
     }
 

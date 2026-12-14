@@ -26,6 +26,8 @@ mod hexview;
 mod settings;
 #[cfg(windows)]
 mod tab;
+#[cfg(windows)]
+mod template_pane;
 
 #[cfg(windows)]
 use actions::*;
@@ -109,8 +111,11 @@ pub const IDM_REFRESH: i32 = 20365;
 pub const IDM_END_COMPARE: i32 = 20366;
 pub const IDM_CHECKSUM_SHOW: i32 = 20367; // Analysis > Checksums... (Generate dialog)
 pub const IDM_STATS_PANE: i32 = 20368;
+pub const IDM_TEMPLATE_PANE: i32 = 20369;
 pub const IDM_STATS: i32 = 20400;
 pub const IDM_COMPARE: i32 = 20402;
+pub const IDM_TEMPLATE_LOAD: i32 = 20403;
+pub const IDM_TEMPLATE_CLOSE: i32 = 20404;
 pub const IDM_STUB_MEM: i32 = 20500;
 pub const IDM_STUB_DISK: i32 = 20501;
 pub const IDM_STUB_DISKIMG: i32 = 20502;
@@ -150,7 +155,11 @@ pub const IDC_RES_DOC: i32 = 4011;
 pub const IDC_RES_REFRESH: i32 = 4012;
 pub const IDC_RES_LIST: i32 = 4013;
 pub const IDC_RES_EXPECTED: i32 = 4014;
+pub const IDC_RES_TPL_OPEN: i32 = 4015;
+pub const IDC_RES_TPL_CLOSE: i32 = 4016;
 pub const IDC_RES_CLOSE: i32 = 4017;
+pub const IDC_RES_TEMPLATE_TREE: i32 = 4018;
+pub const IDC_RES_TPL_PATH: i32 = 4019;
 pub const IDC_INSP_FIRST: i32 = 4020;
 pub const IDC_INSP_PREV: i32 = 4021;
 pub const IDC_INSP_NEXT: i32 = 4022;
@@ -277,6 +286,11 @@ pub struct App {
     pub res_list: HWND,
     pub res_expected: HWND,
     pub res_expected_label: HWND,
+    /// Template pane: native TreeView + path line + Open/Close.
+    pub res_tree: HWND,
+    pub res_tpl_open: HWND,
+    pub res_tpl_close: HWND,
+    pub res_tpl_path: HWND,
     pub res_icons: HIMAGELIST,
     pub insp_nav: [HWND; 4],
     pub insp_endian_l: HWND,
@@ -472,6 +486,10 @@ impl App {
             res_list: 0 as HWND,
             res_expected: 0 as HWND,
             res_expected_label: 0 as HWND,
+            res_tree: 0 as HWND,
+            res_tpl_open: 0 as HWND,
+            res_tpl_close: 0 as HWND,
+            res_tpl_path: 0 as HWND,
             res_icons: 0 as HIMAGELIST,
             insp_nav: [0 as HWND; 4],
             insp_endian_l: 0 as HWND,
@@ -914,6 +932,16 @@ impl App {
     }
 
     pub fn after_edit(&mut self) {
+        // Template trees are snapshots: mark them stale (no auto
+        // re-apply), the pane's path line tells the user to reload.
+        if let Some(tab) = self.active_tab_mut() {
+            if let Some(state) = &mut tab.template {
+                state.stale = true;
+            }
+        }
+        if self.show_results && self.results_tab == 3 {
+            self.refresh_template_path_label();
+        }
         self.reset_blink();
         self.invalidate_toolbar();
         // inspector edit buffers reset implicitly (rows recomputed)
@@ -1457,8 +1485,13 @@ pub fn make_check_icons(sz: i32) -> HIMAGELIST {
 
 #[cfg(windows)]
 impl App {
-    pub fn refresh_results_list(&self) {
+    pub fn refresh_results_list(&mut self) {
         if self.res_list.is_null() {
+            return;
+        }
+        if self.results_tab == 3 {
+            // Template pane: the TreeView is the whole content.
+            self.refresh_template_tree();
             return;
         }
         let s = |v: i32| self.s(v);
@@ -1748,6 +1781,7 @@ impl App {
                 let row_y = ry + rt_h + s(3);
                 let is_check = self.results_tab == 0;
                 let is_stats = self.results_tab == 2;
+                let is_template = self.results_tab == 3;
                 let vis = |hwnd: HWND, on: bool| {
                     if !hwnd.is_null() {
                         ShowWindow(hwnd, if on { SW_SHOW } else { SW_HIDE });
@@ -1772,7 +1806,26 @@ impl App {
                 let list_y = row_y + s(28);
                 let exp_h = if exp_visible { s(24) } else { 0 };
                 mv(self.res_list, 0, list_y, w, (ry + results_h_px - list_y - exp_h).max(0));
-                vis(self.res_list, !is_stats);
+                vis(self.res_list, !is_stats && !is_template);
+                // Template tab: path line + Open/Close row, tree below.
+                vis(self.res_tpl_path, is_template);
+                vis(self.res_tpl_open, is_template);
+                vis(self.res_tpl_close, is_template);
+                vis(self.res_tree, is_template);
+                if is_template {
+                    let close_x = w - s(84);
+                    let open_x = close_x - s(80);
+                    if !self.res_tpl_path.is_null() {
+                        MoveWindow(self.res_tpl_path, s(8), row_y + s(4), (open_x - s(16)).max(s(80)), s(18), 1);
+                    }
+                    if !self.res_tpl_open.is_null() {
+                        MoveWindow(self.res_tpl_open, open_x, row_y, s(76), s(24), 1);
+                    }
+                    if !self.res_tpl_close.is_null() {
+                        MoveWindow(self.res_tpl_close, close_x, row_y, s(76), s(24), 1);
+                    }
+                    mv(self.res_tree, 0, list_y, w, (ry + results_h_px - list_y).max(0));
+                }
                 self.res_stats_rect = (s(8), list_y + s(22), (w - s(16)).max(0), (ry + results_h_px - list_y - s(30)).max(0));
                 if exp_visible {
                     let ey = ry + results_h_px - s(24) + s(2);
@@ -1785,7 +1838,7 @@ impl App {
                     }
                 }
             } else {
-                for hnd in [self.res_tab_hwnd, self.res_doc, self.res_refresh, self.res_list, self.res_expected, self.res_expected_label] {
+                for hnd in [self.res_tab_hwnd, self.res_doc, self.res_refresh, self.res_list, self.res_expected, self.res_expected_label, self.res_tree, self.res_tpl_open, self.res_tpl_close, self.res_tpl_path] {
                     if !hnd.is_null() {
                         ShowWindow(hnd, SW_HIDE);
                     }
@@ -2010,7 +2063,7 @@ fn build_children(app: &mut App, parent: HWND) {
         app.insp_hexbasis = create_child(app.insp_hwnd, "BUTTON", "Hexadecimal basis (for integral numbers)", 3 | WS_TABSTOP, s(8), s(258), s(260), s(20), IDC_HEXBASIS, 0, uif);
         // results pane controls
         app.res_tab_hwnd = create_child(parent, "SysTabControl32", "", WS_TABSTOP, 0, s(400), s(600), s(22), IDC_RES_TABS, 0, uif);
-        for (i, lab) in ["Checksum", "Search (0 hits)", "Statistics"].iter().enumerate() {
+        for (i, lab) in ["Checksum", "Search (0 hits)", "Statistics", "Template"].iter().enumerate() {
             let buf = wide(lab);
             let mut tc = TCITEMW { mask: TCIF_TEXT, dwState: 0, dwStateMask: 0, pszText: buf.as_ptr() as *mut u16, cchTextMax: 0, iImage: -1, lParam: 0 };
             SendMessageW(app.res_tab_hwnd, TCM_INSERTITEMW, i, &mut tc as *mut _ as isize);
@@ -2032,6 +2085,24 @@ fn build_children(app: &mut App, parent: HWND) {
         let _exp_label = create_child(parent, "STATIC", "Expected result:", 0, s(8), s(585), s(140), s(18), -1, 0, uif);
         app.store_expected_label(_exp_label);
         app.res_expected = create_child(parent, "EDIT", "", WS_TABSTOP | 0x0800, s(150), s(583), s(200), s(20), IDC_RES_EXPECTED, WS_EX_CLIENTEDGE, uif); // ES_READONLY (ES_LEFT = 0)
+        // Template tab: path line, Open/Close buttons and a native
+        // TreeView filling the rest of the pane (shown by layout_all).
+        app.res_tpl_path = create_child(parent, "STATIC", "", 0, s(8), s(430), s(400), s(18), IDC_RES_TPL_PATH, 0, uif);
+        app.res_tpl_open = create_child(parent, "BUTTON", "Open...", 0 | WS_TABSTOP, s(500), s(430), s(76), s(24), IDC_RES_TPL_OPEN, 0, uif);
+        app.res_tpl_close = create_child(parent, "BUTTON", "Close", 0 | WS_TABSTOP, s(580), s(430), s(76), s(24), IDC_RES_TPL_CLOSE, 0, uif);
+        app.res_tree = create_child(
+            parent,
+            "SysTreeView32",
+            "",
+            WS_TABSTOP | 0x0001 | 0x0002 | 0x0004 | 0x0020 | WS_HSCROLL | WS_VSCROLL, // TVS_HASBUTTONS|HASLINES|LINESATROOT|SHOWSELALWAYS
+            0,
+            s(460),
+            s(600),
+            s(120),
+            IDC_RES_TEMPLATE_TREE,
+            WS_EX_CLIENTEDGE,
+            uif,
+        );
         // status bar
         app.status_hwnd = CreateWindowExW(
             0,
@@ -2221,6 +2292,7 @@ fn build_menu() -> HMENU {
         mi(view, "&Checksums\tCtrl+Alt+C", IDM_CHECKSUM_PANE);
         mi(view, "&Search results\tCtrl+Alt+S", IDM_SEARCH_PANE);
         mi(view, "Statistics pane", IDM_STATS_PANE);
+        mi(view, "&Template pane", IDM_TEMPLATE_PANE);
         mi_sep(view);
         mi(view, "&Next tool window\tAlt+F7", IDM_NEXT_TOOL);
         mi(view, "&Prev tool window\tShift+Alt+F7", IDM_PREV_TOOL);
@@ -2230,6 +2302,10 @@ fn build_menu() -> HMENU {
         let analysis = mi_sub(bar, "&Analysis");
         mi(analysis, "&Statistics", IDM_STATS);
         mi(analysis, "&Checksums...", IDM_CHECKSUM_SHOW);
+        mi_sep(analysis);
+        mi(analysis, "Load &template...", IDM_TEMPLATE_LOAD);
+        mi(analysis, "Close template", IDM_TEMPLATE_CLOSE);
+        mi_sep(analysis);
         let dc = mi_sub(analysis, "&Data comparison");
         mi(dc, "Compare two files...", IDM_COMPARE);
         mi(dc, "End data comparison", IDM_END_COMPARE);
@@ -3402,6 +3478,8 @@ impl App {
                 self.show_results = false;
                 self.layout_all(main);
             }
+            IDC_RES_TPL_OPEN => self.load_template_dialog(main),
+            IDC_RES_TPL_CLOSE => self.close_template(main),
             _ => {}
         }
     }
@@ -3422,7 +3500,15 @@ impl App {
                     self.update_status();
                     self.update_hex_scrollbar();
                     self.invalidate_all();
+                    // The Template pane follows the active document.
+                    if self.show_results && self.results_tab == 3 {
+                        self.refresh_results_list();
+                    }
                 }
+                return;
+            }
+            if hdr.idFrom == IDC_RES_TEMPLATE_TREE as usize && hdr.code == TVN_SELCHANGEDW {
+                self.template_row_selected();
                 return;
             }
             if hdr.idFrom == IDC_RES_TABS as usize && hdr.code == TCN_SELCHANGE {
@@ -3553,6 +3639,7 @@ impl App {
                     check(menu, IDM_CHECKSUM_PANE, self.show_results && self.results_tab == 0);
                     check(menu, IDM_SEARCH_PANE, self.show_results && self.results_tab == 1);
                     check(menu, IDM_STATS_PANE, self.show_results && self.results_tab == 2);
+                    check(menu, IDM_TEMPLATE_PANE, self.show_results && self.results_tab == 3);
                     // submenus by index: Adapt0 Bpr1 sep2 Enc3 Base4 Vis5 Group6 sep7 Insp8 Check9 Search10 sep11 Next12 Prev13 sep14 Refresh15
                     let enc = GetSubMenu(menu, 3); if !enc.is_null() {
                         for (i, cs) in hhd_core::encoding::TextCharset::ALL.iter().enumerate() {
@@ -3576,8 +3663,10 @@ impl App {
                     }
                 }
                 4 => {
-                    // Analysis: End compare enable
+                    // Analysis: End compare enable, template close
+                    // only when the active tab has one loaded.
                     enable(menu, IDM_END_COMPARE, self.compare.is_some());
+                    enable(menu, IDM_TEMPLATE_CLOSE, self.active_tab().map(|t| t.template.is_some()).unwrap_or(false));
                 }
                 6 if GetSubMenu(self.menu_bar, 6) == menu => {
                     // Window (bar index 6 of File/Edit/Search/View/
@@ -3829,10 +3918,15 @@ impl App {
                 // Analysis > Checksums... opens the Generate dialog.
                 self.generate_checksums(main);
             }
-            IDM_CHECKSUM_PANE | IDM_SEARCH_PANE | IDM_STATS_PANE => {
+            IDM_CHECKSUM_PANE | IDM_SEARCH_PANE | IDM_STATS_PANE | IDM_TEMPLATE_PANE => {
                 // View-menu entries toggle (clicking the already-visible
                 // pane hides it).
-                let tab = match id { IDM_SEARCH_PANE => 1, IDM_STATS_PANE => 2, _ => 0 };
+                let tab = match id {
+                    IDM_SEARCH_PANE => 1,
+                    IDM_STATS_PANE => 2,
+                    IDM_TEMPLATE_PANE => 3,
+                    _ => 0,
+                };
                 if self.show_results && self.results_tab == tab {
                     self.show_results = false;
                     self.layout_all(main);
@@ -3873,6 +3967,8 @@ impl App {
                 self.update_status();
                 self.invalidate_hex();
             }
+            IDM_TEMPLATE_LOAD => self.load_template_dialog(main),
+            IDM_TEMPLATE_CLOSE => self.close_template(main),
             IDM_STATS => {
                 self.spawn_stats(main);
                 self.status_message = "Calculating statistics...".into();
@@ -3938,7 +4034,7 @@ impl App {
                 order.push(self.insp_hwnd);
             }
             if self.show_results {
-                order.push(self.res_list);
+                order.push(if self.results_tab == 3 { self.res_tree } else { self.res_list });
             }
             let idx = order.iter().position(|&h| h == cur).unwrap_or(0);
             let next = if forward {
@@ -4366,7 +4462,7 @@ fn main() {
         SetProcessDpiAwarenessContext((-4isize) as *mut c_void);
         let icc = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_COOL_CLASSES,
+            dwICC: ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_COOL_CLASSES | ICC_TREEVIEW_CLASSES,
         };
         InitCommonControlsEx(&icc);
         register_class("HHDMain", Some(main_wndproc), true);
