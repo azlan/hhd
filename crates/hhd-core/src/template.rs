@@ -3,7 +3,7 @@
 //! Parsing and decoding live entirely in the backend; frontends only render the
 //! resulting field tree if they choose to.
 
-use crate::expr::{is_truthy, Env, Expr, StructVal, Value as ExprValue};
+use crate::expr::{is_truthy, parse_expr, Env, Expr, StructVal, Value as ExprValue};
 use crate::inspector::Endian;
 use std::collections::HashMap;
 use std::fmt;
@@ -139,6 +139,12 @@ pub(crate) struct SwitchArm {
     pub(crate) params: Vec<Expr>,
     /// Primitive switch targets (true: u2) decode directly, no user type.
     pub(crate) prim: Option<(Prim, Endian)>,
+    /// `str`/`strz` switch targets: (encoding, terminator if strz).
+    pub(crate) str_target: Option<(StrEnc, Option<u8>)>,
+    /// `bytes` switch target (sized by the field's `size:`, else to limit).
+    pub(crate) bytes_target: bool,
+    /// `bN` switch targets: (bit count, bit endianness).
+    pub(crate) bits_target: Option<(usize, Endian)>,
 }
 
 /// One positional parameter of a user type (KS params: id/type). The size
@@ -192,9 +198,13 @@ pub(crate) struct FieldSpec {
     pub(crate) condition: Option<Expr>,
     /// `.ksy` `size:` on a user type: bound its substream to this many bytes.
     pub(crate) size: Option<Count>,
-    /// `.ksy` instance `pos:`: decode at this absolute stream position
-    /// instead of at the cursor (the cursor does not advance).
+    /// `.ksy` instance `pos:`: position relative to the instance's stream
+    /// (`io:` if given, else the current substream `_io`); the enclosing
+    /// scope's cursor does not advance.
     pub(crate) pos: Option<Expr>,
+    /// `.ksy` instance `io:`: stream handle source (`chunk.data._io`,
+    /// `_root._io`, ...), resolved against the decoded tree at eval time.
+    pub(crate) io: Option<String>,
     /// .ksy type arguments: type: foo(bar, baz), evaluated in the caller
     /// scope and bound to the callee params: names inside the type.
     pub(crate) type_params: Vec<Expr>,
@@ -268,6 +278,16 @@ impl Template {
     /// User-type definitions, for merging imported .ksy templates.
     pub(crate) fn type_defs(&self) -> HashMap<String, TypeDef> {
         self.types.clone()
+    }
+
+    /// This document's root seq+instances as a user type, for `meta.imports`
+    /// (importing `dos_datetime` makes `dos_datetime` itself usable as a type).
+    pub(crate) fn root_def(&self) -> TypeDef {
+        TypeDef {
+            fields: self.fields.clone(),
+            instances: self.instances.clone(),
+            params: Vec::new(),
+        }
     }
 
     pub(crate) fn from_parts(
@@ -498,6 +518,7 @@ fn parse_field(
         condition: None,
         size: None,
         pos: None,
+        io: None,
         type_params: Vec::new(),
         contents: None,
         enum_labels: None,
@@ -771,8 +792,10 @@ fn resolve_count(count: &Count, env: &Env) -> Result<u64, String> {
                 "array count is too large".to_string()
             }
         }),
-        ExprValue::Bool(_) | ExprValue::Str(_) | ExprValue::Bytes(_) | ExprValue::List(_)
-        | ExprValue::Struct(_) => Err("array count must be an integer".to_string()),
+        ExprValue::Bool(_) | ExprValue::Float(_) | ExprValue::Str(_) | ExprValue::Bytes(_)
+        | ExprValue::List(_) | ExprValue::Struct(_) => {
+            Err("array count must be an integer".to_string())
+        }
     }
 }
 
@@ -979,13 +1002,13 @@ fn apply_valid(spec: &FieldSpec, decoded: &mut FieldNode) {
     }
 }
 
-/// Convert a decoded value for expression evaluation. Floats compare as
-/// their truncated integer; bytes stay bytes (comparable with list literals).
+/// Convert a decoded value for expression evaluation. Floats stay floats;
+/// bytes stay bytes (comparable with list literals).
 fn expr_of(value: &TemplateValue) -> ExprValue {
     match value {
         TemplateValue::UInt(v) => ExprValue::Int(*v as i128),
         TemplateValue::Int(v) => ExprValue::Int(i128::from(*v)),
-        TemplateValue::Float(v) => ExprValue::Int(*v as i128),
+        TemplateValue::Float(v) => ExprValue::Float(*v),
         TemplateValue::Str(s) => ExprValue::Str(s.clone()),
         TemplateValue::Bytes(bytes) => ExprValue::Bytes(bytes.clone()),
     }
@@ -996,17 +1019,21 @@ fn expr_of(value: &TemplateValue) -> ExprValue {
 fn struct_of_node(decoded: &FieldNode) -> ExprValue {
     let mut fields = HashMap::new();
     let mut sizes = HashMap::new();
+    let mut offsets = HashMap::new();
     for child in &decoded.children {
         let value = match &child.value {
             Some(value) => expr_of(value),
             None => struct_of_node(child),
         };
         sizes.insert(child.name.clone(), child.len);
+        offsets.insert(child.name.clone(), child.offset);
         fields.insert(child.name.clone(), value);
     }
     ExprValue::Struct(StructVal {
         fields,
         sizes,
+        offsets,
+        offset: Some(decoded.offset),
         len: Some(decoded.len),
     })
 }
@@ -1019,6 +1046,7 @@ fn expr_to_template(value: &ExprValue) -> Option<TemplateValue> {
         } else {
             TemplateValue::Int(*v as i64)
         }),
+        ExprValue::Float(v) => Some(TemplateValue::Float(*v)),
         ExprValue::Bool(v) => Some(TemplateValue::UInt(u64::from(*v))),
         ExprValue::Str(s) => Some(TemplateValue::Str(s.clone())),
         ExprValue::Bytes(bytes) => Some(TemplateValue::Bytes(bytes.clone())),
@@ -1040,11 +1068,23 @@ fn expr_to_template(value: &ExprValue) -> Option<TemplateValue> {
 /// expose individual element nodes only, so only single values are bound.
 fn bind_field(env: &mut Env, spec: &FieldSpec, decoded: &FieldNode) {
     env.set_size(&spec.name, decoded.len);
+    env.set_offset(&spec.name, decoded.offset);
     let repeated = spec.count.is_some()
         || spec.repeat_count.is_some()
         || spec.repeat_eos
         || spec.repeat_until.is_some();
     if repeated {
+        // Bind as a list so instances can index elements
+        // (`section_headers[idx].ofs_body`); scalars give their values,
+        // user types give per-element structs.
+        let mut items = Vec::with_capacity(decoded.children.len());
+        for child in &decoded.children {
+            match &child.value {
+                Some(value) => items.push(expr_of(value)),
+                None => items.push(struct_of_node(child)),
+            }
+        }
+        env.set(&spec.name, ExprValue::List(items));
         return;
     }
     let value = match &decoded.value {
@@ -1105,7 +1145,7 @@ fn eval_ready_instances(
     limit: u64,
     env: &mut Env,
     types: &HashMap<String, TypeDef>,
-    stack: &mut Vec<String>,
+    stack: &mut Vec<(String, u64)>,
 ) {
     let mut progress = true;
     while progress {
@@ -1171,7 +1211,7 @@ fn eval_instances(
     limit: u64,
     env: &mut Env,
     types: &HashMap<String, TypeDef>,
-    stack: &mut Vec<String>,
+    stack: &mut Vec<(String, u64)>,
     out: &mut Vec<FieldNode>,
 ) {
     for spec in instances {
@@ -1207,13 +1247,47 @@ fn eval_instances(
     }
 }
 
+/// Resolve an instance `io:` handle (`chunk.data_slot._io`, `_root._io`,
+/// `_io`) to its absolute base offset and size in the document.
+///
+/// The prefix before `._io` is evaluated in the current scope; a struct
+/// value carries the offset/length of the field it was decoded from.
+/// `_parent._io` approximates the parent as the current substream (parent
+/// scopes share the enclosing stream in this engine).
+fn resolve_io_handle(src: &str, env: &Env) -> Result<(u64, Option<u64>), String> {
+    let s = src.trim();
+    if s == "_io" {
+        return Ok((env.io_base(), Some(env.size())));
+    }
+    let Some(prefix) = s.strip_suffix("._io") else {
+        return Err(format!("unsupported io handle '{s}'"));
+    };
+    let prefix = prefix.trim();
+    if prefix == "_root" {
+        return Ok((0, Some(env.root_size())));
+    }
+    if prefix == "_parent" || prefix == "this" {
+        return Ok((env.io_base(), Some(env.size())));
+    }
+    let expr = parse_expr(prefix)?;
+    match env.eval(&expr)? {
+        ExprValue::Struct(st) => {
+            let base = st
+                .offset
+                .ok_or_else(|| format!("io handle '{s}' has no known offset"))?;
+            Ok((base, st.len))
+        }
+        _ => Err(format!("io handle '{s}' does not denote a substream")),
+    }
+}
+
 fn eval_instance(
     spec: &FieldSpec,
     data: &[u8],
     limit: u64,
     env: &mut Env,
     types: &HashMap<String, TypeDef>,
-    stack: &mut Vec<String>,
+    stack: &mut Vec<(String, u64)>,
 ) -> Result<Option<FieldNode>, String> {
     if let Kind::Value(expr) = &spec.kind {
         let value = env.eval(expr)?;
@@ -1222,7 +1296,13 @@ fn eval_instance(
         env.set(&spec.name, value);
         return Ok(Some(decoded));
     }
-    let offset = match &spec.pos {
+    // `pos:` is relative to the instance's stream: the `io:` handle when
+    // given, otherwise the current (sub)stream `_io` (Kaitai semantics).
+    let (io_base, io_size) = match &spec.io {
+        Some(src) => resolve_io_handle(src, env)?,
+        None => (env.io_base(), None),
+    };
+    let pos_value = match &spec.pos {
         Some(expr) => match env.eval(expr)? {
             ExprValue::Int(v) if v >= 0 => v as u64,
             ExprValue::Int(_) => return Err("instance pos is negative".to_string()),
@@ -1230,9 +1310,30 @@ fn eval_instance(
         },
         None => 0,
     };
+    let offset = if spec.pos.is_some() || spec.io.is_some() {
+        io_base.saturating_add(pos_value)
+    } else {
+        0
+    };
+    let effective_limit = match (spec.io.is_some(), io_size) {
+        (true, Some(sz)) => io_base
+            .saturating_add(sz)
+            .min(data.len() as u64),
+        _ => limit,
+    };
+    let pushed = spec.io.is_some();
+    if pushed {
+        env.push_io(
+            io_size.unwrap_or_else(|| effective_limit.saturating_sub(io_base)),
+            io_base,
+        );
+    }
     env.set_pos(offset);
-    let (decoded, _) =
-        eval_field(spec, offset, data, limit, env, types, stack).map_err(|(_, msg)| msg)?;
+    let result = eval_field(spec, offset, data, effective_limit, env, types, stack);
+    if pushed {
+        env.pop_io();
+    }
+    let (decoded, _) = result.map_err(|(_, msg)| msg)?;
     Ok(Some(decoded))
 }
 
@@ -1247,7 +1348,7 @@ fn eval_scope(
     limit: u64,
     env: &mut Env,
     types: &HashMap<String, TypeDef>,
-    stack: &mut Vec<String>,
+    stack: &mut Vec<(String, u64)>,
 ) -> (Vec<FieldNode>, u64, Option<(String, String)>) {
     let mut out = Vec::new();
     let mut cursor = start;
@@ -1259,6 +1360,7 @@ fn eval_scope(
     // Bits consumed inside the byte at `cursor` by a run of bN fields.
     let mut bit = 0u64;
     for spec in fields {
+        env.set_pos(cursor);
         eval_ready_instances(
             &mut pending,
             &mut instance_nodes,
@@ -1404,7 +1506,7 @@ fn eval_field(
     limit: u64,
     env: &mut Env,
     types: &HashMap<String, TypeDef>,
-    stack: &mut Vec<String>,
+    stack: &mut Vec<(String, u64)>,
 ) -> Result<(FieldNode, u64), (FieldNode, String)> {
     if spec.repeat_until.is_some() {
         return eval_repeat_until(spec, offset, data, limit, env, types, stack);
@@ -1585,36 +1687,128 @@ fn eval_field(
             };
             if let Some((prim, pend)) = arm.prim {
                 let size = prim.size() as u64;
-                if offset.saturating_add(size) > total {
+                let bound_n = match spec_bound_size(spec, env) {
+                    Ok(n) => n,
+                    Err(message) => return fail(node(spec, offset, 0, None, Vec::new()), message),
+                };
+                let span = bound_n.map_or(size, |n| n.max(size));
+                if offset.saturating_add(span) > total {
                     return fail(
                         node(spec, offset, 0, None, Vec::new()),
-                        oob_msg(size, offset, total),
+                        oob_msg(span, offset, total),
                     );
                 }
                 let at = offset as usize;
                 let raw = &data[at..at + size as usize];
                 let value = decode(&Kind::Prim(prim, pend), &arm.type_name, raw);
-                let mut decoded = node(spec, offset, size, Some(value), Vec::new());
+                let mut decoded = node(spec, offset, span, Some(value), Vec::new());
                 decoded.type_name = arm.type_name.clone();
-                return Ok((decoded, offset + size));
+                return Ok((decoded, offset + span));
+            }
+            if let Some((nbits, bendian)) = arm.bits_target {
+                let need = ((nbits as u64) + 7) / 8;
+                let bound_n = match spec_bound_size(spec, env) {
+                    Ok(n) => n,
+                    Err(message) => return fail(node(spec, offset, 0, None, Vec::new()), message),
+                };
+                let span = bound_n.map_or(need, |n| n.max(need));
+                if offset.saturating_add(span) > total || nbits == 0 {
+                    return fail(
+                        node(spec, offset, 0, None, Vec::new()),
+                        oob_msg(span, offset, total),
+                    );
+                }
+                let value = read_bits(data, offset as usize, 0, nbits, bendian);
+                let mut decoded =
+                    node(spec, offset, span, Some(TemplateValue::UInt(value)), Vec::new());
+                decoded.type_name = arm.type_name.clone();
+                return Ok((decoded, offset + span));
+            }
+            if arm.bytes_target || arm.str_target.is_some() {
+                let bound_n = match spec_bound_size(spec, env) {
+                    Ok(n) => n,
+                    Err(message) => return fail(node(spec, offset, 0, None, Vec::new()), message),
+                };
+                if let Some(n) = bound_n {
+                    if offset.saturating_add(n) > total {
+                        return fail(
+                            node(spec, offset, 0, None, Vec::new()),
+                            oob_msg(n, offset, total),
+                        );
+                    }
+                }
+                let sub_limit = bound_n.map_or(limit, |n| offset.saturating_add(n).min(limit));
+                let (consumed, value_len) = if spec.size.is_none()
+                    && arm.str_target.as_ref().is_some_and(|(_, t)| t.is_none())
+                    && !arm.bytes_target
+                {
+                    // Bare `str` target: everything to the (sub)stream end.
+                    let avail = sub_limit.min(total).saturating_sub(offset);
+                    (avail, avail as usize)
+                } else if spec.size.is_none() && arm.bytes_target {
+                    let avail = sub_limit.min(total).saturating_sub(offset);
+                    (avail, avail as usize)
+                } else {
+                    let term = arm.str_target.as_ref().and_then(|(_, t)| *t);
+                    match byte_span(&spec.size, term, false, offset, data, sub_limit, env) {
+                        Ok(span) => span,
+                        Err(e) => return fail(node(spec, offset, 0, None, Vec::new()), e),
+                    }
+                };
+                let span = bound_n.map_or(consumed, |n| n.max(consumed));
+                if offset.saturating_add(span) > total {
+                    return fail(
+                        node(spec, offset, 0, None, Vec::new()),
+                        oob_msg(span, offset, total),
+                    );
+                }
+                let at = offset as usize;
+                let raw = &data[at..at + value_len];
+                let value = if arm.bytes_target {
+                    TemplateValue::Bytes(raw.to_vec())
+                } else {
+                    let enc = arm.str_target.as_ref().map(|(e, _)| e.clone()).unwrap_or(StrEnc::Utf8);
+                    TemplateValue::Str(decode_str(raw, &enc))
+                };
+                let mut decoded = node(spec, offset, span, Some(value), Vec::new());
+                decoded.type_name = arm.type_name.clone();
+                return Ok((decoded, offset + span));
             }
             let chosen = arm.type_name.clone();
             let call_args = match eval_type_params(&arm.params, env) {
                 Ok(args) => args,
                 Err(message) => return fail(node(spec, offset, 0, None, Vec::new()), message),
             };
-            let (sub_limit, io_size) = match user_type_bound(spec, offset, limit, env) {
-                Ok(bound) => bound,
+            // Repeated fields bound each element; single fields bound the
+            // whole substream (and consume it fully, Kaitai-style).
+            let size_n = match spec_bound_size(spec, env) {
+                Ok(n) => n,
                 Err(message) => return fail(node(spec, offset, 0, None, Vec::new()), message),
+            };
+            let repeated = spec.count.is_some() || spec.repeat_eos;
+            let (sub_limit, io_size) = if repeated {
+                (limit, None)
+            } else {
+                match size_n {
+                    Some(n) => (offset.saturating_add(n).min(limit), Some(n)),
+                    None => (limit, None),
+                }
             };
             if let Some(io_size) = io_size {
                 env.push_io(io_size, offset);
             }
             let mut result = eval_user_type(
                 spec, &chosen, &chosen, offset, data, sub_limit, env, types, stack, &call_args,
+                size_n,
             );
             if io_size.is_some() {
                 env.pop_io();
+            }
+            if !repeated {
+                if let (Some(n), Ok((bounded_node, next))) = (size_n, &mut result) {
+                    bounded_node.len = n;
+                    *next = offset + n;
+                }
             }
             let display = if spec.count.is_some() || spec.repeat_eos {
                 spec.type_name.clone()
@@ -1636,14 +1830,23 @@ fn eval_field(
                 Ok(args) => args,
                 Err(message) => return fail(node(spec, offset, 0, None, Vec::new()), message),
             };
-            let (sub_limit, io_size) = match user_type_bound(spec, offset, limit, env) {
-                Ok(bound) => bound,
+            let size_n = match spec_bound_size(spec, env) {
+                Ok(n) => n,
                 Err(message) => return fail(node(spec, offset, 0, None, Vec::new()), message),
+            };
+            let repeated = spec.count.is_some() || spec.repeat_eos;
+            let (sub_limit, io_size) = if repeated {
+                (limit, None)
+            } else {
+                match size_n {
+                    Some(n) => (offset.saturating_add(n).min(limit), Some(n)),
+                    None => (limit, None),
+                }
             };
             if let Some(io_size) = io_size {
                 env.push_io(io_size, offset);
             }
-            let result = eval_user_type(
+            let mut result = eval_user_type(
                 spec,
                 name,
                 &element_type,
@@ -1654,31 +1857,30 @@ fn eval_field(
                 types,
                 stack,
                 &call_args,
+                size_n,
             );
             if io_size.is_some() {
                 env.pop_io();
+            }
+            if !repeated {
+                if let (Some(n), Ok((bounded_node, next))) = (size_n, &mut result) {
+                    bounded_node.len = n;
+                    *next = offset + n;
+                }
             }
             result
         }
     }
 }
 
-/// Resolve `size:` on a user type into an evaluation limit and the `_io.size`
-/// seen inside the bounded substream.
-fn user_type_bound(
-    spec: &FieldSpec,
-    offset: u64,
-    limit: u64,
-    env: &Env,
-) -> Result<(u64, Option<u64>), String> {
+/// The `size:` bound of a user/switch field, when declared.
+fn spec_bound_size(spec: &FieldSpec, env: &Env) -> Result<Option<u64>, String> {
     match &spec.size {
-        Some(count) => {
-            let n = resolve_count(count, env)?;
-            Ok((offset.saturating_add(n).min(limit), Some(n)))
-        }
-        None => Ok((limit, None)),
+        Some(count) => resolve_count(count, env).map(Some),
+        None => Ok(None),
     }
 }
+
 
 /// Decode one scalar element at a time until the `repeat: until` expression
 /// is true (inclusive) or the data runs out, exactly like `repeat: eos`
@@ -1692,7 +1894,7 @@ fn eval_repeat_until(
     limit: u64,
     env: &mut Env,
     types: &HashMap<String, TypeDef>,
-    stack: &mut Vec<String>,
+    stack: &mut Vec<(String, u64)>,
 ) -> Result<(FieldNode, u64), (FieldNode, String)> {
     let until = spec
         .repeat_until
@@ -1773,7 +1975,7 @@ fn eval_repeat_span(
     limit: u64,
     env: &mut Env,
     types: &HashMap<String, TypeDef>,
-    stack: &mut Vec<String>,
+    stack: &mut Vec<(String, u64)>,
 ) -> Result<(FieldNode, u64), (FieldNode, String)> {
     let count = spec
         .repeat_count
@@ -1823,7 +2025,7 @@ fn eval_repeat_eos_span(
     limit: u64,
     env: &mut Env,
     types: &HashMap<String, TypeDef>,
-    stack: &mut Vec<String>,
+    stack: &mut Vec<(String, u64)>,
 ) -> Result<(FieldNode, u64), (FieldNode, String)> {
     let total = limit.min(data.len() as u64);
     let mut single = spec.clone();
@@ -1871,6 +2073,7 @@ fn choose_switch_case<'a>(value: &ExprValue, arms: &'a [SwitchArm]) -> Option<&'
             Some(CaseKey::Int(k)) => {
                 let matched = match value {
                     ExprValue::Int(v) => v == k,
+                    ExprValue::Float(v) => *v == *k as f64,
                     ExprValue::Bool(b) => i128::from(*b) == *k,
                     _ => false,
                 };
@@ -1918,12 +2121,16 @@ fn eval_user_type(
     limit: u64,
     env: &mut Env,
     types: &HashMap<String, TypeDef>,
-    stack: &mut Vec<String>,
+    stack: &mut Vec<(String, u64)>,
     call_args: &[ExprValue],
+    bound_size: Option<u64>,
 ) -> Result<(FieldNode, u64), (FieldNode, String)> {
     let total = limit.min(data.len() as u64);
     let fail = |partial: FieldNode, msg: String| Err((partial, msg));
-    if stack.iter().any(|n| n == name) || stack.len() >= 32 {
+    // Re-entering a type at a *different* offset is legitimate (pos-jump
+    // instances like ZIP's local_header or ELF next-entry chains); the
+    // same type at the same offset would loop forever.
+    if stack.iter().any(|(n, o)| n == name && *o == offset) || stack.len() >= 32 {
         return fail(
             node(spec, offset, 0, None, Vec::new()),
             format!("recursive type '{name}' is not supported"),
@@ -1961,30 +2168,43 @@ fn eval_user_type(
             None => None,
         }
     };
-    stack.push(name.to_string());
+    // Stack entries are per element (see branches) so a pos-jump back
+    // to an earlier element's offset is not mistaken for recursion.
     if spec.repeat_eos {
         let mut cursor = offset;
         let mut i = 0usize;
         while cursor < total {
+            // A declared `size:` bounds each element's substream.
+            let elem_limit = bound_size
+                .map_or(total, |n| cursor.saturating_add(n).min(total));
+            if let Some(n) = bound_size {
+                env.push_io(n, cursor);
+            }
             env.push();
             env.set("_index", ExprValue::Int(i as i128));
             bind_type_params(env, &body.params, call_args);
             env.set_pos(cursor);
+            stack.push((name.to_string(), cursor));
             let (children, used, failure) = eval_scope(
                 &body.fields,
                 &body.instances,
                 data,
                 cursor,
-                total,
+                elem_limit,
                 env,
                 types,
                 stack,
             );
+            stack.pop();
             env.pop();
-            if used == 0 && failure.is_none() {
+            if bound_size.is_some() {
+                env.pop_io();
+            }
+            if used == 0 && failure.is_none() && bound_size.is_none() {
                 break;
             }
-            let mut child = node(spec, cursor, used, None, children);
+            let advance = bound_size.map_or(used, |n| n.max(used));
+            let mut child = node(spec, cursor, advance, None, children);
             child.name = format!("{}[{i}]", spec.name);
             child.type_name = element_type.clone();
             if let Some((field, msg)) = failure {
@@ -1993,7 +2213,7 @@ fn eval_user_type(
                 break;
             }
             container.children.push(child);
-            cursor += used;
+            cursor += advance;
             i += 1;
         }
         container.len = cursor - offset;
@@ -2002,30 +2222,41 @@ fn eval_user_type(
             // A struct cannot reference parent fields by plain name,
             // so each element starts with a fresh local scope.
             let elem_offset = offset + container.len;
+            let elem_limit = bound_size
+                .map_or(total, |n| elem_offset.saturating_add(n).min(total));
+            if let Some(n) = bound_size {
+                env.push_io(n, elem_offset);
+            }
             env.push();
             env.set("_index", ExprValue::Int(i as i128));
             bind_type_params(env, &body.params, call_args);
             env.set_pos(elem_offset);
+            stack.push((name.to_string(), elem_offset));
             let (children, used, failure) = eval_scope(
                 &body.fields,
                 &body.instances,
                 data,
                 elem_offset,
-                total,
+                elem_limit,
                 env,
                 types,
                 stack,
             );
+            stack.pop();
             env.pop();
-            container.len += used;
-            let mut child = node(spec, elem_offset, used, None, children);
+            if bound_size.is_some() {
+                env.pop_io();
+            }
+            // Bounded elements consume their whole substream.
+            let advance = bound_size.map_or(used, |n| n.max(used));
+            container.len += advance;
+            let mut child = node(spec, elem_offset, advance, None, children);
             child.name = format!("{}[{i}]", spec.name);
             child.type_name = element_type.clone();
             if let Some((field, msg)) = failure {
                 let msg = format!("{field}: {msg}");
                 child.error = Some(msg.clone());
                 container.children.push(child);
-                stack.pop();
                 return fail(container, msg);
             }
             container.children.push(child);
@@ -2033,6 +2264,7 @@ fn eval_user_type(
     } else {
         env.push();
         bind_type_params(env, &body.params, call_args);
+        stack.push((name.to_string(), offset));
         let (children, used, failure) = eval_scope(
             &body.fields,
             &body.instances,
@@ -2052,8 +2284,8 @@ fn eval_user_type(
             stack.pop();
             return fail(container, msg);
         }
+        stack.pop();
     }
-    stack.pop();
     let next = offset + container.len;
     Ok((container, next))
 }

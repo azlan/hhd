@@ -1,6 +1,7 @@
 //! Kaitai-style expression subset used by the `.ksy` compiler.
 //!
-//! Supports integer/bool/string literals (hex, binary, `_` separators),
+//! Supports integer/float/bool/string literals (hex, binary, `_` separators,
+//! decimal floats with optional fraction/exponent), 
 //! list literals, identifiers, `_root`/`_parent`/`this` scope references,
 //! `_io.size`/`_io.pos`/`_io.eof`, `_sizeof(x)` / `x._sizeof` byte lengths,
 //! member access (`foo.bar`), calls
@@ -16,9 +17,12 @@ use std::collections::HashMap;
 use std::fmt;
 
 /// A value produced by an expression.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Value {
     Int(i128),
+    /// Floating-point number (float literal or float field). Compared
+    /// bitwise so `Eq` stays total (0.0 != -0.0, NaN == NaN here).
+    Float(f64),
     Bool(bool),
     /// Text decoded from a str field; comparable with == / != only.
     Str(String),
@@ -30,12 +34,33 @@ pub enum Value {
     Struct(StructVal),
 }
 
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Str(a), Self::Str(b)) => a == b,
+            (Self::Bytes(a), Self::Bytes(b)) => a == b,
+            (Self::List(a), Self::List(b)) => a == b,
+            (Self::Struct(a), Self::Struct(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Value {}
+
 /// Field values of a decoded user type plus the byte length of each field
 /// (and of the struct itself), backing `foo._sizeof` member access.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StructVal {
     pub fields: HashMap<String, Value>,
     pub sizes: HashMap<String, u64>,
+    /// Absolute offset of each field, backing `field._io` resolution.
+    pub offsets: HashMap<String, u64>,
+    /// Absolute offset of the struct node itself, when known.
+    pub offset: Option<u64>,
     /// Total decoded byte length of the struct node, when known.
     pub len: Option<u64>,
 }
@@ -44,6 +69,7 @@ impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Int(v) => write!(f, "{v}"),
+            Self::Float(v) => write!(f, "{v}"),
             Self::Bool(v) => write!(f, "{}", if *v { "true" } else { "false" }),
             Self::Str(v) => write!(f, "\"{v}\""),
             Self::Bytes(bytes) => write!(f, "bytes({})", bytes.len()),
@@ -131,6 +157,8 @@ impl BinOp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Node {
     Int(i128),
+    /// Float literal bits (keeps Node: Eq; f64 itself is not Eq).
+    Float(u64),
     Bool(bool),
     Str(String),
     Ident(String),
@@ -182,6 +210,7 @@ impl Expr {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
+    Float(f64),
     Int(i128),
     Str(String),
     Word(String),
@@ -271,12 +300,41 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                     i += 1;
                 }
-                let digits = src[start..i].replace('_', "");
-                out.push(Tok::Int(
-                    digits
-                        .parse::<i128>()
-                        .map_err(|_| "integer literal is too large".to_string())?,
-                ));
+                // Float: fraction (`.` + digit, so `12.to_i` stays a
+                // method call) and/or exponent, e.g. 0.0001, 1.0e-5, 1e5.
+                let mut is_float = false;
+                if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                    is_float = true;
+                    i += 1;
+                    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                }
+                if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+                    let mut j = i + 1;
+                    if j < bytes.len() && matches!(bytes[j], b'+' | b'-') {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j].is_ascii_digit() {
+                        is_float = true;
+                        i = j;
+                        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                            i += 1;
+                        }
+                    }
+                }
+                let text = src[start..i].replace('_', "");
+                if is_float {
+                    out.push(Tok::Float(
+                        text.parse::<f64>()
+                            .map_err(|_| format!("invalid float literal '{text}'"))?,
+                    ));
+                } else {
+                    out.push(Tok::Int(
+                        text.parse::<i128>()
+                            .map_err(|_| "integer literal is too large".to_string())?,
+                    ));
+                }
             }
         } else if c == b'"' || c == b'\'' {
             let (value, next) = lex_string(src, i + 1, c as char)?;
@@ -288,6 +346,29 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 i += 1;
             }
             out.push(Tok::Word(src[start..i].to_string()));
+        } else if c == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+                let mut j = i + 1;
+                if j < bytes.len() && matches!(bytes[j], b'+' | b'-') {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j].is_ascii_digit() {
+                    i = j;
+                    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                }
+            }
+            let text = src[start..i].replace('_', "");
+            out.push(Tok::Float(
+                text.parse::<f64>()
+                    .map_err(|_| format!("invalid float literal '{text}'"))?,
+            ));
         } else {
             let two = if i + 1 < bytes.len() {
                 &src[i..i + 2]
@@ -459,6 +540,7 @@ impl Parser {
 
     fn parse_prefix(&mut self) -> Result<Node, String> {
         match self.take() {
+            Some(Tok::Float(v)) => Ok(Node::Float(v.to_bits())),
             Some(Tok::Int(v)) => Ok(Node::Int(v)),
             Some(Tok::Str(s)) => Ok(Node::Str(s)),
             Some(Tok::Word(w)) => match w.as_str() {
@@ -537,6 +619,7 @@ impl Parser {
 
 fn describe(tok: Option<&Tok>) -> String {
     match tok {
+        Some(Tok::Float(v)) => format!("'{v}'"),
         Some(Tok::Int(v)) => format!("'{v}'"),
         Some(Tok::Str(s)) => format!("\"{s}\""),
         Some(Tok::Word(w)) => format!("'{w}'"),
@@ -570,6 +653,8 @@ pub struct Env {
     scopes: Vec<HashMap<String, Value>>,
     /// Decoded byte length per bound name, parallel to scopes (for _sizeof).
     field_sizes: Vec<HashMap<String, u64>>,
+    /// Absolute offset per bound name, parallel to scopes (for `x._io`).
+    field_offsets: Vec<HashMap<String, u64>>,
     /// Current stream position, exposed as `_io.pos`.
     pos: u64,
     /// Sizes of the active (sub)streams; the last one backs `_io.size`.
@@ -585,10 +670,21 @@ impl Env {
         Self {
             scopes: vec![HashMap::new()],
             field_sizes: vec![HashMap::new()],
+            field_offsets: vec![HashMap::new()],
             pos: 0,
             sizes: vec![size],
             bases: vec![0],
         }
+    }
+
+    /// Absolute base of the innermost (sub)stream.
+    pub fn io_base(&self) -> u64 {
+        self.bases.last().copied().unwrap_or(0)
+    }
+
+    /// Root stream size (`_root._io`); `size()` is the innermost stream's.
+    pub fn root_size(&self) -> u64 {
+        self.sizes.first().copied().unwrap_or(0)
     }
 
     /// Total document size, exposed as `_io.size`.
@@ -631,6 +727,7 @@ impl Env {
     pub fn push(&mut self) {
         self.scopes.push(HashMap::new());
         self.field_sizes.push(HashMap::new());
+        self.field_offsets.push(HashMap::new());
     }
 
     /// Leave the innermost scope, unless it is the root.
@@ -641,6 +738,9 @@ impl Env {
         if self.field_sizes.len() > 1 {
             self.field_sizes.pop();
         }
+        if self.field_offsets.len() > 1 {
+            self.field_offsets.pop();
+        }
     }
 
     /// Record the decoded byte length of a name in the current scope.
@@ -649,6 +749,14 @@ impl Env {
             .last_mut()
             .expect("Env always has a root scope")
             .insert(name.to_string(), len);
+    }
+
+    /// Record the absolute offset of a name in the current scope.
+    pub fn set_offset(&mut self, name: &str, offset: u64) {
+        self.field_offsets
+            .last_mut()
+            .expect("Env always has a root scope")
+            .insert(name.to_string(), offset);
     }
 
     fn size_in_scope(&self, idx: usize, name: &str) -> Option<u64> {
@@ -733,6 +841,7 @@ impl Env {
     fn eval_node(&self, node: &Node) -> Result<Value, String> {
         match node {
             Node::Int(v) => Ok(Value::Int(*v)),
+            Node::Float(bits) => Ok(Value::Float(f64::from_bits(*bits))),
             Node::Bool(v) => Ok(Value::Bool(*v)),
             Node::Str(s) => Ok(Value::Str(s.clone())),
             Node::Ident(name) => self.get(name),
@@ -808,12 +917,19 @@ impl Env {
                     short_kind(&other)
                 )),
             },
-            Node::Neg(inner) => {
-                let v = as_int(self.eval_node(inner)?, "-")?;
-                v.checked_neg()
+            Node::Neg(inner) => match self.eval_node(inner)? {
+                Value::Int(v) => v
+                    .checked_neg()
                     .map(Value::Int)
-                    .ok_or_else(|| "integer overflow in unary '-'".to_string())
-            }
+                    .ok_or_else(|| "integer overflow in unary '-'".to_string()),
+                Value::Float(v) => Ok(Value::Float(-v)),
+                Value::Bool(_) => Err("operator '-' requires integers".to_string()),
+                Value::Str(_) => Err("operator '-' cannot be applied to a string".to_string()),
+                other => Err(format!(
+                    "operator '-' cannot be applied to {}",
+                    short_kind(&other)
+                )),
+            },
             Node::Not(inner) => Ok(Value::Bool(!truthy(&self.eval_node(inner)?))),
             Node::Binary { op, lhs, rhs } => {
                 let left = self.eval_node(lhs)?;
@@ -845,11 +961,14 @@ fn call_method(base: Value, method: &str, _args: &[Value]) -> Result<Value, Stri
             Value::Str(s) => Value::Str(s),
             Value::Bytes(bytes) => Value::Str(String::from_utf8_lossy(&bytes).into_owned()),
             Value::Int(v) => Value::Str(v.to_string()),
+            Value::Float(v) => Value::Str(v.to_string()),
             Value::Bool(v) => Value::Str(v.to_string()),
             other => return Err(format!("to_s is not defined for {}", short_kind(&other))),
         }),
         "to_i" => match base {
             Value::Int(v) => Ok(Value::Int(v)),
+            // Float -> int truncates toward zero, like Kaitai/Python.
+            Value::Float(v) => Ok(Value::Int(v as i128)),
             Value::Bool(v) => Ok(Value::Int(i128::from(v))),
             Value::Str(s) => s
                 .trim()
@@ -871,6 +990,7 @@ fn call_method(base: Value, method: &str, _args: &[Value]) -> Result<Value, Stri
 fn as_int(value: Value, op: &str) -> Result<i128, String> {
     match value {
         Value::Int(v) => Ok(v),
+        Value::Float(_) => Err(format!("operator '{op}' requires an integer, got a float")),
         Value::Bool(_) => Err(format!("operator '{op}' requires integers")),
         Value::Str(_) => Err(format!("operator '{op}' cannot be applied to a string")),
         other => Err(format!(
@@ -880,8 +1000,20 @@ fn as_int(value: Value, op: &str) -> Result<i128, String> {
     }
 }
 
+/// Numeric value for mixed int/float arithmetic and comparisons.
+/// None for non-numbers (strings included -> clear error at the call site).
+fn as_number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Int(v) => Some(*v as f64),
+        Value::Float(v) => Some(*v),
+        Value::Bool(v) => Some(f64::from(*v)),
+        _ => None,
+    }
+}
+
 fn short_kind(value: &Value) -> &'static str {
     match value {
+        Value::Float(_) => "a float",
         Value::Int(_) | Value::Bool(_) => "a number",
         Value::Str(_) => "a string",
         Value::Bytes(_) => "bytes",
@@ -893,6 +1025,7 @@ fn short_kind(value: &Value) -> &'static str {
 fn truthy(value: &Value) -> bool {
     match value {
         Value::Int(v) => *v != 0,
+        Value::Float(v) => *v != 0.0,
         Value::Bool(v) => *v,
         Value::Str(s) => !s.is_empty(),
         Value::Bytes(b) => !b.is_empty(),
@@ -927,10 +1060,28 @@ pub fn is_truthy(value: Value) -> bool {
 }
 
 fn eval_binary(op: BinOp, left: Value, right: Value) -> Result<Value, String> {
+    // String concatenation (`"0" + second.to_s`, dos_datetime padding).
+    if op == BinOp::Add {
+        if let (Value::Str(a), Value::Str(b)) = (&left, &right) {
+            return Ok(Value::Str(format!("{a}{b}")));
+        }
+    }
     match op {
         BinOp::And => Ok(Value::Bool(truthy(&left) && truthy(&right))),
         BinOp::Or => Ok(Value::Bool(truthy(&left) || truthy(&right))),
         BinOp::Eq | BinOp::Ne => {
+            // Mixed int/float equality compares numerically (2.0 == 2).
+            let numeric_eq = if matches!(left, Value::Float(_)) || matches!(right, Value::Float(_)) {
+                match (as_number(&left), as_number(&right)) {
+                    (Some(a), Some(b)) => Some(a == b),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(equal) = numeric_eq {
+                return Ok(Value::Bool(if op == BinOp::Eq { equal } else { !equal }));
+            }
             let equal = match (left, right) {
                 (Value::Str(a), Value::Str(b)) => a == b,
                 (Value::Bytes(a), Value::Bytes(b)) => a == b,
@@ -954,6 +1105,23 @@ fn eval_binary(op: BinOp, left: Value, right: Value) -> Result<Value, String> {
             Ok(Value::Bool(if op == BinOp::Eq { equal } else { !equal }))
         }
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            if matches!(left, Value::Float(_)) || matches!(right, Value::Float(_)) {
+                let (av, bv) = (&left, &right);
+                let a = as_number(av).ok_or_else(|| match av {
+                    Value::Str(_) => format!("operator '{}' cannot be applied to a string", op.text()),
+                    other => format!("operator '{}' cannot be applied to {}", op.text(), short_kind(other)),
+                })?;
+                let b = as_number(bv).ok_or_else(|| match bv {
+                    Value::Str(_) => format!("operator '{}' cannot be applied to a string", op.text()),
+                    other => format!("operator '{}' cannot be applied to {}", op.text(), short_kind(other)),
+                })?;
+                return Ok(Value::Bool(match op {
+                    BinOp::Lt => a < b,
+                    BinOp::Le => a <= b,
+                    BinOp::Gt => a > b,
+                    _ => a >= b,
+                }));
+            }
             let a = as_int(left, op.text())?;
             let b = as_int(right, op.text())?;
             Ok(Value::Bool(match op {
@@ -976,6 +1144,36 @@ fn eval_binary(op: BinOp, left: Value, right: Value) -> Result<Value, String> {
             }))
         }
         _ => {
+            if matches!(left, Value::Float(_)) || matches!(right, Value::Float(_)) {
+                let bad = |v: &Value| match v {
+                    Value::Str(_) => Some(format!("operator '{}' cannot be applied to a string", op.text())),
+                    _ if as_number(v).is_none() => Some(format!("operator '{}' cannot be applied to {}", op.text(), short_kind(v))),
+                    _ => None,
+                };
+                if let Some(msg) = bad(&left).or_else(|| bad(&right)) {
+                    return Err(msg);
+                }
+                let a = as_number(&left).expect("checked above");
+                let b = as_number(&right).expect("checked above");
+                if matches!(op, BinOp::Div | BinOp::Mod) && b == 0.0 {
+                    return Err("division by zero".into());
+                }
+                let value = match op {
+                    BinOp::Add => a + b,
+                    BinOp::Sub => a - b,
+                    BinOp::Mul => a * b,
+                    BinOp::Div => a / b,
+                    BinOp::Mod => a % b,
+                    BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                        return Err(format!(
+                            "operator '{}' requires an integer, got a float",
+                            op.text()
+                        ));
+                    }
+                    _ => unreachable!(),
+                };
+                return Ok(Value::Float(value));
+            }
             let a = as_int(left, op.text())?;
             let b = as_int(right, op.text())?;
             let value = match op {
@@ -1143,4 +1341,49 @@ mod tests {
             Value::Str("IHDR".into())
         );
     }
+
+    #[test]
+    fn float_literals_and_arithmetic() {
+        assert_eq!(val("1.5"), Value::Float(1.5));
+        assert_eq!(val("0.0001"), Value::Float(0.0001));
+        assert_eq!(val("1.0e-5"), Value::Float(0.00001));
+        assert_eq!(val("1e5"), Value::Float(100000.0));
+        assert_eq!(val(".5 + .25"), Value::Float(0.75));
+        assert_eq!(val("1_000.5"), Value::Float(1000.5));
+        // Int/float mixing promotes to float (PNG gamma-style instances).
+        assert_eq!(val("45455 / 100000.0"), Value::Float(45455.0 / 100000.0));
+        assert_eq!(val("100000.0 / 4"), Value::Float(25000.0));
+        assert_eq!(val("4 * 0.0001"), Value::Float(4.0 * 0.0001));
+        assert_eq!(val("1 + 2.5"), Value::Float(3.5));
+        assert_eq!(val("-1.5 * 2"), Value::Float(-3.0));
+        assert_eq!(val("5.5 % 2.0"), Value::Float(1.5));
+        assert_eq!(val("2.0 == 2"), Value::Bool(true));
+        assert_eq!(val("2.5 != 2"), Value::Bool(true));
+        assert_eq!(val("1 < 1.5"), Value::Bool(true));
+        assert_eq!(val("1.5 >= 1.5"), Value::Bool(true));
+        assert_eq!(val("0.0 ? 1 : 2"), Value::Int(2));
+        assert_eq!(val("1.5.to_i"), Value::Int(1));
+        assert_eq!(val("(-1.5).to_i"), Value::Int(-1));
+        assert_eq!(val("1.5.to_s"), Value::Str("1.5".into()));
+        // `12.to_i` still lexes as int + method call, not a float.
+        assert_eq!(val("12.to_i"), Value::Int(12));
+        // Clear errors for floats in integer-only contexts and bad mixing.
+        assert!(parse_expr("1.5 << 1").unwrap().eval(&Env::new(0)).unwrap_err().contains("got a float"));
+        assert!(parse_expr("1.5 & 1").unwrap().eval(&Env::new(0)).unwrap_err().contains("got a float"));
+        assert!(parse_expr("\"x\" + 1.0").unwrap().eval(&Env::new(0)).unwrap_err().contains("cannot be applied to a string"));
+        assert!(parse_expr("1.0 / 0.0").unwrap().eval(&Env::new(0)).unwrap_err().contains("division by zero"));
+    }
+
+    #[test]
+    fn string_concatenation() {
+        assert_eq!(val("\"0\" + \"9\""), Value::Str("09".into()));
+        assert_eq!(
+            val("(2 <= 9 ? \"0\" : \"\") + 2.to_s"),
+            Value::Str("02".into())
+        );
+        // Str + Int is still an error (to_s is required explicitly).
+        let err = parse_expr("\"0\" + 9").unwrap().eval(&Env::new(0)).unwrap_err();
+        assert!(err.contains("cannot be applied to a string"), "{err}");
+    }
+
 }

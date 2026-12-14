@@ -15,8 +15,12 @@
 //! `encoding`, `contents` (int/string byte prefixes), `enum`,
 //! `repeat: expr|eos|until` with both inline expressions and the separate
 //! `repeat-expr`/`repeat-until` keys, and `if`; nested `types` with the same
-//! entry keys; `instances` with `value`, `pos`, `type`, `size`, `repeat` and
-//! `if` (evaluated lazily after/among the seq fields and appended as nodes).
+//! entry keys; `instances` with `value`, `pos`, `io`, `type`, `size`,
+//! `repeat` and `if` (evaluated lazily after/among the seq fields and
+//! appended as nodes). `pos:` is relative to the instance's stream: its
+//! `io:` handle (`chunk.data_slot._io`, `_root._io`) when given, otherwise
+//! the current substream `_io`. Nested types may reuse a simple name
+//! under different parents (`chunk::slot` vs `other::slot`).
 //!
 //! A field without a `type` is `bytes` when it has `size`/`contents`, `str`
 //! when it only has a `terminator`, and `u1` otherwise. `size:` on a user type
@@ -28,6 +32,7 @@
 //! `meta.bit-endian` (Kaitai defaults to big-endian bits). `repeat: expr` on
 //! `str`/`bytes` yields one child node per element, and `repeat: until` works
 //! on user types too, binding `_` to a struct so `_.field` conditions work.
+//! Switch cases may target primitive, bit, `str`/`strz` and `bytes` types.
 //! `valid: <value>` is an exact-match check and `valid: { min: ..., max: ... }`
 //! a numeric range (non-literal bounds and other keys such as `any-of` or
 //! `expr` are ignored). `enum_name::member` references in expressions and
@@ -35,7 +40,8 @@
 //!
 //! Expressions use the subset in [`crate::expr`] (`_root`/`_parent`/`this`,
 //! `_io.size/pos/eof`, member access, `to_s`/`to_i`/`length`, list literals
-//! and indexing). Text is decoded for ASCII, UTF-8, Latin-1 and UTF-16LE/BE;
+//! and indexing; float literals (`0.0001`, `1.0e-5`) with int/float
+//! promotion, and string concatenation with `+`). Text is decoded for ASCII, UTF-8, Latin-1 and UTF-16LE/BE;
 //! other encodings fall back to lossy UTF-8 with the name kept on the node.
 //!
 //! `meta.imports` are merged with [`parse_ksy_with_imports`] /
@@ -46,8 +52,9 @@
 //! decoded byte length of a previously decoded field. Switch cases may
 //! target primitive types (`true: u2`).
 //!
-//! Deferred deliberately: `process`; `meta.endian` switches;
-//! `str` switch-case targets; `select` types; anchors/tags. Unknown
+//! Deferred deliberately: `process` (no decompression available); `meta.endian`
+//! switches; `select` types; anchors/tags; `io:` handles using casts
+//! (`as<T>`) — those instances are skipped. Unknown
 //! keys are ignored rather than rejected, and an instance whose `value`
 //! expression cannot be compiled becomes an error node without failing the
 //! template.
@@ -755,6 +762,7 @@ fn parse_terminator(node: &YNode) -> Result<u8, TemplateError> {
 
 fn collect_type_names(
     node: &YNode,
+    prefix: &str,
     names: &mut HashSet<String>,
 ) -> Result<(), TemplateError> {
     let map = node
@@ -764,14 +772,58 @@ fn collect_type_names(
         if !is_ident(name) {
             return Err(err(def.line, format!("invalid type name '{name}'")));
         }
-        if !names.insert(name.clone()) {
-            return Err(err(def.line, format!("duplicate type name '{name}'")));
+        // Nested types live in their parent's namespace (`chunk::slot`);
+        // only a duplicate within the same namespace is an error. The
+        // simple name is also registered as a first-wins alias.
+        let qualified = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}::{name}")
+        };
+        if !names.insert(qualified.clone()) {
+            return Err(err(def.line, format!("duplicate type name '{qualified}'")));
         }
+        names.insert(name.clone());
         if let Some(nested) = def.get("types") {
-            collect_type_names(nested, names)?;
+            collect_type_names(nested, &qualified, names)?;
         }
     }
     Ok(())
+}
+
+/// Resolve a type reference as written (`slot`, `riff::chunk`) to a
+/// registry key: a scope-local nested type (`chunk::slot`) wins, then the
+/// reference as written, then its last segment (imported top-level types).
+fn resolve_type_key(scope: &str, ty_base: &str, names: &HashSet<String>) -> String {
+    resolve_key(scope, ty_base, |k| names.contains(k))
+}
+
+fn resolve_key(scope: &str, ty_base: &str, contains: impl Fn(&str) -> bool) -> String {
+    let last = ty_base.rsplit("::").next().unwrap_or(ty_base);
+    if ty_base.contains("::") {
+        if contains(ty_base) {
+            return ty_base.to_string();
+        }
+        if !scope.is_empty() {
+            let qualified = format!("{scope}::{ty_base}");
+            if contains(&qualified) {
+                return qualified;
+            }
+            let nested = format!("{scope}::{last}");
+            if contains(&nested) {
+                return nested;
+            }
+        }
+        last.to_string()
+    } else {
+        if !scope.is_empty() {
+            let qualified = format!("{scope}::{ty_base}");
+            if contains(&qualified) {
+                return qualified;
+            }
+        }
+        ty_base.to_string()
+    }
 }
 
 fn prim_byte_size(ty: &str) -> Option<u64> {
@@ -784,9 +836,10 @@ fn prim_byte_size(ty: &str) -> Option<u64> {
 }
 
 /// Collect the declared params: of every type (including nested ones),
-/// keyed by the flat simple type name used by the registry.
+/// keyed by qualified type name (with a first-wins simple-name alias).
 fn collect_params(
     node: &YNode,
+    prefix: &str,
     out: &mut HashMap<String, Vec<ParamDef>>,
 ) -> Result<(), TemplateError> {
     let map = node
@@ -822,9 +875,15 @@ fn collect_params(
                 });
             }
         }
-        out.insert(name.clone(), params);
+        let qualified = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}::{name}")
+        };
+        out.entry(name.clone()).or_insert_with(|| params.clone());
+        out.insert(qualified.clone(), params);
         if let Some(nested) = def.get("types") {
-            collect_params(nested, out)?;
+            collect_params(nested, &qualified, out)?;
         }
     }
     Ok(())
@@ -921,12 +980,14 @@ fn split_type_args(ty: &str, line: usize) -> Result<(String, Vec<String>), Templ
 /// unresolved imports, where the arity check is deferred/skipped.
 fn check_type_arity(
     defaults: &Defaults,
-    simple: &str,
+    scope: &str,
+    ty_base: &str,
     argc: usize,
     line: usize,
     whole: &str,
 ) -> Result<(), TemplateError> {
-    if let Some(params) = defaults.type_params.get(simple) {
+    let simple = resolve_key(scope, ty_base, |k| defaults.type_params.contains_key(k));
+    if let Some(params) = defaults.type_params.get(&simple) {
         if params.len() != argc {
             return Err(err(
                 line,
@@ -1129,6 +1190,7 @@ fn compile_types(
     names: &HashSet<String>,
     root_enums: &HashMap<String, EnumMap>,
     depth: usize,
+    prefix: &str,
     out: &mut HashMap<String, TypeDef>,
 ) -> Result<(), TemplateError> {
     if depth >= 32 {
@@ -1138,38 +1200,44 @@ fn compile_types(
         .as_map()
         .ok_or_else(|| err(node.line, "types must be a map"))?;
     for (name, def) in map {
+        let qualified = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}::{name}")
+        };
         let local_enums = match def.get("enums") {
             Some(node) => parse_enums(node)?,
             None => HashMap::new(),
         };
         let fields = match def.get("seq") {
-            Some(seq) => compile_seq(seq, defaults, names, &local_enums, root_enums, depth)?,
+            Some(seq) => compile_seq(seq, defaults, names, &local_enums, root_enums, depth, &qualified)?,
             None => Vec::new(),
         };
         let instances = match def.get("instances") {
             Some(node) => {
-                compile_instances(node, defaults, names, &local_enums, root_enums, depth)?
+                compile_instances(node, defaults, names, &local_enums, root_enums, depth, &qualified)?
             }
             None => Vec::new(),
         };
-        out.insert(
-            name.clone(),
-            TypeDef {
-                fields,
-                instances,
-                params: defaults.type_params.get(name).cloned().unwrap_or_default(),
-            },
-        );
+        let params = defaults
+            .type_params
+            .get(&qualified)
+            .or_else(|| defaults.type_params.get(name))
+            .cloned()
+            .unwrap_or_default();
+        let defn = TypeDef { fields, instances, params };
+        out.entry(name.clone()).or_insert_with(|| defn.clone());
+        out.insert(qualified.clone(), defn);
         if let Some(nested) = def.get("types") {
-            compile_types(nested, defaults, names, root_enums, depth + 1, out)?;
+            compile_types(nested, defaults, names, root_enums, depth + 1, &qualified, out)?;
         }
     }
     Ok(())
 }
 
-/// Compile a scope's `instances:` map. Instances that need a stream handle
-/// (`io:`) cannot be reproduced by this engine and are skipped so the rest of
-/// the template still decodes.
+/// Compile a scope's `instances:` map. Instances whose `io:` handle uses
+/// syntax this engine cannot resolve (casts like `as<T>`, computed handles)
+/// are skipped so the rest of the template still decodes.
 fn compile_instances(
     node: &YNode,
     defaults: &Defaults,
@@ -1177,14 +1245,20 @@ fn compile_instances(
     local_enums: &HashMap<String, EnumMap>,
     root_enums: &HashMap<String, EnumMap>,
     depth: usize,
+    scope: &str,
 ) -> Result<Vec<FieldSpec>, TemplateError> {
     let map = node
         .as_map()
         .ok_or_else(|| err(node.line, "instances must be a map"))?;
     let mut out = Vec::new();
     for (name, def) in map {
-        if def.get("io").is_some() {
-            continue;
+        if let Some(io_node) = def.get("io") {
+            let ok = io_node
+                .scalar()
+                .is_some_and(|src| io_source_parseable(src));
+            if !ok {
+                continue;
+            }
         }
         if !is_ident(name) {
             continue;
@@ -1197,9 +1271,27 @@ fn compile_instances(
             local_enums,
             root_enums,
             depth,
+            scope,
         )?);
     }
     Ok(out)
+}
+
+/// Whether an instance `io:` source is a handle this engine resolves at
+/// eval time: a plain member path ending in `._io` (or `_io` itself).
+/// Casts/computed handles are rejected (the instance is skipped).
+fn io_source_parseable(src: &str) -> bool {
+    let s = src.trim();
+    if s.contains('<') {
+        return false;
+    }
+    if s == "_io" {
+        return true;
+    }
+    match s.strip_suffix("._io") {
+        Some(prefix) => parse_expr(prefix.trim()).is_ok(),
+        None => false,
+    }
 }
 
 fn compile_instance(
@@ -1210,8 +1302,13 @@ fn compile_instance(
     local_enums: &HashMap<String, EnumMap>,
     root_enums: &HashMap<String, EnumMap>,
     depth: usize,
+    scope: &str,
 ) -> Result<FieldSpec, TemplateError> {
     let line = item.line;
+    let io_src = item
+        .get("io")
+        .and_then(|n| n.scalar())
+        .map(|s| s.trim().to_string());
     if let Some(value_node) = item.get("value") {
         let expr = match expression_enums(value_node, "instance value", local_enums, root_enums) {
             Ok(expr) => expr,
@@ -1227,6 +1324,7 @@ fn compile_instance(
                     condition: None,
                     size: None,
                     pos: None,
+                    io: io_src.clone(),
                     type_params: Vec::new(),
                     contents: None,
                     enum_labels: None,
@@ -1262,6 +1360,7 @@ fn compile_instance(
             condition,
             size: None,
             pos: None,
+            io: io_src.clone(),
             type_params: Vec::new(),
             contents: None,
             enum_labels,
@@ -1290,10 +1389,11 @@ fn compile_instance(
         line,
         kind: YKind::Map(entries),
     };
-    let mut spec = compile_field(&synthetic, defaults, names, local_enums, root_enums, depth)?;
+    let mut spec = compile_field(&synthetic, defaults, names, local_enums, root_enums, depth, scope)?;
     if let Some(pos) = item.get("pos") {
         spec.pos = Some(expression_enums(pos, "instance pos", local_enums, root_enums)?);
     }
+    spec.io = io_src;
     Ok(spec)
 }
 
@@ -1304,6 +1404,7 @@ fn compile_seq(
     local_enums: &HashMap<String, EnumMap>,
     root_enums: &HashMap<String, EnumMap>,
     depth: usize,
+    scope: &str,
 ) -> Result<Vec<FieldSpec>, TemplateError> {
     let items = node
         .as_list()
@@ -1311,7 +1412,7 @@ fn compile_seq(
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for item in items {
-        let spec = compile_field(item, defaults, names, local_enums, root_enums, depth)?;
+        let spec = compile_field(item, defaults, names, local_enums, root_enums, depth, scope)?;
         if !seen.insert(spec.name.clone()) {
             return Err(err(spec.line, format!("duplicate field name '{}'", spec.name)));
         }
@@ -1327,6 +1428,7 @@ fn compile_field(
     local_enums: &HashMap<String, EnumMap>,
     root_enums: &HashMap<String, EnumMap>,
     _depth: usize,
+    scope: &str,
 ) -> Result<FieldSpec, TemplateError> {
     let line = item.line;
     if item.as_map().is_none() {
@@ -1371,13 +1473,9 @@ fn compile_field(
     let type_line = type_node.map_or(line, |n| n.line);
     // Positional type arguments: `type: foo(bar)` splits into base + args.
     let (ty_base, type_arg_srcs) = split_type_args(&ty, type_line)?;
-    // Nested type references use `parent::child`; the flat registry uses the
-    // last segment, so both spellings resolve to the same simple name.
-    let simple_type = ty_base
-        .rsplit("::")
-        .next()
-        .unwrap_or(&ty_base)
-        .to_string();
+    // Nested/imported references resolve scope-locally first
+    // (`slot` inside `chunk` -> `chunk::slot`), else by last segment.
+    let simple_type = resolve_type_key(scope, &ty_base, names);
 
     let (base, field_endian) = split_field_endian(&ty_base, defaults.endian);
     let prim = parse_prim(base);
@@ -1401,7 +1499,7 @@ fn compile_field(
         ));
     }
     if !is_switch {
-        check_type_arity(defaults, &simple_type, type_arg_srcs.len(), type_line, &ty)?;
+        check_type_arity(defaults, scope, &ty_base, type_arg_srcs.len(), type_line, &ty)?;
     }
     let type_params = if is_switch {
         Vec::new()
@@ -1489,13 +1587,15 @@ fn compile_field(
                 .scalar()
                 .ok_or_else(|| err(val.line, "switch case must name a type"))?;
             let (target_base, target_arg_srcs) = split_type_args(target, val.line)?;
-            let simple = target_base
+            let last_seg = target_base
                 .rsplit("::")
                 .next()
                 .unwrap_or(&target_base)
                 .to_string();
-            let (prim_base, prim_endian) = split_field_endian(&target_base, defaults.endian);
+            let resolved = resolve_type_key(scope, &target_base, names);
+            let (prim_base, prim_endian) = split_field_endian(&last_seg, defaults.endian);
             let prim_arm = parse_prim(prim_base);
+            let bits_arm = parse_bits(&last_seg);
             let key = if key == "_" {
                 None
             } else if key == "true" {
@@ -1524,13 +1624,73 @@ fn compile_field(
                     type_name: target_base.clone(),
                     params: Vec::new(),
                     prim: Some((prim, prim_endian)),
+                    str_target: None,
+                    bytes_target: false,
+                    bits_target: None,
                 });
                 continue;
             }
-            if !names.contains(&simple) && !defaults.imports {
+            if let Some(nbits) = bits_arm {
+                if !target_arg_srcs.is_empty() {
+                    return Err(err(
+                        val.line,
+                        format!("type '{target_base}' does not take type arguments"),
+                    ));
+                }
+                arms.push(SwitchArm {
+                    key,
+                    type_name: target_base.clone(),
+                    params: Vec::new(),
+                    prim: None,
+                    str_target: None,
+                    bytes_target: false,
+                    bits_target: Some((nbits, defaults.bit_endian)),
+                });
+                continue;
+            }
+            if matches!(last_seg.as_str(), "str" | "strz") {
+                if !target_arg_srcs.is_empty() {
+                    return Err(err(
+                        val.line,
+                        format!("type '{target_base}' does not take type arguments"),
+                    ));
+                }
+                arms.push(SwitchArm {
+                    key,
+                    type_name: target_base.clone(),
+                    params: Vec::new(),
+                    prim: None,
+                    str_target: Some((
+                        defaults.encoding.clone(),
+                        (last_seg == "strz").then_some(0),
+                    )),
+                    bytes_target: false,
+                    bits_target: None,
+                });
+                continue;
+            }
+            if last_seg == "bytes" {
+                if !target_arg_srcs.is_empty() {
+                    return Err(err(
+                        val.line,
+                        format!("type '{target_base}' does not take type arguments"),
+                    ));
+                }
+                arms.push(SwitchArm {
+                    key,
+                    type_name: target_base.clone(),
+                    params: Vec::new(),
+                    prim: None,
+                    str_target: None,
+                    bytes_target: true,
+                    bits_target: None,
+                });
+                continue;
+            }
+            if !names.contains(&resolved) && !defaults.imports {
                 return Err(err(val.line, format!("unknown type '{target_base}'")));
             }
-            check_type_arity(defaults, &simple, target_arg_srcs.len(), val.line, target)?;
+            check_type_arity(defaults, scope, &target_base, target_arg_srcs.len(), val.line, target)?;
             let params = compile_type_arg_exprs(
                 &target_arg_srcs,
                 val.line,
@@ -1539,9 +1699,12 @@ fn compile_field(
             )?;
             arms.push(SwitchArm {
                 key,
-                type_name: simple.clone(),
+                type_name: resolved.clone(),
                 params,
                 prim: None,
+                str_target: None,
+                bytes_target: false,
+                bits_target: None,
             });
         }
         if arms.is_empty() {
@@ -1707,6 +1870,7 @@ fn compile_field(
         condition,
         size: user_size,
         pos: None,
+        io: None,
         type_params,
         contents,
         enum_labels,
@@ -1775,7 +1939,7 @@ fn compile_ksy(
     let types_node = root.get("types");
     let mut own_names = HashSet::new();
     if let Some(node) = types_node {
-        collect_type_names(node, &mut own_names)?;
+        collect_type_names(node, "", &mut own_names)?;
     }
     let mut names: HashSet<String> = imported.types.keys().cloned().collect();
     names.extend(own_names);
@@ -1785,7 +1949,7 @@ fn compile_ksy(
         .map(|(n, d)| (n.clone(), d.params.clone()))
         .collect();
     if let Some(node) = types_node {
-        collect_params(node, &mut type_params)?;
+        collect_params(node, "", &mut type_params)?;
     }
     let defaults = Defaults {
         endian,
@@ -1800,18 +1964,18 @@ fn compile_ksy(
     }
     let root_local_enums = HashMap::new();
     let fields = match root.get("seq") {
-        Some(node) => compile_seq(node, &defaults, &names, &root_local_enums, &root_enums, 0)?,
+        Some(node) => compile_seq(node, &defaults, &names, &root_local_enums, &root_enums, 0, "")?,
         None => Vec::new(),
     };
     let instances = match root.get("instances") {
         Some(node) => {
-            compile_instances(node, &defaults, &names, &root_local_enums, &root_enums, 0)?
+            compile_instances(node, &defaults, &names, &root_local_enums, &root_enums, 0, "")?
         }
         None => Vec::new(),
     };
     let mut types = imported.types;
     if let Some(node) = types_node {
-        compile_types(node, &defaults, &names, &root_enums, 0, &mut types)?;
+        compile_types(node, &defaults, &names, &root_enums, 0, "", &mut types)?;
     }
     let template = Template::from_parts(id, endian, fields, instances, types);
     Ok((template, root_enums))
@@ -1878,6 +2042,12 @@ fn resolve_ksy(
         visited.pop();
         for (n, d) in itpl.type_defs() {
             ctx.types.entry(n).or_insert(d);
+        }
+        // The imported document itself is usable as a type under its
+        // meta.id (e.g. `type: dos_datetime` after importing it).
+        if let Some(id) = itpl.id() {
+            let root_type = itpl.root_def();
+            ctx.types.entry(id.to_string()).or_insert(root_type);
         }
         for (n, e) in ienums {
             ctx.enums.entry(n).or_insert(e);
@@ -2915,4 +3085,67 @@ mod tests {
         assert_eq!(is_core.value, Some(TemplateValue::UInt(1)));
         assert_eq!(tree.consumed, 7);
     }
+
+    #[test]
+    fn instance_pos_is_relative_to_bounded_substream() {
+        // `pos:` inside a `size:`-bounded user type is relative to that
+        // substream's `_io`, not to the start of the file (ELF semantics).
+        let ksy = "seq:\n  - id: marker\n    type: u1\n  - id: body\n    type: inner\n    size: 4\n  - id: tail\n    type: u1\ntypes:\n  inner:\n    seq:\n      - id: a\n        type: u1\n      - id: b\n        type: u1\n    instances:\n      here:\n        value: _io.pos\n      at_two:\n        pos: 2\n        type: u1\n";
+        let tpl = parse_ksy(ksy).unwrap();
+        let data = [0xAA, 1, 2, 3, 4, 0xBB];
+        let tree = tpl.apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let body = tree.fields.iter().find(|f| f.name == "body").unwrap();
+        let inst = |name: &str| body.children.iter().find(|f| f.name == name).unwrap();
+        // _io.pos is substream-relative (0), at_two reads body byte 2
+        // (file offset 3), not file offset 2.
+        assert_eq!(inst("here").value, Some(TemplateValue::UInt(0)));
+        assert_eq!(inst("at_two").value, Some(TemplateValue::UInt(3)));
+        assert_eq!(inst("at_two").offset, 3);
+    }
+
+    #[test]
+    fn instance_io_handle_reads_named_substream() {
+        // RIFF-style: two parents each nest a type named `slot`; the
+        // `io:` handle resolves to the concrete field's substream.
+        let ksy = "seq:\n  - id: chunk\n    type: chunk\ninstances:\n  payload_view:\n    io: chunk.data_slot._io\n    pos: 1\n    type: u1\ntypes:\n  chunk:\n    seq:\n      - id: len\n        type: u1\n      - id: data_slot\n        type: slot\n        size: len\n    types:\n      slot: {}\n  other:\n    seq:\n      - id: data_slot\n        type: slot\n        size: 2\n      - id: x\n        type: u1\n    types:\n      slot: {}\n";
+        let tpl = parse_ksy(ksy).unwrap();
+        let tree = tpl.apply(&[2, 0xAA, 0xBB]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let view = tree.fields.iter().find(|f| f.name == "payload_view").unwrap();
+        assert_eq!(view.value, Some(TemplateValue::UInt(0xBB)));
+        assert_eq!(view.offset, 2);
+    }
+
+    #[test]
+    fn float_instances_like_png_gamma() {
+        let ksy = "seq:\n  - id: gamma_int\n    type: u4\ninstances:\n  gamma:\n    value: gamma_int / 100000.0\n  inv_gamma:\n    value: 100000.0 / gamma_int\n  scaled:\n    value: gamma_int * 0.0001\n";
+        let tpl = parse_ksy(ksy).unwrap();
+        let tree = tpl.apply(&45455u32.to_le_bytes());
+        let inst = |name: &str| tree.fields.iter().find(|f| f.name == name).unwrap();
+        assert_eq!(
+            inst("gamma").value,
+            Some(TemplateValue::Float(45455.0 / 100000.0))
+        );
+        assert_eq!(
+            inst("inv_gamma").value,
+            Some(TemplateValue::Float(100000.0 / 45455.0))
+        );
+        assert_eq!(
+            inst("scaled").value,
+            Some(TemplateValue::Float(45455.0 * 0.0001))
+        );
+    }
+
+    #[test]
+    fn switch_strz_target_decodes_to_terminator() {
+        let ksy = "seq:\n  - id: kind\n    type: u1\n  - id: body\n    type:\n      switch-on: kind\n      cases:\n        0: strz\n        1: u2\n";
+        let tpl = parse_ksy(ksy).unwrap();
+        let tree = tpl.apply(&[0, b'h', b'i', 0, 0xFF]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let body = tree.fields.iter().find(|f| f.name == "body").unwrap();
+        assert_eq!(body.value, Some(TemplateValue::Str("hi".to_string())));
+        assert_eq!(body.len, 3);
+    }
+
 }
