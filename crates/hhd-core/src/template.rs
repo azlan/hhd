@@ -148,6 +148,19 @@ pub(crate) enum Kind {
         iterable: Expr,
         body: Vec<FieldSpec>,
     },
+    /// .hexpat C-style loop in a pattern body (`for (init; cond; step)`,
+    /// the ImHex comma form, `while (cond)` and `do { ... } while (cond)`):
+    /// `init`/`step` are variable-action specs (declarations, assignments,
+    /// `++`/`--`, calls) executed in a loop scope that stays live across
+    /// iterations; the body decodes in a fresh scope per iteration (like
+    /// ForIn). `cond` None means always true (C `for (;;)`).
+    PatternLoop {
+        init: Vec<FieldSpec>,
+        cond: Option<Expr>,
+        step: Vec<FieldSpec>,
+        body: Vec<FieldSpec>,
+        do_while: bool,
+    },
     /// Kaitai instance `value:`: a lazily-resolved expression.
     Value(Expr),
     /// An instance whose expression could not be compiled; shows an error
@@ -822,9 +835,24 @@ fn read_uint(bytes: &[u8], endian: Endian) -> u64 {
     }
 }
 
-/// Bytes of a 128-bit field are kept verbatim in the public tree so the
-/// front-ends can display them; expression binding turns them into a
-/// `WideInt` for comparisons and stringification.
+/// WideInt view of a 96/128-bit field's raw bytes. Signed wide fields
+/// are sign-extended to full u128 width so equality against negative
+/// engine integers (whose wide_number view is the two-complement u128)
+/// holds; to_s/to_i on a negative signed wide value then report the
+/// unsigned bit pattern / a too-large error rather than a signed
+/// decimal (WideInt carries no signedness).
+fn wide_int_value(bytes: &[u8], endian: Endian, signed: bool, bits: usize) -> ExprValue {
+    let raw = read_u128(bytes, endian);
+    let value = if signed && bits > 0 && bits < 128 && (raw >> (bits - 1)) & 1 == 1 {
+        raw | (!0u128 << bits)
+    } else {
+        raw
+    };
+    ExprValue::WideInt(value)
+}
+
+/// Raw little/big-endian accumulation for wide_int_value; callers pass
+/// 12 or 16 field bytes (zero/sign padding is the caller's concern).
 fn read_u128(bytes: &[u8], endian: Endian) -> u128 {
     let mut buf = [0u8; 16];
     match endian {
@@ -841,9 +869,10 @@ fn read_u128(bytes: &[u8], endian: Endian) -> u128 {
 
 fn decode(kind: &Kind, type_name: &str, bytes: &[u8]) -> TemplateValue {
     match kind {
-        Kind::Prim(Prim::UInt(16) | Prim::Int(16), _) => {
-            TemplateValue::Bytes(bytes.to_vec())
-        }
+        Kind::Prim(
+            Prim::UInt(12) | Prim::UInt(16) | Prim::Int(12) | Prim::Int(16),
+            _,
+        ) => TemplateValue::Bytes(bytes.to_vec()),
         Kind::Prim(Prim::UInt(size), endian) => {
             TemplateValue::UInt(read_uint(bytes, *endian) & prim_mask(*size))
         }
@@ -872,6 +901,7 @@ fn decode(kind: &Kind, type_name: &str, bytes: &[u8]) -> TemplateValue {
         | Kind::VarAssign { .. }
         | Kind::FnCall(_)
         | Kind::ForIn { .. }
+        | Kind::PatternLoop { .. }
         | Kind::Seek(_) => {
             // User types never carry a scalar value; only their children do.
             let _ = type_name;
@@ -1126,18 +1156,25 @@ fn apply_valid(spec: &FieldSpec, decoded: &mut FieldNode) {
     }
 }
 
-/// Expression view of a decoded node. 128-bit fields carry their raw 16
-/// bytes in the public tree and become WideInt values in the evaluator.
+/// Expression view of a decoded node. 96/128-bit fields carry their raw
+/// 12/16 bytes in the public tree and become WideInt values here.
 fn node_expr(node: &FieldNode) -> ExprValue {
     if let Some(TemplateValue::Bytes(bytes)) = &node.value {
         let name = node.type_name.to_ascii_lowercase();
-        if bytes.len() == 16 && name.contains("128") {
+        let wide: Option<(usize, bool)> = if bytes.len() == 16 && name.contains("128") {
+            Some((128, name.contains("s128")))
+        } else if bytes.len() == 12 && name.contains("96") {
+            Some((96, name.contains("s96")))
+        } else {
+            None
+        };
+        if let Some((bits, signed)) = wide {
             let endian = if name.contains("be") {
                 Endian::Big
             } else {
                 Endian::Little
             };
-            return ExprValue::WideInt(read_u128(bytes, endian));
+            return wide_int_value(bytes, endian, signed, bits);
         }
     }
     match &node.value {
@@ -1244,8 +1281,11 @@ fn bind_field(env: &mut Env, spec: &FieldSpec, decoded: &FieldNode) {
     }
     let value = if let Some(TemplateValue::Bytes(bytes)) = &decoded.value {
         match spec.kind {
-            Kind::Prim(Prim::UInt(16) | Prim::Int(16), endian) if bytes.len() == 16 => {
-                ExprValue::WideInt(read_u128(bytes, endian))
+            Kind::Prim(Prim::UInt(n) | Prim::Int(n), endian)
+                if matches!(n, 12 | 16) && bytes.len() == n =>
+            {
+                let signed = matches!(spec.kind, Kind::Prim(Prim::Int(_), _));
+                wide_int_value(bytes, endian, signed, n * 8)
             }
             _ => expr_of(decoded.value.as_ref().unwrap()),
         }
@@ -1759,7 +1799,10 @@ fn resolve_io_handle(src: &str, env: &mut Env) -> Result<(u64, Option<u64>), Str
     if prefix == "_root" {
         return Ok((0, Some(env.root_size())));
     }
-    if prefix == "_parent" || prefix == "this" {
+    if prefix == "this"
+        || (!prefix.is_empty()
+            && prefix.split('.').all(|seg| seg.trim() == "_parent"))
+    {
         return Ok((env.io_base(), Some(env.size())));
     }
     let expr = parse_expr(prefix)?;
@@ -1913,6 +1956,11 @@ fn eval_var_action(spec: &FieldSpec, env: &mut Env) -> Result<(), String> {
         _ => Err("not a variable action".to_string()),
     }
 }
+
+/// Iteration cap for pattern-level C-style loops (mirrors the
+/// 1,000,000 cap on fn-body loops in expr.rs).
+const MAX_PATTERN_LOOP_ITERATIONS: u64 = 1_000_000;
+
 /// Evaluate one scope. Returns its nodes, the cursor after its last good
 /// field, and an optional (field name, message) for a scope that stopped.
 #[allow(clippy::too_many_arguments)]
@@ -2028,6 +2076,92 @@ fn eval_scope(
                 }
             }
             cursor = loop_cursor;
+            continue;
+        }
+        if let Kind::PatternLoop {
+            init,
+            cond,
+            step,
+            body,
+            do_while,
+        } = &spec.kind
+        {
+            env.set_pos(cursor);
+            env.push();
+            let mut loop_cursor = cursor;
+            for action in init {
+                if let Err(message) = eval_var_action(action, env) {
+                    let message = format!("line {}: {}", action.line, message);
+                    env.pop();
+                    let mut failed = node(spec, cursor, 0, None, Vec::new());
+                    failed.error = Some(message.clone());
+                    out.push(failed);
+                    return (
+                        out,
+                        cursor.saturating_sub(start),
+                        Some((spec.name.clone(), message)),
+                    );
+                }
+            }
+            let mut failure: Option<(String, String)> = None;
+            let mut iterations: u64 = 0;
+            'pattern_loop: loop {
+                if !*do_while || iterations > 0 {
+                    if let Some(cond) = cond {
+                        env.set_pos(loop_cursor);
+                        match env.eval(cond) {
+                            Ok(value) => {
+                                if !is_truthy(value) {
+                                    break;
+                                }
+                            }
+                            Err(message) => {
+                                failure = Some((
+                                    spec.name.clone(),
+                                    format!("line {}: {}", spec.line, message),
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                }
+                iterations += 1;
+                if iterations > MAX_PATTERN_LOOP_ITERATIONS {
+                    failure = Some((
+                        spec.name.clone(),
+                        format!(
+                            "pattern loop iteration limit exceeded ({} iterations) at line {}: possible infinite loop",
+                            MAX_PATTERN_LOOP_ITERATIONS, spec.line
+                        ),
+                    ));
+                    break;
+                }
+                env.push();
+                let (nodes, used, body_failure) =
+                    eval_scope(body, &[], data, loop_cursor, limit, env, types, stack);
+                env.pop();
+                out.extend(nodes);
+                loop_cursor = loop_cursor.saturating_add(used);
+                if let Some(body_failure) = body_failure {
+                    failure = Some(body_failure);
+                    break;
+                }
+                env.set_pos(loop_cursor);
+                for action in step {
+                    if let Err(message) = eval_var_action(action, env) {
+                        failure = Some((
+                            spec.name.clone(),
+                            format!("line {}: {}", action.line, message),
+                        ));
+                        break 'pattern_loop;
+                    }
+                }
+            }
+            env.pop();
+            cursor = loop_cursor;
+            if let Some(failure) = failure {
+                return (out, cursor.saturating_sub(start), Some(failure));
+            }
             continue;
         }
         // .hexpat variable actions: declarations, assignments and fn call
@@ -2592,6 +2726,10 @@ fn eval_field(
         Kind::ForIn { .. } => fail(
             node(spec, offset, 0, None, Vec::new()),
             "range-for loops are only supported in top-level pattern scopes".to_string(),
+        ),
+        Kind::PatternLoop { .. } => fail(
+            node(spec, offset, 0, None, Vec::new()),
+            "pattern loops are only supported in pattern scopes".to_string(),
         ),
         Kind::Bits(..) | Kind::Value(_) => fail(
             node(spec, offset, 0, None, Vec::new()),

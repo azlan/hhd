@@ -76,8 +76,17 @@
 //!   Enum members without a value continue from the previous member
 //!   (the first member is 0). Enum-typed fields decode their underlying
 //!   integer and carry the member label on the node (`enum_label`).
+//!   The base may also be a user type resolving to an integer: an alias
+//!   chain to a built-in, another enum, a single-integer-field wrapper
+//!   struct/union, a byte-aligned bitfield, or a `[[transform("fn")]]`
+//!   type whose transform function returns an integer-typed local or
+//!   parameter (the base must be defined before the enum). For transform
+//!   types the enum decodes as the transform *value's* fixed-width
+//!   integer, not by running the transform over the (possibly
+//!   variable-length) encoding - the RAR `vint` enum case.
 //! - Fields: `u8`/`s8`/`u16`/`s16`/`u24`/`s24`/`u32`/`s32`/`u48`/`s48`/
-//!   `u64`/`s64`, `float`, `double` (also `f32`/`f64` spellings), `bool`,
+//!   `u64`/`s64`/`u96`/`s96`/`u128`/`s128`, `float`, `double` (also
+//!   `f32`/`f64` spellings), `bool`,
 //!   `char` (1-byte text) and `char16` (2-byte UTF-16 text in the field
 //!   endianness), user struct/enum types, comma-separated declarators
 //!   (`u32 x, y;`) and arrays `Type name[expr];` whose size is a literal
@@ -176,6 +185,16 @@
 //!   (`_io.pos` here), evaluated at the field/seek point; `$[expr]`
 //!   reads the byte at that absolute stream address. `$ = expr;` moves
 //!   the cursor (a struct's used size when it seeks past its fields).
+//! - Pattern-level loops: `for (init; cond; step) { ... }` (both the
+//!   C semicolon form and the ImHex comma form, empty condition =
+//!   always true), `while (cond) { ... }` and `do { ... } while (cond);`
+//!   at the top level and inside structs/unions. Init/step segments are
+//!   declarations, assignments, `++`/`--` or calls to side-effectful
+//!   user fns; the condition is re-evaluated before every iteration in
+//!   the loop scope (capped at 1,000,000 iterations, then a clear
+//!   error). `repeat: while(...)` arrays are unaffected. Inside a loop
+//!   body `_parent` denotes the loop/iteration scope (like `for-in`
+//!   bodies), so enclosing fields are reached by plain name there.
 //! - Conditionals: `if (expr) { ... }` blocks, single-statement forms
 //!   (`if (expr) u8 x;`), `else if` chains and `else`, at the top level
 //!   and inside structs. The condition is evaluated once at the branch
@@ -190,7 +209,9 @@
 //! - Expressions are translated token-wise into the shared expression
 //!   subset ([`crate::expr`]): `&&` -> `and`, `||` -> `or`, prefix `!`
 //!   -> `not`, `true`/`false` -> `1`/`0`, `Enum::Member` -> its numeric
-//!   value, `parent.field` -> `_parent.field`, `sizeof(x)` ->
+//!   value, `parent.field` -> `_parent.field` (multi-level chains
+//!   `parent.parent.field` / `_parent._parent.field` step up one live
+//!   scope per segment), `sizeof(x)` ->
 //!   `_sizeof(x)`, `addressof(x)` -> `_offsetof(x)`, and prefix
 //!   `~x` -> `(-(x) - 1)`. Member access,
 //!   indexing, arithmetic, comparison, bitwise/shift operators,
@@ -202,20 +223,20 @@
 //! their written dimensions (`u8[4]`, `Point[count]`).
 //!
 //! Deliberately deferred (each produces a clear parse error naming the
-//! construct and its line unless noted): 'while'/'for' loop
-//! statements in struct/top-level bodies (fn-body loops are
-//! supported), 'match' in fn bodies, array/pointer/bit-slice and
+//! construct and its line unless noted): 'try'/'catch' statements in
+//! pattern bodies, 'match' in fn bodies, array/pointer/bit-slice and
 //! anonymous-type instance initializers, locals inside bitfield
 //! bodies, '++'/'--' inside expressions, the rest of the standard
 //! library beyond the subset above, string formatting
 //! ('std::format' in evaluated positions; inside '[[...]]' it is
 //! simply skipped with the attribute), templates/generics beyond
 //! the built-in 'type::Size'/'type::Magic' spellings, struct
-//! parameters, 'parent.parent' chains (translate but fail at
-//! evaluation), pointer dereference in expressions ('*p', 'p->f'),
-//! the comma operator, and 96-bit integers. 128-bit fields decode as
-//! 16-byte values; comparison and `to_s` work, arithmetic is reported as
-//! unsupported. Bitfield approximations:
+//! parameters, pointer dereference in expressions ('*p', 'p->f'),
+//! the comma operator. 96/128-bit fields decode as 12/16 raw bytes in
+//! the tree and WideInt values in expressions; comparison (signed
+//! wide fields are sign-extended for equality with negative integers)
+//! and `to_s` work, `to_i` works when the value fits an i128, and
+//! arithmetic is reported as unsupported. Bitfield approximations:
 //! nested bitfields and regular interleaved fields start at the
 //! next byte boundary, a bitfield's size rounds up to whole bytes,
 //! and bit slices cannot be placed.
@@ -1085,15 +1106,8 @@ fn classify_type(name: &str, line: usize) -> Result<TyInfo, TemplateError> {
         32 => 4,
         48 => 6,
         64 => 8,
+        96 => 12,
         128 => 16,
-        96 => {
-            return Err(err(
-                line,
-                format!(
-                    "{bits}-bit integers are not supported by the template engine yet (deferred)"
-                ),
-            ))
-        }
         _ => return Ok(TyInfo::User(name.to_string())),
     };
     let prim = if signed {
@@ -1189,6 +1203,7 @@ fn builtin_type_size(name: &str) -> Option<i128> {
                 "32" => 4,
                 "48" => 6,
                 "64" => 8,
+                "96" => 12,
                 "128" => 16,
                 _ => return None,
             }
@@ -1282,6 +1297,13 @@ struct Parser {
     ns_stack: Vec<String>,
     /// Set while consuming an attribute that contains `no_unique_address`.
     attr_no_unique: bool,
+    /// `transform("fn")` name seen in the attribute currently being
+    /// consumed (see `skip_attributes`); captured onto type definitions.
+    attr_transform: Option<String>,
+    /// Type name (qualified) -> transform function name, from
+    /// `[[transform("fn")]]` on a struct/union/bitfield definition.
+    /// Used only to resolve such a type as an enum underlying type.
+    transforms: HashMap<String, String>,
     /// Per-statement-list `if (c) break;` guards: fields after the break
     /// in the same list carry `not (c)` as an extra condition.
     break_guards: Vec<Vec<String>>,
@@ -1326,6 +1348,8 @@ impl Parser {
             fn_depth: std::cell::Cell::new(0),
             ns_stack: Vec::new(),
             attr_no_unique: false,
+            attr_transform: None,
+            transforms: HashMap::new(),
             break_guards: Vec::new(),
             assigned_names: HashSet::new(),
             cond_counter: 0,
@@ -1887,6 +1911,10 @@ impl Parser {
         let line = self.bump().line;
         self.bump(); // second '['
         let mut depth = 2i32;
+        // 'transform("fn")' capture: after the keyword, expect '(' then
+        // the function-name string.
+        let mut want_transform_paren = false;
+        let mut want_transform_name = false;
         while depth > 0 {
             let tok = self.bump();
             if matches!(tok.kind, TokKind::Eof) {
@@ -1899,6 +1927,17 @@ impl Parser {
             }
             if tok.ident() == Some("no_unique_address") {
                 self.attr_no_unique = true;
+            }
+            if want_transform_name {
+                if let TokKind::Str(s) = &tok.kind {
+                    self.attr_transform = Some(s.clone());
+                }
+                want_transform_name = false;
+            } else if want_transform_paren {
+                want_transform_name = tok.is_sym("(");
+                want_transform_paren = false;
+            } else if tok.ident() == Some("transform") {
+                want_transform_paren = true;
             }
         }
         Ok(true)
@@ -2659,7 +2698,9 @@ impl Parser {
                         "sizeof" | "size_of" if toks.get(i + 1).is_some_and(|t| t.is_sym("(")) => {
                             out.push_str("_sizeof ")
                         }
-                        "parent" if toks.get(i + 1).is_some_and(|t| t.is_sym(".")) => {
+                        "parent" => {
+                            // Bare `parent` also denotes the enclosing
+                            // scope (member chains become _parent.…).
                             out.push_str("_parent ")
                         }
                         _ => {
@@ -3011,9 +3052,7 @@ impl Parser {
                 }
                 "match" => self.parse_match(out, cond_stack)?,
                 "for" => self.parse_top_for_in(out, cond_stack)?,
-                "while" | "do" => {
-                    return Err(err(tok.line, "loops are not supported in this hexpat subset yet (deferred)"))
-                }
+                "while" | "do" => self.parse_pattern_loop_stmt(out, cond_stack)?,
                 "break" => {
                     self.bump();
                     self.expect_sym(";", "after 'break'")?;
@@ -3086,7 +3125,7 @@ impl Parser {
         let header = self.toks[open + 1..close].to_vec();
         self.pos = close + 1;
         let Some((var, iterable)) = self.split_for_in(&header, line, "pattern")? else {
-            return Err(err(line, "only 'for (x in array)' loops are supported in pattern bodies (deferred)"));
+            return self.finish_pattern_for(out, cond_stack, &header, line);
         };
         self.expect_sym("{", "to open the range-for body")?;
         let mut body = Vec::new();
@@ -3107,6 +3146,292 @@ impl Parser {
         );
         out.push(spec);
         Ok(())
+    }
+
+    /// Finish a C-style pattern `for (init; cond; step)` (or the ImHex
+    /// comma form `(init, cond, step)`) whose header tokens were already
+    /// collected by parse_top_for_in.
+    fn finish_pattern_for(
+        &mut self,
+        out: &mut Vec<FieldSpec>,
+        cond_stack: &[String],
+        header: &[Token],
+        line: usize,
+    ) -> Result<(), TemplateError> {
+        let semi_parts = split_top_level(header, &[";"]);
+        let (init_toks, cond_toks, step_segs): (Vec<Token>, Vec<Token>, Vec<Vec<Token>>) =
+            if semi_parts.len() > 1 {
+                let mut parts = semi_parts;
+                if parts.len() == 4 && parts[3].is_empty() {
+                    parts.pop();
+                }
+                if parts.len() != 3 {
+                    return Err(err(
+                        line,
+                        "'for' loop needs init, condition and step parts separated by ';' (or ',')",
+                    ));
+                }
+                let step = split_top_level(&parts[2], &[","]);
+                (parts[0].clone(), parts[1].clone(), step)
+            } else {
+                let parts = split_top_level(header, &[","]);
+                if parts.len() < 3 {
+                    return Err(err(
+                        line,
+                        "'for' loop needs init, condition and step parts separated by ';' (or ',')",
+                    ));
+                }
+                (parts[0].clone(), parts[1].clone(), parts[2..].to_vec())
+            };
+        let cond = if cond_toks.is_empty() {
+            None
+        } else {
+            let src = self.tokens_to_src(&cond_toks, None)?;
+            Some(self.parse_expr_src(&src, line, "for-loop condition")?)
+        };
+        let init = self.pattern_loop_segment_specs(&init_toks, line, "for-loop init")?;
+        let mut step = Vec::new();
+        for seg in &step_segs {
+            step.extend(self.pattern_loop_segment_specs(seg, line, "for-loop step")?);
+        }
+        let mut body = Vec::new();
+        self.parse_branch(&mut body, cond_stack)?;
+        let condition = self.build_condition(cond_stack, line)?;
+        out.push(field_spec(
+            "for".to_string(),
+            "for".to_string(),
+            Kind::PatternLoop {
+                init,
+                cond,
+                step,
+                body,
+                do_while: false,
+            },
+            None,
+            condition,
+            line,
+        ));
+        Ok(())
+    }
+
+    /// `while (cond) { ... }` / `do { ... } while (cond);` in a pattern
+    /// body: the body fields decode repeatedly while the condition holds
+    /// (evaluated in the loop scope before each iteration; do-while runs
+    /// the body once first).
+    fn parse_pattern_loop_stmt(
+        &mut self,
+        out: &mut Vec<FieldSpec>,
+        cond_stack: &[String],
+    ) -> Result<(), TemplateError> {
+        let line = self.bump().line; // 'while' / 'do'
+        let keyword = if self.toks[self.pos - 1].ident() == Some("do") {
+            "do"
+        } else {
+            "while"
+        };
+        let mut body = Vec::new();
+        let cond_toks: Vec<Token> = if keyword == "do" {
+            self.parse_branch(&mut body, cond_stack)?;
+            if !self.eat_ident("while") {
+                let tok = self.peek().clone();
+                return Err(err(
+                    tok.line,
+                    "expected 'while' after the 'do' body in a pattern loop",
+                ));
+            }
+            let toks = self.collect_paren_cond(line, "do-while condition")?;
+            self.eat_sym(";");
+            toks
+        } else {
+            let toks = self.collect_paren_cond(line, "while condition")?;
+            self.parse_branch(&mut body, cond_stack)?;
+            toks
+        };
+        let src = self.tokens_to_src(&cond_toks, None)?;
+        let cond = self.parse_expr_src(&src, line, "pattern-loop condition")?;
+        let condition = self.build_condition(cond_stack, line)?;
+        out.push(field_spec(
+            keyword.to_string(),
+            keyword.to_string(),
+            Kind::PatternLoop {
+                init: Vec::new(),
+                cond: Some(cond),
+                step: Vec::new(),
+                body,
+                do_while: keyword == "do",
+            },
+            None,
+            condition,
+            line,
+        ));
+        Ok(())
+    }
+
+    /// `( expr )` at the cursor as raw tokens (condition must be non-empty).
+    fn collect_paren_cond(
+        &mut self,
+        line: usize,
+        what: &str,
+    ) -> Result<Vec<Token>, TemplateError> {
+        if !self.at_sym("(") {
+            let tok = self.peek().clone();
+            return Err(err(
+                tok.line,
+                format!("expected '(' before the {what}, found '{}'", tok.text()),
+            ));
+        }
+        self.bump();
+        let toks = self.collect_until(&[")"])?;
+        if toks.is_empty() {
+            return Err(err(line, format!("empty {what} in pattern loop")));
+        }
+        self.expect_sym(")", "to close the pattern-loop condition")?;
+        Ok(toks)
+    }
+
+    /// One loop init/step segment as zero or one variable-action spec:
+    /// a declaration (`Type name [= expr]`), an assignment or `++`/`--`
+    /// (`i = expr`, `i += 1`, `i++`, `++i`), or a call to a side-effectful
+    /// user fn. Anything else is a clear parse error.
+    fn pattern_loop_segment_specs(
+        &mut self,
+        seg: &[Token],
+        line: usize,
+        what: &str,
+    ) -> Result<Vec<FieldSpec>, TemplateError> {
+        if seg.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(word) = seg.first().and_then(|t| t.ident()) {
+            if matches!(word, "return" | "break" | "continue") {
+                return Err(err(
+                    line,
+                    format!("'{word}' is not supported in a pattern-loop {what}"),
+                ));
+            }
+        }
+        let one = self.parse_expr_src("1", line, "increment")?;
+        // Prefix '++x' / '--x'.
+        if seg.len() == 2 && seg[1].ident().is_some() && (seg[0].is_sym("++") || seg[0].is_sym("--")) {
+            let op = if seg[0].is_sym("++") { AssignOp::Add } else { AssignOp::Sub };
+            let name = seg[1].ident().unwrap().to_string();
+            return Ok(vec![field_spec(
+                name.clone(),
+                name,
+                Kind::VarAssign {
+                    target: AssignTarget::Var(seg[1].ident().unwrap().to_string()),
+                    op,
+                    expr: one,
+                },
+                None,
+                None,
+                line,
+            )]);
+        }
+        // Postfix 'x++' / 'a.b--' / 'arr[i]++'.
+        if let Some(last) = seg.last() {
+            if last.is_sym("++") || last.is_sym("--") {
+                if let Some(target) = self.target_from_tokens(&seg[..seg.len() - 1], line)? {
+                    let op = if last.is_sym("++") { AssignOp::Add } else { AssignOp::Sub };
+                    let name = target.describe();
+                    return Ok(vec![field_spec(
+                        name.clone(),
+                        name,
+                        Kind::VarAssign { target, op, expr: one },
+                        None,
+                        None,
+                        line,
+                    )]);
+                }
+            }
+        }
+        if let Some((idx, op)) = find_assign_op(seg) {
+            let lhs = &seg[..idx];
+            if let Some(target) = self.target_from_tokens(lhs, line)? {
+                if seg.len() < idx + 2 {
+                    return Err(err(line, format!("malformed assignment in pattern-loop {what}")));
+                }
+                let src = self.tokens_to_src(&seg[idx + 1..], None)?;
+                let expr = self.parse_expr_src(&src, line, "pattern-loop assignment")?;
+                let name = target.describe();
+                return Ok(vec![field_spec(
+                    name.clone(),
+                    name,
+                    Kind::VarAssign { target, op, expr },
+                    None,
+                    None,
+                    line,
+                )]);
+            }
+            // 'Type name = expr;' declaration.
+            if op != AssignOp::Set {
+                return Err(err(line, format!("compound assignment in a declaration in pattern-loop {what} is not supported")));
+            }
+            if lhs.iter().any(|t| t.is_sym("[")) {
+                return Err(err(line, format!("array declarations in a pattern-loop {what} are not supported")));
+            }
+            let name_idx = lhs.iter().rposition(|t| t.ident().is_some()).ok_or_else(|| {
+                err(line, format!("malformed local declaration in pattern-loop {what}"))
+            })?;
+            let name = lhs[name_idx].ident().unwrap().to_string();
+            let ty_name = fn_decl_ty_name(&lhs[..name_idx]);
+            if ty_name.is_empty() || seg.len() < idx + 2 {
+                return Err(err(line, format!("malformed local declaration in pattern-loop {what}")));
+            }
+            let ty = self.var_type_of_name(&ty_name, line)?;
+            let src = self.tokens_to_src(&seg[idx + 1..], None)?;
+            let init_expr = self.parse_expr_src(&src, line, "pattern-loop initializer")?;
+            return Ok(vec![field_spec(
+                name.clone(),
+                ty_name,
+                Kind::VarDecl { ty, init: Some(init_expr) },
+                None,
+                None,
+                line,
+            )]);
+        }
+        // Call to a side-effectful user fn (other calls are ignored,
+        // like call statements in pattern bodies).
+        if let Some(qual) = leading_call_qual(seg) {
+            if let Some(def) = self.fns.get(&qual).cloned() {
+                if self.fn_is_side_effectful(&qual, &def) {
+                    self.compile_fn_body(&qual, &def, line)?;
+                    let src = self.tokens_to_src(seg, None)?;
+                    let expr = self.parse_expr_src(&src, line, "pattern-loop call")?;
+                    let short = qual.rsplit("::").next().unwrap_or(&qual).to_string();
+                    return Ok(vec![field_spec(
+                        short.clone(),
+                        "fn".to_string(),
+                        Kind::FnCall(expr),
+                        None,
+                        None,
+                        line,
+                    )]);
+                }
+            }
+            return Ok(Vec::new());
+        }
+        // 'Type name;' declaration without an initializer.
+        if seg.len() >= 2 && seg.iter().all(|t| t.ident().is_some() || t.is_sym("::")) {
+            let name_idx = seg.iter().rposition(|t| t.ident().is_some()).unwrap();
+            let name = seg[name_idx].ident().unwrap().to_string();
+            let ty_name = fn_decl_ty_name(&seg[..name_idx]);
+            let ty = self.var_type_of_name(&ty_name, line)?;
+            return Ok(vec![field_spec(
+                name.clone(),
+                ty_name,
+                Kind::VarDecl { ty, init: None },
+                None,
+                None,
+                line,
+            )]);
+        }
+        Err(err(
+            line,
+            format!(
+                "unsupported statement in pattern-loop {what}: expected a declaration, assignment, '++'/'--', or call"
+            ),
+        ))
     }
 
     /// Split a `for` header into its range variable and iterable expression
@@ -3516,9 +3841,11 @@ impl Parser {
     fn var_type_of_ty(&self, ty: &TyInfo) -> VarType {
         match ty {
             TyInfo::Prim(prim) => match prim {
-                // 128-bit variables keep the engine's i128; the full
+                // 96/128-bit variables keep the engine's i128; the full
                 // unsigned range is only available to decoded fields.
-                Prim::UInt(16) | Prim::Int(16) => VarType::Any,
+                Prim::UInt(12) | Prim::UInt(16) | Prim::Int(12) | Prim::Int(16) => {
+                    VarType::Any
+                }
                 Prim::UInt(n) => VarType::UInt((*n * 8) as u32),
                 Prim::Int(n) => VarType::SInt((*n * 8) as u32),
                 Prim::Float(n) => VarType::Float((*n * 8) as u32),
@@ -3552,9 +3879,8 @@ impl Parser {
             return Ok(VarType::Any);
         }
         // 96/128-bit *variables* (zip's find_eocd offsets) hold plain
-        // engine integers here; 128-bit *fields* stay deferred in
-        // classify_named, since the engine's integer fields top out at
-        // 8 bytes.
+        // engine integers here; 96/128-bit *fields* decode as wide
+        // integers (raw bytes in the tree, WideInt in expressions).
         if matches!(
             type_name,
             "u96" | "s96" | "u128" | "s128" | "leu96" | "les96" | "leu128" | "les128" | "beu96"
@@ -5826,7 +6152,11 @@ impl Parser {
         self.depth -= 1;
         result?;
         self.expect_sym("}", "to close the struct body")?;
+        self.attr_transform = None;
         self.skip_all_attributes()?;
+        if let Some(f) = self.attr_transform.take() {
+            self.transforms.insert(qualified.clone(), f);
+        }
         self.expect_sym(";", "after the struct definition")?;
         let (fields, instances) = match &parent {
             Some(p) => {
@@ -6087,7 +6417,11 @@ impl Parser {
         self.depth -= 1;
         result?;
         self.expect_sym("}", "to close the union body")?;
+        self.attr_transform = None;
         self.skip_all_attributes()?;
+        if let Some(f) = self.attr_transform.take() {
+            self.transforms.insert(qualified.clone(), f);
+        }
         self.expect_sym(";", "after the union definition")?;
         if fields.is_empty() {
             return Err(err(
@@ -6141,7 +6475,11 @@ impl Parser {
         self.depth -= 1;
         let fields = result?;
         self.expect_sym("}", "to close the bitfield body")?;
+        self.attr_transform = None;
         self.skip_all_attributes()?;
+        if let Some(f) = self.attr_transform.take() {
+            self.transforms.insert(qualified.clone(), f);
+        }
         self.expect_sym(";", "after the bitfield definition")?;
         if fields.is_empty() {
             return Err(err(
@@ -6298,6 +6636,176 @@ impl Parser {
         Ok(fields)
     }
 
+    /// Integer primitive a user type resolves to as an enum underlying
+    /// type, with its endianness when the type itself carries one:
+    /// another enum's primitive, a `[[transform("fn")]]` type whose
+    /// transform function returns an integer-typed local/parameter, a
+    /// wrapper struct/union with a single unconditional integer field,
+    /// or a byte-aligned bitfield. `None` when the name is not a known
+    /// user type or none of those shapes apply.
+    ///
+    /// Note the encoded size is not honoured for transform types: an
+    /// enum over a transform type (RAR's variable-length `vint`) decodes
+    /// as the transform *value's* fixed-width integer, not by running
+    /// the transform over the variable-length encoding.
+    fn user_type_integer_prim(&self, base: &str) -> Option<(Prim, Option<Endian>)> {
+        let ultimate = self.alias_ultimate(base).unwrap_or_else(|| base.to_string());
+        if let Some(key) = self.find_enum_key(&ultimate) {
+            let def = self.enums.get(&key)?;
+            return Some((def.prim, Some(def.endian)));
+        }
+        let key = self.find_type_key(&ultimate)?;
+        let def = self.types.get(&key)?;
+        // Transform type: infer the integer type from the transform fn.
+        let transform_fn = self
+            .transforms
+            .get(&key)
+            .or_else(|| self.transforms.get(&ultimate))
+            .or_else(|| {
+                self.transforms
+                    .iter()
+                    .find(|(k, _)| k.ends_with(&format!("::{ultimate}")))
+                    .map(|(_, v)| v)
+            });
+        if let Some(fn_name) = transform_fn {
+            let fn_def = self
+                .fns
+                .get(fn_name)
+                .or_else(|| {
+                    self.fns
+                        .iter()
+                        .find(|(k, _)| k.ends_with(&format!("::{fn_name}")))
+                        .map(|(_, v)| v)
+                });
+            if let Some(prim) = fn_def.and_then(|d| self.transform_return_prim(d)) {
+                return Some((prim, None));
+            }
+        }
+        // Wrapper struct/union: a single unconditional integer field.
+        let plain_int = |f: &FieldSpec| -> Option<(Prim, Endian)> {
+            if f.count.is_some()
+                || f.condition.is_some()
+                || f.repeat_count.is_some()
+                || f.repeat_eos
+                || f.repeat_until.is_some()
+                || f.repeat_while.is_some()
+                || f.place.is_some()
+                || f.pointer.is_some()
+            {
+                return None;
+            }
+            match &f.kind {
+                Kind::Prim(p @ (Prim::UInt(_) | Prim::Int(_)), e) => Some((*p, *e)),
+                Kind::Prim(Prim::Bool, e) => Some((Prim::Bool, *e)),
+                _ => None,
+            }
+        };
+        let ints: Vec<(Prim, Endian)> = def.fields.iter().filter_map(plain_int).collect();
+        let decodable = def
+            .fields
+            .iter()
+            .filter(|f| {
+                !matches!(
+                    f.kind,
+                    Kind::VarDecl { .. }
+                        | Kind::VarAssign { .. }
+                        | Kind::Seek(_)
+                        | Kind::FnCall(_)
+                )
+            })
+            .count();
+        if ints.len() == 1 && decodable == 1 {
+            let (prim, endian) = ints[0];
+            return Some((prim, Some(endian)));
+        }
+        // Byte-aligned bitfield (all members are bit slices).
+        if !def.fields.is_empty()
+            && def.fields.iter().all(|f| matches!(f.kind, Kind::Bits(..)))
+        {
+            let total: usize = def
+                .fields
+                .iter()
+                .map(|f| match f.kind {
+                    Kind::Bits(bits, _, _) => bits,
+                    _ => 0,
+                })
+                .sum();
+            if total > 0 && total % 8 == 0 && total <= 128 {
+                return Some((Prim::UInt(total / 8), None));
+            }
+        }
+        None
+    }
+
+    /// Integer primitive a transform function returns, from its
+    /// `return` statement: a returned local/parameter declared with an
+    /// integer type, or a `Type(expr)` cast. `None` otherwise.
+    fn transform_return_prim(&self, def: &FnDef) -> Option<Prim> {
+        let int_prim = |ty_name: &str, line: usize| -> Option<Prim> {
+            let ty_name = ty_name
+                .strip_prefix("le")
+                .or_else(|| ty_name.strip_prefix("be"))
+                .unwrap_or(ty_name);
+            match self.classify_named(ty_name.trim(), line).ok()?.0 {
+                TyInfo::Prim(p @ (Prim::UInt(_) | Prim::Int(_))) => Some(p),
+                TyInfo::Bool => Some(Prim::Bool),
+                TyInfo::Char(elem) => Some(Prim::UInt(elem as usize)),
+                _ => None,
+            }
+        };
+        let segments = split_fn_segments(&def.body);
+        for (idx, seg) in segments.iter().enumerate() {
+            if seg.first().and_then(|t| t.ident()) != Some("return") || seg.len() < 2 {
+                continue;
+            }
+            let rest = &seg[1..];
+            // 'return Type(expr);' cast form.
+            if rest.len() >= 3 && rest[1].is_sym("(") {
+                let mut ty_name = String::new();
+                for t in &rest[..1] {
+                    ty_name.push_str(&t.text());
+                }
+                if let Some(p) = int_prim(&ty_name, seg[1].line) {
+                    return Some(p);
+                }
+            }
+            // 'return name;' with name a parameter or earlier local.
+            if rest.len() == 1 {
+                if let Some(name) = rest[0].ident() {
+                    for param in &def.params {
+                        if param.name == name {
+                            if let Some(p) = int_prim(&param.ty_name, rest[0].line) {
+                                return Some(p);
+                            }
+                        }
+                    }
+                    for prev in &segments[..idx] {
+                        let Some((assign_at, _op)) = find_assign_op(prev) else {
+                            continue;
+                        };
+                        if assign_at == 0 {
+                            continue;
+                        }
+                        let lhs = &prev[..assign_at];
+                        let Some(name_idx) =
+                            lhs.iter().rposition(|t| t.ident().is_some())
+                        else {
+                            continue;
+                        };
+                        if lhs[name_idx].ident() == Some(name) {
+                            let ty_name = fn_decl_ty_name(&lhs[..name_idx]);
+                            if let Some(p) = int_prim(&ty_name, prev[0].line) {
+                                return Some(p);
+                            }
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        None
+    }
+
     /// Parse an optional `le`/`be` prefix plus the enum underlying type.
     fn parse_enum_base(&mut self) -> Result<(Prim, Endian), TemplateError> {
         let mut explicit_endian: Option<Endian> = None;
@@ -6321,10 +6829,21 @@ impl Parser {
             )),
             TyInfo::Bool => Ok((Prim::Bool, endian)),
             TyInfo::Char(elem) => Ok((Prim::UInt(elem as usize), endian)),
-            TyInfo::User(_) => Err(err(
-                line,
-                format!("enum underlying type '{base}' must be a built-in integer type"),
-            )),
+            TyInfo::User(_) => match self.user_type_integer_prim(&base) {
+                Some((prim, type_endian)) => Ok((
+                    prim,
+                    explicit_endian
+                        .or(alias_endian)
+                        .or(type_endian)
+                        .unwrap_or(self.endian),
+                )),
+                None => Err(err(
+                    line,
+                    format!(
+                        "enum underlying type '{base}' must be a built-in integer type or a user type resolving to one (a single-integer-field wrapper, a byte-aligned bitfield, another enum, or a transform type returning an integer); '{base}' does not resolve to an integer type (user types must be defined before the enum)"
+                    ),
+                )),
+            },
             TyInfo::RawBytes(_, _) => Err(err(
                 line,
                 format!("enum underlying type '{base}' must be a built-in integer type"),
@@ -6527,6 +7046,11 @@ impl Parser {
                 self.fixup_kind(&mut pointee.kind, &mut pointee.enum_labels, pointee.line)?;
             }
             if let Kind::ForIn { body, .. } = &mut spec.kind {
+                self.fixup_fields(body)?;
+            }
+            if let Kind::PatternLoop { init, step, body, .. } = &mut spec.kind {
+                self.fixup_fields(init)?;
+                self.fixup_fields(step)?;
                 self.fixup_fields(body)?;
             }
         }
@@ -7133,6 +7657,75 @@ File file;
         let kinds = field(&other.fields[0], "kinds");
         assert_eq!(kinds.children[0].value, Some(TemplateValue::UInt(0x7F)));
         assert_eq!(kinds.children[0].enum_label, None);
+    }
+
+    #[test]
+    fn enum_base_resolves_alias_wrapper_transform_and_enum() {
+        // Alias to a single-integer-field wrapper struct.
+        let src = r##"
+struct Wrap { u16 v; };
+using AliasWrap = Wrap;
+enum E : AliasWrap { A = 0x1234 };
+struct S { E e; };
+S s;
+"##;
+        let tree = parse_hexpat(src).unwrap().apply(&[0x34, 0x12]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let e = field(&tree.fields[0], "e");
+        assert_eq!(e.len, 2);
+        assert_eq!(e.value, Some(TemplateValue::UInt(0x1234)));
+        assert_eq!(e.enum_label.as_deref(), Some("A"));
+
+        // Transform type (varint-style): the enum decodes as the
+        // transform function's return-value width (u64 here), the
+        // documented approximation for variable-length encodings.
+        let src2 = r##"
+struct vint2 {
+    u8 data[while (std::mem::read_unsigned($, 1) & 0x80 != 0)];
+    u8 last;
+} [[sealed, transform("vint2_value")]];
+fn vint2_value(vint2 vi) {
+    u64 value = 0;
+    return value;
+};
+enum E2 : vint2 { One = 1, Two = 2 };
+E2 e;
+"##;
+        let mut data = vec![2u8];
+        data.extend_from_slice(&[0u8; 7]);
+        let tree2 = parse_hexpat(src2).unwrap().apply(&data);
+        assert!(tree2.errors.is_empty(), "{:?}", tree2.errors);
+        let e2 = &tree2.fields[0];
+        assert_eq!(e2.len, 8);
+        assert_eq!(e2.value, Some(TemplateValue::UInt(2)));
+        assert_eq!(e2.enum_label.as_deref(), Some("Two"));
+
+        // Another enum as the underlying type.
+        let src3 = "enum Base : u8 { X = 3 };
+enum Derived : Base { Y = 3 };
+Derived d;
+";
+        let tree3 = parse_hexpat(src3).unwrap().apply(&[3]);
+        assert!(tree3.errors.is_empty(), "{:?}", tree3.errors);
+        assert_eq!(tree3.fields[0].enum_label.as_deref(), Some("Y"));
+
+        // A multi-field struct does not resolve to an integer type.
+        let bad = "struct Pair { u8 a; u8 b; };
+enum E : Pair { A = 1 };
+";
+        let err = parse_hexpat(bad).unwrap_err();
+        assert!(
+            err.message.contains("does not resolve to an integer type"),
+            "{err}"
+        );
+        // An unknown type still fails with a clear message.
+        let bad2 = "enum E : Nope { A = 1 };
+";
+        let err2 = parse_hexpat(bad2).unwrap_err();
+        assert!(
+            err2.message.contains("must be a built-in integer type or a user type"),
+            "{err2}"
+        );
     }
 
     #[test]
@@ -8181,6 +8774,31 @@ Rec r;
     }
 
     #[test]
+    fn parent_parent_chains_in_nested_and_repeated_scopes() {
+        // Three levels up from a repeated element: parent is the
+        // enclosing L2 scope, parent.parent the L1 scope and
+        // parent.parent.parent the root scope.
+        let src = r##"
+struct L3 {
+    u8 v;
+    if (parent.parent.parent.root_marker == 9) { u8 hit; }
+    if (parent.mid_tag == 5) { u8 hit_mid; }
+};
+struct L2 { u8 mid_tag; L3 items[2]; };
+struct L1 { L2 l2; };
+u8 root_marker;
+L1 l1;
+"##;
+        let data = [9, 5, 1, 0xA0, 0xA1, 2, 0xB0, 0xB1];
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let text = format!("{:?}", tree);
+        for needle in ["hit", "hit_mid"] {
+            assert!(text.matches(needle).count() >= 2, "{text}");
+        }
+    }
+
+    #[test]
     fn deferred_constructs_fail_with_clear_errors() {
         // Pointers and placement are supported now (dedicated tests
         // above); the snippets they used to reject must parse.
@@ -8838,6 +9456,116 @@ if (big.to_s() == "258") { u8 text_ok; }
         let tree3 = parse_hexpat(src3).unwrap().apply(&data);
         let joined = tree3.errors.join("\n");
         assert!(joined.contains("128-bit arithmetic is not supported"), "{joined}");
+    }
+
+    #[test]
+    fn pattern_level_c_loops_decode_repeated_fields() {
+        // C form: the loop counter sizes body fields per iteration.
+        let src = r##"
+u8 n;
+for (u32 i = 0; i < n; i++) { u8 item; u8 payload[i]; }
+"##;
+        let tree = parse_hexpat(src).unwrap().apply(&[2, 0xA0, 0xB0, 0xC0]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let items: Vec<_> = tree.fields.iter().filter(|f| f.name == "item").collect();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].value, Some(TemplateValue::UInt(0xA0)));
+        assert_eq!(items[1].value, Some(TemplateValue::UInt(0xB0)));
+        assert_eq!(items[1].offset, 2);
+        let payloads: Vec<_> = tree.fields.iter().filter(|f| f.name == "payload").collect();
+        assert_eq!(payloads[0].len, 0);
+        assert_eq!(payloads[1].len, 1);
+        assert_eq!(tree.consumed, 4);
+
+        // ImHex comma form with += step and assignment init on a
+        // variable declared before the loop.
+        let src2 = r##"
+u32 i = 99;
+for (i = 0, i < 3, i += 1) { u8 x; }
+u8 tail;
+"##;
+        let tree2 = parse_hexpat(src2).unwrap().apply(&[1, 2, 3, 4]);
+        assert!(tree2.errors.is_empty(), "{:?}", tree2.errors);
+        assert_eq!(tree2.fields.iter().filter(|f| f.name == "x").count(), 3);
+        assert_eq!(tree2.fields.iter().find(|f| f.name == "tail").unwrap().value, Some(TemplateValue::UInt(4)));
+
+        // while: body assignments drive the condition.
+        let src3 = r##"
+u8 remaining = 2;
+while (remaining > 0) { u8 chunk; remaining -= 1; }
+u8 tail;
+"##;
+        let tree3 = parse_hexpat(src3).unwrap().apply(&[0xA0, 0xB0, 0xFF]);
+        assert!(tree3.errors.is_empty(), "{:?}", tree3.errors);
+        assert_eq!(tree3.fields.iter().filter(|f| f.name == "chunk").count(), 2);
+        assert_eq!(tree3.fields.iter().find(|f| f.name == "tail").unwrap().value, Some(TemplateValue::UInt(0xFF)));
+
+        // do-while runs the body once even when the condition is false;
+        // and a loop inside a struct body works the same way.
+        let src4 = r##"
+struct S {
+    u8 flag;
+    do { u8 once; } while (flag != 0);
+    for (u32 j = 0; j < 2; j++) u8 v;
+};
+S s;
+"##;
+        let tree4 = parse_hexpat(src4).unwrap().apply(&[0, 0xA0, 1, 2]);
+        assert!(tree4.errors.is_empty(), "{:?}", tree4.errors);
+        let s = &tree4.fields[0];
+        assert_eq!(field(s, "once").value, Some(TemplateValue::UInt(0xA0)));
+        assert_eq!(s.children.iter().filter(|f| f.name == "v").count(), 2);
+
+        // The iteration cap stops an infinite loop with a clear error.
+        let src5 = "while (1) {}\n";
+        let tree5 = parse_hexpat(src5).unwrap().apply(&[]);
+        let joined = tree5.errors.join("\n");
+        assert!(joined.contains("pattern loop iteration limit exceeded"), "{joined}");
+    }
+
+    #[test]
+    fn u96_fields_decode_compare_and_stringify() {
+        // 96-bit fields mirror 128-bit ones: raw 12 bytes in the public
+        // tree, WideInt in expressions (compare / to_s / to_i).
+        let src = "u96 big;\nif (big == 0x0102) { u8 matched; }\nif (big.to_s() == \"258\") { u8 text_ok; }\nif (big.to_i() == 258) { u8 int_ok; }\n";
+        let mut data = vec![0x02u8, 0x01];
+        data.extend_from_slice(&[0u8; 10]);
+        data.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let big = tree.fields.iter().find(|f| f.name == "big").unwrap();
+        assert_eq!(big.value, Some(TemplateValue::Bytes(data[..12].to_vec())));
+        assert_eq!(big.len, 12);
+        assert!(tree.fields.iter().any(|f| f.name == "matched"));
+        assert!(tree.fields.iter().any(|f| f.name == "text_ok"));
+        assert!(tree.fields.iter().any(|f| f.name == "int_ok"));
+        // Big-endian 96-bit fields use the same expression value.
+        let src2 = "be u96 big;\nif (big == 0x0102) { u8 matched; }\n";
+        let mut be = vec![0u8; 10];
+        be.extend_from_slice(&[0x01, 0x02, 0xAA]);
+        let tree2 = parse_hexpat(src2).unwrap().apply(&be);
+        assert!(tree2.errors.is_empty(), "{:?}", tree2.errors);
+        assert!(tree2.fields.iter().any(|f| f.name == "matched"));
+        // Signed 96-bit fields sign-extend for equality with negatives.
+        let src3 = "s96 neg;\nif (neg == -1) { u8 matched; }\n";
+        let tree3 = parse_hexpat(src3).unwrap().apply(&[0xFF; 13]);
+        assert!(tree3.errors.is_empty(), "{:?}", tree3.errors);
+        assert!(tree3.fields.iter().any(|f| f.name == "matched"));
+        // Array elements bind as wide values too (node_expr path).
+        let src4 = "struct S { u96 items[1]; };\nS s;\nif (s.items[0] == 0x0102) { u8 matched; }\n";
+        let tree4 = parse_hexpat(src4).unwrap().apply(&data);
+        assert!(tree4.errors.is_empty(), "{:?}", tree4.errors);
+        assert!(tree4.fields.iter().any(|f| f.name == "matched"));
+        // Arithmetic on wide values reports a clear error, not truncation.
+        let src5 = "u96 big;\nif (big + 1) { u8 nope; }\n";
+        let tree5 = parse_hexpat(src5).unwrap().apply(&data);
+        let joined = tree5.errors.join("\n");
+        assert!(joined.contains("128-bit arithmetic is not supported"), "{joined}");
+        // sizeof(u96) is 12.
+        let src6 = "u8 buf[sizeof(u96)];\n";
+        let tree6 = parse_hexpat(src6).unwrap().apply(&[0u8; 12]);
+        assert!(tree6.errors.is_empty(), "{:?}", tree6.errors);
+        assert_eq!(tree6.fields[0].len, 12);
     }
 
     #[test]

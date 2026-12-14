@@ -107,7 +107,9 @@ impl fmt::Display for Value {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Scope {
     Root,
-    Parent,
+    /// `_parent` chains: the payload is how many live scopes to step
+    /// up from the innermost (1 = the immediate parent scope).
+    Parent(u32),
     This,
     Io,
 }
@@ -116,7 +118,7 @@ impl Scope {
     fn keyword(self) -> &'static str {
         match self {
             Self::Root => "_root",
-            Self::Parent => "_parent",
+            Self::Parent(_) => "_parent",
             Self::This => "this",
             Self::Io => "_io",
         }
@@ -580,12 +582,24 @@ impl Parser {
                 "false" => Ok(Node::Bool(false)),
                 "not" => Ok(Node::Not(Box::new(self.parse_bp(35)?))),
                 "_root" | "_parent" | "this" | "_io" => {
-                    let scope = match w.as_str() {
+                    let mut scope = match w.as_str() {
                         "_root" => Scope::Root,
-                        "_parent" => Scope::Parent,
+                        "_parent" => Scope::Parent(1),
                         "this" => Scope::This,
                         _ => Scope::Io,
                     };
+                    // Multi-level `_parent._parent.…` chains: each extra
+                    // `.` + `_parent` segment steps one more scope up.
+                    if let Scope::Parent(levels) = &mut scope {
+                        while self.peek() == Some(&Tok::Sym(".".to_string()))
+                            && self.toks.get(self.pos + 1)
+                                == Some(&Tok::Word("_parent".to_string()))
+                        {
+                            self.take();
+                            self.take();
+                            *levels += 1;
+                        }
+                    }
                     if self.peek() == Some(&Tok::Sym(".".to_string())) {
                         self.take();
                         let field = match self.take() {
@@ -1379,11 +1393,18 @@ impl Env {
         match scope {
             Scope::Root => Ok(0),
             Scope::This => Ok(self.scope_id()),
-            Scope::Parent => {
-                if self.stack.len() < 2 {
-                    return Err("no parent scope".into());
+            Scope::Parent(levels) => {
+                let levels = levels as usize;
+                if self.stack.len() <= levels {
+                    return Err(if levels == 1 {
+                        "no parent scope".into()
+                    } else {
+                        format!(
+                            "not enough enclosing scopes for a '_parent' chain of {levels} levels"
+                        )
+                    });
                 }
-                Ok(self.stack[self.stack.len() - 2])
+                Ok(self.stack[self.stack.len() - 1 - levels])
             }
             Scope::Io => unreachable!(),
         }
@@ -1478,12 +1499,24 @@ impl Env {
                     format!("unknown identifier '{}.{name}' in _offsetof", scope.keyword())
                 })?
             }
-            Node::Scope(Scope::This) => self
-                .scope_offsets
-                .get(self.scope_id())
-                .copied()
-                .flatten()
-                .ok_or_else(|| "cannot take _offsetof(this): scope offset is unknown".to_string())?,
+            Node::Scope(scope) => {
+                if *scope == Scope::Io {
+                    return Err(
+                        "cannot take _offsetof(_io): not a scope".to_string()
+                    );
+                }
+                let idx = self.scope_index(*scope)?;
+                self.scope_offsets
+                    .get(idx)
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| {
+                        format!(
+                            "cannot take _offsetof({}): scope offset is unknown",
+                            scope.keyword()
+                        )
+                    })?
+            }
             Node::Member { base, field } => match self.eval_node(base)? {
                 Value::Struct(s) => {
                     if let Some(n) = s.offsets.get(field).copied() {
@@ -3125,6 +3158,25 @@ mod tests {
         env.pop();
         assert_eq!(parse_expr("_root.x").unwrap().eval(&mut env).unwrap(), Value::Int(3));
         assert!(parse_expr("_parent.y").unwrap().eval(&mut env).is_err());
+    }
+
+    #[test]
+    fn parent_chain_resolution() {
+        let mut env = Env::new(100);
+        env.set("x", Value::Int(3));
+        env.set_size("x", 9);
+        env.push();
+        env.set("y", Value::Int(4));
+        env.push();
+        env.set("z", Value::Int(5));
+        assert_eq!(parse_expr("_parent._parent.x").unwrap().eval(&mut env).unwrap(), Value::Int(3));
+        assert_eq!(parse_expr("_parent.y").unwrap().eval(&mut env).unwrap(), Value::Int(4));
+        assert_eq!(parse_expr("_parent._parent.x + _parent.y + z").unwrap().eval(&mut env).unwrap(), Value::Int(12));
+        // One level too many is a clear error, not a panic.
+        let err = parse_expr("_parent._parent._parent.x").unwrap().eval(&mut env).unwrap_err();
+        assert!(err.contains("not enough enclosing scopes"), "{err}");
+        // _sizeof/_offsetof follow the same chain.
+        assert_eq!(parse_expr("_sizeof(_parent._parent.x)").unwrap().eval(&mut env).unwrap(), Value::Int(9));
     }
 
     fn expr_plain_error(env: &mut Env, src: &str) -> bool {
