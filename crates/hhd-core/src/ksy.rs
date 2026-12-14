@@ -1228,7 +1228,12 @@ fn compile_types(
             .or_else(|| defaults.type_params.get(name))
             .cloned()
             .unwrap_or_default();
-        let defn = TypeDef { fields, instances, params };
+        let defn = TypeDef {
+            fields,
+            instances,
+            params,
+            is_union: false,
+        };
         out.entry(name.clone()).or_insert_with(|| defn.clone());
         out.insert(qualified.clone(), defn);
         if let Some(nested) = def.get("types") {
@@ -1823,7 +1828,7 @@ fn compile_field(
     let (kind, count, repeat_count) = if let Some(kind) = switch {
         (kind, repeat_count, None)
     } else if let Some(n) = bits {
-        (Kind::Bits(n, defaults.bit_endian), None, None)
+        (Kind::Bits(n, defaults.bit_endian, false), None, None)
     } else if let Some(p) = prim {
         (Kind::Prim(p, field_endian), repeat_count, None)
     } else if is_str {

@@ -10,7 +10,7 @@
 
 use hhd_core::checksum::{byte_frequencies, compute, compute_all, entropy, ChecksumAlgo};
 use hhd_core::document::HexDocument;
-use hhd_core::hexpat::parse_hexpat;
+use hhd_core::hexpat::parse_hexpat_from_file;
 use hhd_core::inspector::{inspect, Endian};
 use hhd_core::ksy::parse_ksy_from_file;
 use hhd_core::search::{find_all_from, format_hex_dump, parse_hex_pattern};
@@ -221,9 +221,13 @@ fn main() {
                 .rsplit_once('.')
                 .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("hexpat"));
             // .ksy templates go through the file-aware loader so
-            // meta.imports resolve relative to the template's directory.
+            // meta.imports resolve relative to the template's directory;
+            // .hexpat templates likewise so #include "..." resolves
+            // relative to the including file.
             let parsed: Result<Template, _> = if is_ksy {
                 parse_ksy_from_file(std::path::Path::new(&template_path))
+            } else if is_hexpat {
+                parse_hexpat_from_file(std::path::Path::new(&template_path))
             } else {
                 let src = match std::fs::read_to_string(&template_path) {
                     Ok(s) => s,
@@ -232,11 +236,7 @@ fn main() {
                         std::process::exit(1);
                     }
                 };
-                if is_hexpat {
-                    parse_hexpat(&src)
-                } else {
-                    parse_template(&src)
-                }
+                parse_template(&src)
             };
             let tpl = match parsed {
                 Ok(t) => t,

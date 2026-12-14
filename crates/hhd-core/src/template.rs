@@ -115,8 +115,9 @@ pub(crate) enum Kind {
         encoding: StrEnc,
     },
     User(String),
-    /// Kaitai `type: b1`..`b64`: a bit-sized unsigned integer.
-    Bits(usize, Endian),
+    /// Kaitai `type: b1`..`b64`: a bit-sized unsigned integer. The bool
+    /// is signed (sign-extend), used by .hexpat bitfield/slice fields.
+    Bits(usize, Endian, bool),
     /// Kaitai instance `value:`: a lazily-resolved expression.
     Value(Expr),
     /// An instance whose expression could not be compiled; shows an error
@@ -250,6 +251,9 @@ pub(crate) struct TypeDef {
     pub(crate) instances: Vec<FieldSpec>,
     /// Positional params: of this type, in declaration order.
     pub(crate) params: Vec<ParamDef>,
+    /// .hexpat union: every member decodes at the same offset and the
+    /// type's size is the maximum member size. False for structs.
+    pub(crate) is_union: bool,
 }
 
 /// A parsed template, ready to be applied to any byte slice.
@@ -287,6 +291,7 @@ impl Template {
             fields: self.fields.clone(),
             instances: self.instances.clone(),
             params: Vec::new(),
+            is_union: false,
         }
     }
 
@@ -708,6 +713,7 @@ pub fn parse_template(src: &str) -> Result<Template, TemplateError> {
                         fields: t.scope.specs,
                         instances: t.scope.instances,
                         params: Vec::new(),
+                        is_union: false,
                     },
                 )
             })
@@ -1658,7 +1664,7 @@ fn eval_scope(
                 }
             }
         }
-        if let Kind::Bits(n, endian) = &spec.kind {
+        if let Kind::Bits(n, endian, signed) = &spec.kind {
             let need = (bit + *n as u64 + 7) / 8;
             if cursor.saturating_add(need) > limit || *n == 0 {
                 let message = oob_msg(need, cursor, limit);
@@ -1667,11 +1673,17 @@ fn eval_scope(
                 out.push(failed);
                 return (out, cursor.saturating_sub(start), Some((spec.name.clone(), message)));
             }
-            let value = read_bits(data, cursor as usize, bit, *n, *endian);
-            let mut decoded = node(spec, cursor, need, Some(TemplateValue::UInt(value)), Vec::new());
+            let raw = read_bits(data, cursor as usize, bit, *n, *endian);
+            let (template_value, env_value) = if *signed {
+                let sv = ((raw << (64 - *n)) as i64) >> (64 - *n);
+                (TemplateValue::Int(sv), sv as i128)
+            } else {
+                (TemplateValue::UInt(raw), raw as i128)
+            };
+            let mut decoded = node(spec, cursor, need, Some(template_value), Vec::new());
             apply_enum_labels(spec, &mut decoded);
             apply_valid(spec, &mut decoded);
-            env.set(&spec.name, ExprValue::Int(value as i128));
+            env.set(&spec.name, ExprValue::Int(env_value));
             env.set_size(&spec.name, (*n as u64).div_ceil(8));
             out.push(decoded);
             flush_deferred(env, data, types, stack, &mut out, false);
@@ -1718,6 +1730,129 @@ fn eval_scope(
     out.extend(instance_nodes);
     flush_deferred(env, data, types, stack, &mut out, false);
     (out, cursor.saturating_sub(start), None)
+}
+
+/// Evaluate a .hexpat union body: every member decodes at the same
+/// offset, the used size is the maximum member size, and members keep
+/// their own offsets/lengths. A member that fails (e.g. out of bounds)
+/// keeps its error node but does not stop the other members; the scope
+/// reports a scope failure only when no member decoded at all (and at
+/// least one member was attempted), mirroring eval_scope's contract.
+#[allow(clippy::too_many_arguments)]
+fn eval_union_scope(
+    fields: &[FieldSpec],
+    data: &[u8],
+    start: u64,
+    limit: u64,
+    env: &mut Env,
+    types: &HashMap<String, TypeDef>,
+    stack: &mut EvalCtx,
+) -> (Vec<FieldNode>, u64, Option<(String, String)>) {
+    let mut out: Vec<FieldNode> = Vec::new();
+    let mut used_max = 0u64;
+    let mut any_success = false;
+    let mut first_failure: Option<(String, String)> = None;
+    for spec in fields {
+        env.set_pos(start);
+        if let Some(cond) = &spec.condition {
+            match env.eval(cond) {
+                Ok(value) => {
+                    if !is_truthy(value) {
+                        continue;
+                    }
+                }
+                Err(message) => {
+                    let mut failed = node(spec, start, 0, None, Vec::new());
+                    failed.error = Some(message.clone());
+                    out.push(failed);
+                    if first_failure.is_none() {
+                        first_failure = Some((spec.name.clone(), message));
+                    }
+                    continue;
+                }
+            }
+        }
+        if let Kind::Bits(n, endian, signed) = &spec.kind {
+            let need = (*n as u64).div_ceil(8);
+            if start.saturating_add(need) > limit || *n == 0 {
+                let message = oob_msg(need, start, limit);
+                let mut failed = node(spec, start, 0, None, Vec::new());
+                failed.error = Some(message.clone());
+                out.push(failed);
+                if first_failure.is_none() {
+                    first_failure = Some((spec.name.clone(), message));
+                }
+                continue;
+            }
+            let raw = read_bits(data, start as usize, 0, *n, *endian);
+            let (template_value, env_value) = if *signed {
+                let sv = ((raw << (64 - *n)) as i64) >> (64 - *n);
+                (TemplateValue::Int(sv), sv as i128)
+            } else {
+                (TemplateValue::UInt(raw), raw as i128)
+            };
+            let mut decoded = node(spec, start, need, Some(template_value), Vec::new());
+            apply_enum_labels(spec, &mut decoded);
+            apply_valid(spec, &mut decoded);
+            env.set(&spec.name, ExprValue::Int(env_value));
+            env.set_size(&spec.name, need);
+            used_max = used_max.max(need);
+            any_success = true;
+            out.push(decoded);
+            flush_deferred(env, data, types, stack, &mut out, false);
+            continue;
+        }
+        env.set_pos(start);
+        match eval_field(spec, start, data, limit, env, types, stack) {
+            Ok((mut decoded, next)) => {
+                bind_field(env, spec, &decoded);
+                apply_enum_labels(spec, &mut decoded);
+                apply_valid(spec, &mut decoded);
+                used_max = used_max.max(next.saturating_sub(start));
+                any_success = true;
+                out.push(decoded);
+                flush_deferred(env, data, types, stack, &mut out, false);
+                env.set_pos(start);
+            }
+            Err((mut partial, message)) => {
+                if partial.error.is_none() {
+                    partial.error = Some(message.clone());
+                }
+                apply_enum_labels(spec, &mut partial);
+                apply_valid(spec, &mut partial);
+                out.push(partial);
+                if first_failure.is_none() {
+                    first_failure = Some((spec.name.clone(), message));
+                }
+            }
+        }
+    }
+    let failure = if any_success { None } else { first_failure };
+    (out, used_max, failure)
+}
+
+/// Sequential scope for structs, overlapping scope for unions.
+#[allow(clippy::too_many_arguments)]
+fn eval_body_scope(
+    body: &TypeDef,
+    data: &[u8],
+    start: u64,
+    limit: u64,
+    env: &mut Env,
+    types: &HashMap<String, TypeDef>,
+    stack: &mut EvalCtx,
+) -> (Vec<FieldNode>, u64, Option<(String, String)>) {
+    if body.is_union {
+        eval_union_scope(&body.fields, data, start, limit, env, types, stack)
+    } else {
+        eval_scope(&body.fields, &body.instances, data, start, limit, env, types, stack)
+    }
+}
+
+fn first_child_error(children: &[FieldNode]) -> Option<String> {
+    children
+        .iter()
+        .find_map(|c| c.error.clone().map(|e| format!("{}: {e}", c.name)))
 }
 
 /// Attach `enum:` labels to a field node and, for primitive arrays, to each
@@ -2465,16 +2600,8 @@ fn eval_user_type(
             bind_type_params(env, &body.params, call_args);
             env.set_pos(cursor);
             stack.stack.push((name.to_string(), cursor));
-            let (children, used, failure) = eval_scope(
-                &body.fields,
-                &body.instances,
-                data,
-                cursor,
-                elem_limit,
-                env,
-                types,
-                stack,
-            );
+            let (children, used, failure) =
+                eval_body_scope(body, data, cursor, elem_limit, env, types, stack);
             stack.stack.pop();
             env.pop();
             if bound_size.is_some() {
@@ -2484,6 +2611,11 @@ fn eval_user_type(
                 break;
             }
             let advance = bound_size.map_or(used, |n| n.max(used));
+            let partial_error = if body.is_union {
+                first_child_error(&children)
+            } else {
+                None
+            };
             let mut child = node(spec, cursor, advance, None, children);
             child.name = format!("{}[{i}]", spec.name);
             child.type_name = element_type.clone();
@@ -2492,6 +2624,7 @@ fn eval_user_type(
                 container.children.push(child);
                 break;
             }
+            child.error = partial_error;
             container.children.push(child);
             cursor += advance;
             i += 1;
@@ -2512,16 +2645,8 @@ fn eval_user_type(
             bind_type_params(env, &body.params, call_args);
             env.set_pos(elem_offset);
             stack.stack.push((name.to_string(), elem_offset));
-            let (children, used, failure) = eval_scope(
-                &body.fields,
-                &body.instances,
-                data,
-                elem_offset,
-                elem_limit,
-                env,
-                types,
-                stack,
-            );
+            let (children, used, failure) =
+                eval_body_scope(body, data, elem_offset, elem_limit, env, types, stack);
             stack.stack.pop();
             env.pop();
             if bound_size.is_some() {
@@ -2530,6 +2655,11 @@ fn eval_user_type(
             // Bounded elements consume their whole substream.
             let advance = bound_size.map_or(used, |n| n.max(used));
             container.len += advance;
+            let partial_error = if body.is_union {
+                first_child_error(&children)
+            } else {
+                None
+            };
             let mut child = node(spec, elem_offset, advance, None, children);
             child.name = format!("{}[{i}]", spec.name);
             child.type_name = element_type.clone();
@@ -2539,25 +2669,21 @@ fn eval_user_type(
                 container.children.push(child);
                 return fail(container, msg);
             }
+            child.error = partial_error;
             container.children.push(child);
         }
     } else {
         env.push_named(&spec.name);
         bind_type_params(env, &body.params, call_args);
         stack.stack.push((name.to_string(), offset));
-        let (children, used, failure) = eval_scope(
-            &body.fields,
-            &body.instances,
-            data,
-            offset,
-            total,
-            env,
-            types,
-            stack,
-        );
+        let (children, used, failure) =
+            eval_body_scope(body, data, offset, total, env, types, stack);
         env.pop();
         container.children = children;
         container.len = used;
+        if body.is_union && failure.is_none() {
+            container.error = first_child_error(&container.children);
+        }
         if let Some((field, msg)) = failure {
             let msg = format!("{field}: {msg}");
             container.error = Some(msg.clone());
