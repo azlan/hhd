@@ -6,10 +6,11 @@
 //!   hhd-cli find <file> <hex-pattern>        offsets of all matches
 //!   hhd-cli stats <file>                     byte histogram summary + entropy
 //!   hhd-cli dump <file> [bytes-per-row]      hex dump to stdout
-//!   hhd-cli template <file> <template-file>  decode a binary with a template (.ksy or DSL)
+//!   hhd-cli template <file> <template-file>  decode a binary with a template (.ksy, .hexpat or DSL)
 
 use hhd_core::checksum::{byte_frequencies, compute, compute_all, entropy, ChecksumAlgo};
 use hhd_core::document::HexDocument;
+use hhd_core::hexpat::parse_hexpat;
 use hhd_core::inspector::{inspect, Endian};
 use hhd_core::ksy::parse_ksy_from_file;
 use hhd_core::search::{find_all_from, format_hex_dump, parse_hex_pattern};
@@ -45,8 +46,15 @@ fn int_hex_width(type_name: &str) -> usize {
         .skip(1)
         .take_while(|c| c.is_ascii_digit())
         .collect();
-    let bytes = digits.parse::<usize>().unwrap_or(8);
-    (bytes * 2).max(2)
+    let size = digits.parse::<usize>().unwrap_or(8);
+    // Kaitai/DSL names spell byte counts (u1..u8); .hexpat names spell bit
+    // counts (u8..u64). Bit-count spellings above 8 bytes cannot be Kaitai
+    // names, and u8 is overwhelmingly the 1-byte .hexpat type.
+    match size {
+        16 | 24 | 32 | 48 | 64 => size / 4,
+        8 => 2,
+        _ => (size * 2).max(2),
+    }
 }
 
 fn format_value(value: &TemplateValue, type_name: &str) -> String {
@@ -128,9 +136,9 @@ fn main() {
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("");
     let usage: fn() -> ! = || {
         eprintln!("usage: hhd-cli <info|checksum|find|stats|dump|template> <file> [args...]");
-        eprintln!("       hhd-cli template <file> <template.ksy|template-file>");
+        eprintln!("       hhd-cli template <file> <template.ksy|template.hexpat|template-file>");
         eprintln!(
-            "       A .ksy suffix selects the Kaitai Struct front-end; otherwise the DSL is used."
+            "       A .ksy suffix selects the Kaitai Struct front-end, a .hexpat suffix the ImHex pattern front-end; otherwise the DSL is used."
         );
         std::process::exit(2);
     };
@@ -209,6 +217,9 @@ fn main() {
             let is_ksy = template_path
                 .rsplit_once('.')
                 .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("ksy"));
+            let is_hexpat = template_path
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("hexpat"));
             // .ksy templates go through the file-aware loader so
             // meta.imports resolve relative to the template's directory.
             let parsed: Result<Template, _> = if is_ksy {
@@ -221,7 +232,11 @@ fn main() {
                         std::process::exit(1);
                     }
                 };
-                parse_template(&src)
+                if is_hexpat {
+                    parse_hexpat(&src)
+                } else {
+                    parse_template(&src)
+                }
             };
             let tpl = match parsed {
                 Ok(t) => t,
@@ -266,5 +281,15 @@ mod tests {
             "42 4D"
         );
         assert_eq!(format_value(&TemplateValue::UInt(1), "u1"), "0x01 (1)");
+        // .hexpat bit-count names: u8/u16/u32 are 1/2/4 bytes.
+        assert_eq!(format_value(&TemplateValue::UInt(2), "u8"), "0x02 (2)");
+        assert_eq!(
+            format_value(&TemplateValue::UInt(0x0201), "u16"),
+            "0x0201 (513)"
+        );
+        assert_eq!(
+            format_value(&TemplateValue::UInt(0xDEADBEEF), "u32be"),
+            "0xDEADBEEF (3735928559)"
+        );
     }
 }

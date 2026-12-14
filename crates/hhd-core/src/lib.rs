@@ -14,6 +14,7 @@ pub mod encoding_tables;
 pub mod expr;
 pub mod filetools;
 pub mod formats;
+pub mod hexpat;
 pub mod inspector;
 pub mod ksy;
 pub mod process;
@@ -22,6 +23,7 @@ pub mod template;
 
 pub use checksum::{ChecksumAlgo};
 pub use copyas::CopyAsFormat;
+pub use hexpat::parse_hexpat;
 pub use ksy::{parse_ksy, parse_ksy_from_file, parse_ksy_with_imports};
 pub use search::FloatKind;
 pub use template::{FieldNode, Template, TemplateError, TemplateTree, TemplateValue};
