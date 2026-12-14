@@ -3,7 +3,7 @@
 //! Parsing and decoding live entirely in the backend; frontends only render the
 //! resulting field tree if they choose to.
 
-use crate::expr::{is_truthy, Env, Expr, Value as ExprValue};
+use crate::expr::{is_truthy, Env, Expr, StructVal, Value as ExprValue};
 use crate::inspector::Endian;
 use std::collections::HashMap;
 use std::fmt;
@@ -65,12 +65,16 @@ pub(crate) enum Prim {
     UInt(usize),
     Int(usize),
     Float(usize),
+    /// Kaitai bool: one byte, decoded as UInt(0|1) to keep the public
+    /// TemplateValue API unchanged.
+    Bool,
 }
 
 impl Prim {
     fn size(self) -> usize {
         match self {
             Self::UInt(n) | Self::Int(n) | Self::Float(n) => n,
+            Self::Bool => 1,
         }
     }
     fn is_uint(self) -> bool {
@@ -131,6 +135,18 @@ pub(crate) enum Kind {
 pub(crate) struct SwitchArm {
     pub(crate) key: Option<CaseKey>,
     pub(crate) type_name: String,
+    /// Positional type arguments of a user-type arm (KS type-name(args)).
+    pub(crate) params: Vec<Expr>,
+    /// Primitive switch targets (true: u2) decode directly, no user type.
+    pub(crate) prim: Option<(Prim, Endian)>,
+}
+
+/// One positional parameter of a user type (KS params: id/type). The size
+/// is the declared primitive size when known, for _sizeof(param).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParamDef {
+    pub(crate) name: String,
+    pub(crate) size: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,6 +195,9 @@ pub(crate) struct FieldSpec {
     /// `.ksy` instance `pos:`: decode at this absolute stream position
     /// instead of at the cursor (the cursor does not advance).
     pub(crate) pos: Option<Expr>,
+    /// .ksy type arguments: type: foo(bar, baz), evaluated in the caller
+    /// scope and bound to the callee params: names inside the type.
+    pub(crate) type_params: Vec<Expr>,
     /// `.ksy` `contents:`: expected raw bytes for this field.
     pub(crate) contents: Option<Vec<u8>>,
     /// `.ksy` `enum:`, resolved to a value-to-label map at compile time.
@@ -219,6 +238,8 @@ struct UserType {
 pub(crate) struct TypeDef {
     pub(crate) fields: Vec<FieldSpec>,
     pub(crate) instances: Vec<FieldSpec>,
+    /// Positional params: of this type, in declaration order.
+    pub(crate) params: Vec<ParamDef>,
 }
 
 /// A parsed template, ready to be applied to any byte slice.
@@ -244,6 +265,11 @@ impl Template {
 
     /// Crate-internal constructor for front-ends that compile their own
     /// field list (the `.ksy` compiler). The public API stays unchanged.
+    /// User-type definitions, for merging imported .ksy templates.
+    pub(crate) fn type_defs(&self) -> HashMap<String, TypeDef> {
+        self.types.clone()
+    }
+
     pub(crate) fn from_parts(
         id: Option<String>,
         endian: Endian,
@@ -472,6 +498,7 @@ fn parse_field(
         condition: None,
         size: None,
         pos: None,
+        type_params: Vec::new(),
         contents: None,
         enum_labels: None,
         valid: None,
@@ -655,6 +682,7 @@ pub fn parse_template(src: &str) -> Result<Template, TemplateError> {
                     TypeDef {
                         fields: t.scope.specs,
                         instances: t.scope.instances,
+                        params: Vec::new(),
                     },
                 )
             })
@@ -700,6 +728,9 @@ fn decode(kind: &Kind, type_name: &str, bytes: &[u8]) -> TemplateValue {
         }
         Kind::Prim(Prim::Float(_), endian) => {
             TemplateValue::Float(f64::from_bits(read_uint(bytes, *endian)))
+        }
+        Kind::Prim(Prim::Bool, _) => {
+            TemplateValue::UInt(u64::from(bytes.first().copied().unwrap_or(0) != 0))
         }
         Kind::Bytes { .. } => TemplateValue::Bytes(bytes.to_vec()),
         Kind::Str { encoding, .. } => TemplateValue::Str(decode_str(bytes, encoding)),
@@ -963,15 +994,21 @@ fn expr_of(value: &TemplateValue) -> ExprValue {
 /// Member view of a decoded user type, for `.ksy` instance expressions such
 /// as `_parent.header.width` or `_` in `repeat: until`.
 fn struct_of_node(decoded: &FieldNode) -> ExprValue {
-    let mut map = HashMap::new();
+    let mut fields = HashMap::new();
+    let mut sizes = HashMap::new();
     for child in &decoded.children {
         let value = match &child.value {
             Some(value) => expr_of(value),
             None => struct_of_node(child),
         };
-        map.insert(child.name.clone(), value);
+        sizes.insert(child.name.clone(), child.len);
+        fields.insert(child.name.clone(), value);
     }
-    ExprValue::Struct(map)
+    ExprValue::Struct(StructVal {
+        fields,
+        sizes,
+        len: Some(decoded.len),
+    })
 }
 
 /// Convert an instance expression result to a displayable node value.
@@ -1002,6 +1039,7 @@ fn expr_to_template(value: &ExprValue) -> Option<TemplateValue> {
 /// Bind a decoded field in the current scope for later expressions. Arrays
 /// expose individual element nodes only, so only single values are bound.
 fn bind_field(env: &mut Env, spec: &FieldSpec, decoded: &FieldNode) {
+    env.set_size(&spec.name, decoded.len);
     let repeated = spec.count.is_some()
         || spec.repeat_count.is_some()
         || spec.repeat_eos
@@ -1258,6 +1296,7 @@ fn eval_scope(
             apply_enum_labels(spec, &mut decoded);
             apply_valid(spec, &mut decoded);
             env.set(&spec.name, ExprValue::Int(value as i128));
+            env.set_size(&spec.name, (*n as u64).div_ceil(8));
             out.push(decoded);
             bit += *n as u64;
             if bit % 8 == 0 {
@@ -1516,7 +1555,7 @@ fn eval_field(
                 Ok(v) => v,
                 Err(message) => return fail(node(spec, offset, 0, None, Vec::new()), message),
             };
-            let Some(chosen) = choose_switch_case(&value, arms) else {
+            let Some(arm) = choose_switch_case(&value, arms) else {
                 // Kaitai: an unmatched switch without a default leaves the
                 // field null and reads nothing; with `size:` the raw bytes are
                 // exposed instead.
@@ -1544,6 +1583,26 @@ fn eval_field(
                     None => Ok((node(spec, offset, 0, None, Vec::new()), offset)),
                 };
             };
+            if let Some((prim, pend)) = arm.prim {
+                let size = prim.size() as u64;
+                if offset.saturating_add(size) > total {
+                    return fail(
+                        node(spec, offset, 0, None, Vec::new()),
+                        oob_msg(size, offset, total),
+                    );
+                }
+                let at = offset as usize;
+                let raw = &data[at..at + size as usize];
+                let value = decode(&Kind::Prim(prim, pend), &arm.type_name, raw);
+                let mut decoded = node(spec, offset, size, Some(value), Vec::new());
+                decoded.type_name = arm.type_name.clone();
+                return Ok((decoded, offset + size));
+            }
+            let chosen = arm.type_name.clone();
+            let call_args = match eval_type_params(&arm.params, env) {
+                Ok(args) => args,
+                Err(message) => return fail(node(spec, offset, 0, None, Vec::new()), message),
+            };
             let (sub_limit, io_size) = match user_type_bound(spec, offset, limit, env) {
                 Ok(bound) => bound,
                 Err(message) => return fail(node(spec, offset, 0, None, Vec::new()), message),
@@ -1552,7 +1611,7 @@ fn eval_field(
                 env.push_io(io_size, offset);
             }
             let mut result = eval_user_type(
-                spec, &chosen, &chosen, offset, data, sub_limit, env, types, stack,
+                spec, &chosen, &chosen, offset, data, sub_limit, env, types, stack, &call_args,
             );
             if io_size.is_some() {
                 env.pop_io();
@@ -1568,7 +1627,15 @@ fn eval_field(
             result
         }
         Kind::User(name) => {
-            let element_type = base_type_name(&spec.type_name).to_string();
+            let element_type = base_type_name(&spec.type_name)
+                .split('(')
+                .next()
+                .unwrap_or(&spec.type_name)
+                .to_string();
+            let call_args = match eval_type_params(&spec.type_params, env) {
+                Ok(args) => args,
+                Err(message) => return fail(node(spec, offset, 0, None, Vec::new()), message),
+            };
             let (sub_limit, io_size) = match user_type_bound(spec, offset, limit, env) {
                 Ok(bound) => bound,
                 Err(message) => return fail(node(spec, offset, 0, None, Vec::new()), message),
@@ -1576,8 +1643,18 @@ fn eval_field(
             if let Some(io_size) = io_size {
                 env.push_io(io_size, offset);
             }
-            let result =
-                eval_user_type(spec, name, &element_type, offset, data, sub_limit, env, types, stack);
+            let result = eval_user_type(
+                spec,
+                name,
+                &element_type,
+                offset,
+                data,
+                sub_limit,
+                env,
+                types,
+                stack,
+                &call_args,
+            );
             if io_size.is_some() {
                 env.pop_io();
             }
@@ -1786,11 +1863,11 @@ fn eval_repeat_eos_span(
 }
 
 /// Match a switch value against `cases`, falling back to the `_:` arm.
-fn choose_switch_case(value: &ExprValue, arms: &[SwitchArm]) -> Option<String> {
+fn choose_switch_case<'a>(value: &ExprValue, arms: &'a [SwitchArm]) -> Option<&'a SwitchArm> {
     let mut default = None;
     for arm in arms {
         match &arm.key {
-            None => default = Some(arm.type_name.clone()),
+            None => default = Some(arm),
             Some(CaseKey::Int(k)) => {
                 let matched = match value {
                     ExprValue::Int(v) => v == k,
@@ -1798,19 +1875,35 @@ fn choose_switch_case(value: &ExprValue, arms: &[SwitchArm]) -> Option<String> {
                     _ => false,
                 };
                 if matched {
-                    return Some(arm.type_name.clone());
+                    return Some(arm);
                 }
             }
             Some(CaseKey::Str(k)) => {
                 if let ExprValue::Str(v) = value {
                     if v == k {
-                        return Some(arm.type_name.clone());
+                        return Some(arm);
                     }
                 }
             }
         }
     }
     default
+}
+
+/// Evaluate positional type arguments in the caller scope.
+fn eval_type_params(params: &[Expr], env: &Env) -> Result<Vec<ExprValue>, String> {
+    params.iter().map(|e| env.eval(e)).collect()
+}
+
+/// Bind evaluated type arguments to the callee params: names in the fresh
+/// element scope (recording declared primitive sizes for _sizeof).
+fn bind_type_params(env: &mut Env, params: &[ParamDef], args: &[ExprValue]) {
+    for (param, value) in params.iter().zip(args.iter()) {
+        env.set(&param.name, value.clone());
+        if let Some(size) = param.size {
+            env.set_size(&param.name, size);
+        }
+    }
 }
 
 /// Evaluate a user type (or a switch arm) at `offset`, handling `repeat:`
@@ -1826,6 +1919,7 @@ fn eval_user_type(
     env: &mut Env,
     types: &HashMap<String, TypeDef>,
     stack: &mut Vec<String>,
+    call_args: &[ExprValue],
 ) -> Result<(FieldNode, u64), (FieldNode, String)> {
     let total = limit.min(data.len() as u64);
     let fail = |partial: FieldNode, msg: String| Err((partial, msg));
@@ -1844,6 +1938,16 @@ fn eval_user_type(
             )
         }
     };
+    if call_args.len() != body.params.len() {
+        return fail(
+            node(spec, offset, 0, None, Vec::new()),
+            format!(
+                "type '{name}' expects {} type arguments, got {}",
+                body.params.len(),
+                call_args.len()
+            ),
+        );
+    }
     let element_type = element_type.to_string();
     let mut container = node(spec, offset, 0, None, Vec::new());
     let count = if spec.repeat_eos {
@@ -1864,6 +1968,7 @@ fn eval_user_type(
         while cursor < total {
             env.push();
             env.set("_index", ExprValue::Int(i as i128));
+            bind_type_params(env, &body.params, call_args);
             env.set_pos(cursor);
             let (children, used, failure) = eval_scope(
                 &body.fields,
@@ -1899,6 +2004,7 @@ fn eval_user_type(
             let elem_offset = offset + container.len;
             env.push();
             env.set("_index", ExprValue::Int(i as i128));
+            bind_type_params(env, &body.params, call_args);
             env.set_pos(elem_offset);
             let (children, used, failure) = eval_scope(
                 &body.fields,
@@ -1926,6 +2032,7 @@ fn eval_user_type(
         }
     } else {
         env.push();
+        bind_type_params(env, &body.params, call_args);
         let (children, used, failure) = eval_scope(
             &body.fields,
             &body.instances,

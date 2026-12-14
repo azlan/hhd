@@ -38,10 +38,16 @@
 //! and indexing). Text is decoded for ASCII, UTF-8, Latin-1 and UTF-16LE/BE;
 //! other encodings fall back to lossy UTF-8 with the name kept on the node.
 //!
-//! Deferred deliberately: `process`; merging `meta.imports` (unresolved
-//! imported type names become decode-time errors instead of compile errors);
-//! `meta.endian` switches; type parameters/arguments (`type: foo(bar)`);
-//! primitive/`str` switch-case targets; `select` types; anchors/tags. Unknown
+//! `meta.imports` are merged with [`parse_ksy_with_imports`] /
+//! [`parse_ksy_from_file`] (plain [`parse_ksy`] keeps the old deferral:
+//! unresolved imported names become decode-time errors). User types may
+//! declare positional `params:` passed as `type: foo(bar)` arguments,
+//! evaluated in the caller scope; `_sizeof(x)` and `x._sizeof` give the
+//! decoded byte length of a previously decoded field. Switch cases may
+//! target primitive types (`true: u2`).
+//!
+//! Deferred deliberately: `process`; `meta.endian` switches;
+//! `str` switch-case targets; `select` types; anchors/tags. Unknown
 //! keys are ignored rather than rejected, and an instance whose `value`
 //! expression cannot be compiled becomes an error node without failing the
 //! template.
@@ -49,10 +55,11 @@
 use crate::expr::{parse_expr, Expr};
 use crate::inspector::Endian;
 use crate::template::{
-    CaseKey, Count, FieldSpec, Kind, Prim, StrEnc, SwitchArm, Template, TemplateError, TypeDef,
-    ValidCheck, ValidValue,
+    CaseKey, Count, FieldSpec, Kind, ParamDef, Prim, StrEnc, SwitchArm, Template, TemplateError,
+    TypeDef, ValidCheck, ValidValue,
 };
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 fn err(line: usize, message: impl Into<String>) -> TemplateError {
     TemplateError {
@@ -578,6 +585,9 @@ fn parse_encoding(node: &YNode) -> Result<StrEnc, TemplateError> {
 }
 
 fn parse_prim(ty: &str) -> Option<Prim> {
+    if ty == "bool" {
+        return Some(Prim::Bool);
+    }
     if ty.is_empty() {
         return None;
     }
@@ -764,6 +774,190 @@ fn collect_type_names(
     Ok(())
 }
 
+fn prim_byte_size(ty: &str) -> Option<u64> {
+    let (base, _) = split_field_endian(ty, Endian::Little);
+    match parse_prim(base) {
+        Some(Prim::UInt(n) | Prim::Int(n) | Prim::Float(n)) => Some(n as u64),
+        Some(Prim::Bool) => Some(1),
+        None => None,
+    }
+}
+
+/// Collect the declared params: of every type (including nested ones),
+/// keyed by the flat simple type name used by the registry.
+fn collect_params(
+    node: &YNode,
+    out: &mut HashMap<String, Vec<ParamDef>>,
+) -> Result<(), TemplateError> {
+    let map = node
+        .as_map()
+        .ok_or_else(|| err(node.line, "types must be a map"))?;
+    for (name, def) in map {
+        let mut params = Vec::new();
+        if let Some(pnode) = def.get("params") {
+            let items = pnode.as_list().ok_or_else(|| {
+                err(pnode.line, format!("params of type '{name}' must be a list"))
+            })?;
+            let mut seen = HashSet::new();
+            for item in items {
+                let id_node = item
+                    .get("id")
+                    .ok_or_else(|| err(item.line, format!("param of type '{name}' is missing 'id'")))?;
+                let id = id_node
+                    .scalar()
+                    .ok_or_else(|| err(id_node.line, "param id must be a string"))?;
+                if !is_ident(id) {
+                    return Err(err(id_node.line, format!("invalid param name '{id}'")));
+                }
+                if !seen.insert(id.to_string()) {
+                    return Err(err(
+                        id_node.line,
+                        format!("duplicate param name '{id}' in type '{name}'"),
+                    ));
+                }
+                let size = item.get("type").and_then(|t| t.scalar()).and_then(prim_byte_size);
+                params.push(ParamDef {
+                    name: id.to_string(),
+                    size,
+                });
+            }
+        }
+        out.insert(name.clone(), params);
+        if let Some(nested) = def.get("types") {
+            collect_params(nested, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Split a type-argument list body on top-level commas (nesting and quotes
+/// respected), e.g. `a, f(b, c), [1, 2]`.
+fn split_top_level_args(inner: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut start = 0;
+    for (i, c) in inner.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(inner[start..i].trim().to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(inner[start..].trim().to_string());
+    out
+}
+
+/// Split a KS type reference `foo::bar(arg1, arg2)` into its base name and
+/// raw argument sources. Plain names return no arguments.
+fn split_type_args(ty: &str, line: usize) -> Result<(String, Vec<String>), TemplateError> {
+    let ty = ty.trim();
+    let Some(open) = ty.find('(') else {
+        return Ok((ty.to_string(), Vec::new()));
+    };
+    if !ty.ends_with(')') {
+        return Err(err(line, format!("malformed type arguments in '{ty}'")));
+    }
+    let base = ty[..open].trim();
+    if base.is_empty() {
+        return Err(err(line, format!("malformed type arguments in '{ty}'")));
+    }
+    let inner = &ty[open + 1..ty.len() - 1];
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in inner.chars() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(err(line, format!("malformed type arguments in '{ty}'")));
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(err(line, format!("malformed type arguments in '{ty}'")));
+    }
+    let args = if inner.trim().is_empty() {
+        Vec::new()
+    } else {
+        split_top_level_args(inner)
+    };
+    Ok((base.to_string(), args))
+}
+
+/// Reject positional arguments whose count differs from the callee's
+/// declared params:. Types not in the map are unknown or come from
+/// unresolved imports, where the arity check is deferred/skipped.
+fn check_type_arity(
+    defaults: &Defaults,
+    simple: &str,
+    argc: usize,
+    line: usize,
+    whole: &str,
+) -> Result<(), TemplateError> {
+    if let Some(params) = defaults.type_params.get(simple) {
+        if params.len() != argc {
+            return Err(err(
+                line,
+                format!(
+                    "type '{whole}' expects {} type argument{}, got {}",
+                    params.len(),
+                    if params.len() == 1 { "" } else { "s" },
+                    argc
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Compile type-argument sources (enum refs resolved) into expressions.
+fn compile_type_arg_exprs(
+    srcs: &[String],
+    line: usize,
+    local: &HashMap<String, EnumMap>,
+    root: &HashMap<String, EnumMap>,
+) -> Result<Vec<Expr>, TemplateError> {
+    let mut out = Vec::with_capacity(srcs.len());
+    for src in srcs {
+        let resolved = resolve_enum_refs(src, local, root);
+        out.push(parse_expr(&resolved).map_err(|e| {
+            err(line, format!("invalid type argument '{src}': {e}"))
+        })?);
+    }
+    Ok(out)
+}
 struct Defaults {
     endian: Endian,
     bit_endian: Endian,
@@ -771,6 +965,8 @@ struct Defaults {
     /// True when meta.imports declares external types: unresolved type names
     /// may come from those imports, so defer the error to decode time.
     imports: bool,
+    /// Declared params: of every known type (own + imported), by simple name.
+    type_params: HashMap<String, Vec<ParamDef>>,
 }
 
 /// Value-to-label maps of one enum; keys are the numeric values.
@@ -961,6 +1157,7 @@ fn compile_types(
             TypeDef {
                 fields,
                 instances,
+                params: defaults.type_params.get(name).cloned().unwrap_or_default(),
             },
         );
         if let Some(nested) = def.get("types") {
@@ -1030,6 +1227,7 @@ fn compile_instance(
                     condition: None,
                     size: None,
                     pos: None,
+                    type_params: Vec::new(),
                     contents: None,
                     enum_labels: None,
                     valid: None,
@@ -1064,6 +1262,7 @@ fn compile_instance(
             condition,
             size: None,
             pos: None,
+            type_params: Vec::new(),
             contents: None,
             enum_labels,
             valid: None,
@@ -1133,15 +1332,21 @@ fn compile_field(
     if item.as_map().is_none() {
         return Err(err(line, "seq entry must be a map with an 'id'"));
     }
-    let id_node = item
-        .get("id")
-        .ok_or_else(|| err(line, "seq entry is missing 'id'"))?;
-    let name = id_node
-        .scalar()
-        .ok_or_else(|| err(id_node.line, "field id must be a string"))?;
-    if !is_ident(name) {
-        return Err(err(id_node.line, format!("invalid field name '{name}'")));
-    }
+    // Kaitai allows id-less seq entries (e.g. a zero-size placeholder);
+    // give them a synthesized unique name so the entry still decodes.
+    let name: String = match item.get("id") {
+        Some(id_node) => {
+            let name = id_node
+                .scalar()
+                .ok_or_else(|| err(id_node.line, "field id must be a string"))?;
+            if !is_ident(name) {
+                return Err(err(id_node.line, format!("invalid field name '{name}'")));
+            }
+            name.to_string()
+        }
+        None => format!("_unnamed_{line}"),
+    };
+    let name = name.as_str();
 
     let type_node = item.get("type");
     let is_switch = type_node.is_some_and(|n| n.get("switch-on").is_some());
@@ -1164,13 +1369,19 @@ fn compile_field(
         "u1".to_string()
     };
     let type_line = type_node.map_or(line, |n| n.line);
+    // Positional type arguments: `type: foo(bar)` splits into base + args.
+    let (ty_base, type_arg_srcs) = split_type_args(&ty, type_line)?;
     // Nested type references use `parent::child`; the flat registry uses the
     // last segment, so both spellings resolve to the same simple name.
-    let simple_type = ty.rsplit("::").next().unwrap_or(&ty).to_string();
+    let simple_type = ty_base
+        .rsplit("::")
+        .next()
+        .unwrap_or(&ty_base)
+        .to_string();
 
-    let (base, field_endian) = split_field_endian(&ty, defaults.endian);
+    let (base, field_endian) = split_field_endian(&ty_base, defaults.endian);
     let prim = parse_prim(base);
-    let bits = if is_switch { None } else { parse_bits(&ty) };
+    let bits = if is_switch { None } else { parse_bits(&ty_base) };
     let is_str = matches!(base, "str" | "strz");
     let is_bytes = base == "bytes";
     if !is_switch
@@ -1181,8 +1392,22 @@ fn compile_field(
         && !names.contains(&simple_type)
         && !defaults.imports
     {
-        return Err(err(type_line, format!("unknown type '{ty}'")));
+        return Err(err(type_line, format!("unknown type '{ty_base}'")));
     }
+    if !is_switch && !type_arg_srcs.is_empty() && (prim.is_some() || bits.is_some() || is_str || is_bytes) {
+        return Err(err(
+            type_line,
+            format!("type '{ty_base}' does not take type arguments"),
+        ));
+    }
+    if !is_switch {
+        check_type_arity(defaults, &simple_type, type_arg_srcs.len(), type_line, &ty)?;
+    }
+    let type_params = if is_switch {
+        Vec::new()
+    } else {
+        compile_type_arg_exprs(&type_arg_srcs, type_line, local_enums, root_enums)?
+    };
 
     let repeat_node = item.get("repeat");
     let repeat = repeat_node.and_then(|n| n.scalar()).map(str::trim);
@@ -1262,13 +1487,21 @@ fn compile_field(
         for (key, val) in cases {
             let target = val
                 .scalar()
-                .ok_or_else(|| err(val.line, "switch case must name a user type"))?;
-            let simple = target.rsplit("::").next().unwrap_or(target);
-            if !names.contains(simple) && !defaults.imports {
-                return Err(err(val.line, format!("unknown type '{target}'")));
-            }
+                .ok_or_else(|| err(val.line, "switch case must name a type"))?;
+            let (target_base, target_arg_srcs) = split_type_args(target, val.line)?;
+            let simple = target_base
+                .rsplit("::")
+                .next()
+                .unwrap_or(&target_base)
+                .to_string();
+            let (prim_base, prim_endian) = split_field_endian(&target_base, defaults.endian);
+            let prim_arm = parse_prim(prim_base);
             let key = if key == "_" {
                 None
+            } else if key == "true" {
+                Some(CaseKey::Int(1))
+            } else if key == "false" {
+                Some(CaseKey::Int(0))
             } else if let Some(value) = parse_int_literal(key) {
                 Some(CaseKey::Int(value))
             } else if let Some((enum_name, member)) = key.split_once("::") {
@@ -1279,9 +1512,36 @@ fn compile_field(
             } else {
                 Some(CaseKey::Str(key.clone()))
             };
+            if let Some(prim) = prim_arm {
+                if !target_arg_srcs.is_empty() {
+                    return Err(err(
+                        val.line,
+                        format!("type '{target_base}' does not take type arguments"),
+                    ));
+                }
+                arms.push(SwitchArm {
+                    key,
+                    type_name: target_base.clone(),
+                    params: Vec::new(),
+                    prim: Some((prim, prim_endian)),
+                });
+                continue;
+            }
+            if !names.contains(&simple) && !defaults.imports {
+                return Err(err(val.line, format!("unknown type '{target_base}'")));
+            }
+            check_type_arity(defaults, &simple, target_arg_srcs.len(), val.line, target)?;
+            let params = compile_type_arg_exprs(
+                &target_arg_srcs,
+                val.line,
+                local_enums,
+                root_enums,
+            )?;
             arms.push(SwitchArm {
                 key,
-                type_name: simple.to_string(),
+                type_name: simple.clone(),
+                params,
+                prim: None,
             });
         }
         if arms.is_empty() {
@@ -1447,6 +1707,7 @@ fn compile_field(
         condition,
         size: user_size,
         pos: None,
+        type_params,
         contents,
         enum_labels,
         valid,
@@ -1454,10 +1715,41 @@ fn compile_field(
     })
 }
 
-/// Compile a Kaitai Struct `.ksy` source into a template. Unknown top-level
-/// and per-field keys are ignored, so extra Kaitai metadata does not break a
-/// decode. Errors carry the 1-based line of the offending YAML entry.
-pub fn parse_ksy(src: &str) -> Result<Template, TemplateError> {
+/// Types and enums contributed by resolved meta.imports, merged into the
+/// importing document's root namespace (own definitions win on conflict).
+#[derive(Default)]
+struct ImportCtx {
+    types: HashMap<String, TypeDef>,
+    enums: HashMap<String, EnumMap>,
+}
+
+/// The meta.imports entries of a parsed document, with their source lines.
+fn imports_of(root: &YNode) -> Vec<(String, usize)> {
+    let Some(node) = root.get("meta").and_then(|m| m.get("imports")) else {
+        return Vec::new();
+    };
+    match &node.kind {
+        YKind::List(items) => items
+            .iter()
+            .filter_map(|i| i.scalar().map(|s| (s.trim().to_string(), i.line)))
+            .collect(),
+        _ => node
+            .scalar()
+            .map(|s| vec![(s.trim().to_string(), node.line)])
+            .unwrap_or_default(),
+    }
+}
+
+/// Compile one document, seeding the root namespace with imported types and
+/// enums. When defer_unknown is set (plain parse_ksy), unresolved type
+/// names from meta.imports are left to fail at decode time; after imports
+/// were resolved they are compile errors instead. Returns the template
+/// plus the merged root enums (for transitive import resolution).
+fn compile_ksy(
+    src: &str,
+    imported: ImportCtx,
+    defer_unknown: bool,
+) -> Result<(Template, HashMap<String, EnumMap>), TemplateError> {
     let root = parse_yaml(src)?;
     if root.as_map().is_none() {
         return Err(err(root.line, "top level of .ksy must be a map"));
@@ -1480,21 +1772,31 @@ pub fn parse_ksy(src: &str) -> Result<Template, TemplateError> {
         Some(node) => parse_endian(node)?,
         None => Endian::Big,
     };
+    let types_node = root.get("types");
+    let mut own_names = HashSet::new();
+    if let Some(node) = types_node {
+        collect_type_names(node, &mut own_names)?;
+    }
+    let mut names: HashSet<String> = imported.types.keys().cloned().collect();
+    names.extend(own_names);
+    let mut type_params: HashMap<String, Vec<ParamDef>> = imported
+        .types
+        .iter()
+        .map(|(n, d)| (n.clone(), d.params.clone()))
+        .collect();
+    if let Some(node) = types_node {
+        collect_params(node, &mut type_params)?;
+    }
     let defaults = Defaults {
         endian,
         bit_endian,
         encoding,
-        imports: meta.and_then(|m| m.get("imports")).is_some(),
+        imports: defer_unknown && meta.and_then(|m| m.get("imports")).is_some(),
+        type_params,
     };
-    let root_enums = match root.get("enums") {
-        Some(node) => parse_enums(node)?,
-        None => HashMap::new(),
-    };
-
-    let types_node = root.get("types");
-    let mut names = HashSet::new();
-    if let Some(node) = types_node {
-        collect_type_names(node, &mut names)?;
+    let mut root_enums = imported.enums;
+    if let Some(node) = root.get("enums") {
+        root_enums.extend(parse_enums(node)?);
     }
     let root_local_enums = HashMap::new();
     let fields = match root.get("seq") {
@@ -1507,11 +1809,118 @@ pub fn parse_ksy(src: &str) -> Result<Template, TemplateError> {
         }
         None => Vec::new(),
     };
-    let mut types = HashMap::new();
+    let mut types = imported.types;
     if let Some(node) = types_node {
         compile_types(node, &defaults, &names, &root_enums, 0, &mut types)?;
     }
-    Ok(Template::from_parts(id, endian, fields, instances, types))
+    let template = Template::from_parts(id, endian, fields, instances, types);
+    Ok((template, root_enums))
+}
+
+/// Compile a Kaitai Struct .ksy source into a template. Unknown top-level
+/// and per-field keys are ignored, so extra Kaitai metadata does not break a
+/// decode. Errors carry the 1-based line of the offending YAML entry.
+///
+/// meta.imports are not resolved by this entry point: references to
+/// imported types stay unresolved and fail at decode time (the previous
+/// behaviour for pure strings). Use parse_ksy_with_imports or
+/// parse_ksy_from_file to merge imports.
+pub fn parse_ksy(src: &str) -> Result<Template, TemplateError> {
+    compile_ksy(src, ImportCtx::default(), true).map(|(t, _)| t)
+}
+
+/// Compile a .ksy source, resolving meta.imports through lookup: each
+/// import spec (as written, e.g. /common/riff) is passed to lookup, which
+/// returns the imported document source. Imported types and enums are
+/// merged into the root namespace, so import::type references resolve by
+/// their last segment. Import cycles and unresolvable specs are errors.
+pub fn parse_ksy_with_imports(
+    src: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Template, TemplateError> {
+    let mut visited = Vec::new();
+    resolve_ksy(src, &lookup, &mut visited, true).map(|(t, _)| t)
+}
+
+fn resolve_ksy(
+    src: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    visited: &mut Vec<String>,
+    strict: bool,
+) -> Result<(Template, HashMap<String, EnumMap>), TemplateError> {
+    let root = parse_yaml(src)?;
+    let mut ctx = ImportCtx::default();
+    let mut unresolved = false;
+    for (spec, line) in imports_of(&root) {
+        if visited.len() >= 32 {
+            return Err(err(line, "import nesting is too deep"));
+        }
+        if visited.iter().any(|v| v == &spec) {
+            return Err(err(
+                line,
+                format!(
+                    "import cycle detected: {} -> '{spec}'",
+                    visited.join(" -> ")
+                ),
+            ));
+        }
+        let Some(isrc) = lookup(&spec) else {
+            if strict {
+                return Err(err(line, format!("cannot resolve import '{spec}'")));
+            }
+            // File loader only: keep the old deferral for imports whose
+            // file is simply absent (their types fail at decode time).
+            unresolved = true;
+            continue;
+        };
+        visited.push(spec.clone());
+        let (itpl, ienums) = resolve_ksy(&isrc, lookup, visited, strict)?;
+        visited.pop();
+        for (n, d) in itpl.type_defs() {
+            ctx.types.entry(n).or_insert(d);
+        }
+        for (n, e) in ienums {
+            ctx.enums.entry(n).or_insert(e);
+        }
+    }
+    compile_ksy(src, ctx, unresolved)
+}
+
+/// Read a .ksy file and resolve its meta.imports on disk: for an import
+/// spec S (a leading / is stripped), try S.ksy in the template's directory
+/// and up to three parent directories; a spec already ending in .ksy is
+/// also tried as-is. The search is anchored at the top-level template's
+/// directory for nested imports as well.
+pub fn parse_ksy_from_file(path: &Path) -> Result<Template, TemplateError> {
+    let src = std::fs::read_to_string(path).map_err(|e| TemplateError {
+        line: 0,
+        message: format!("cannot read '{}': {e}", path.display()),
+    })?;
+    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let mut visited = Vec::new();
+    resolve_ksy(&src, &|spec| resolve_import_file(&dir, spec), &mut visited, false)
+        .map(|(t, _)| t)
+}
+
+fn resolve_import_file(dir: &Path, spec: &str) -> Option<String> {
+    let cleaned = spec.trim().trim_start_matches('/');
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if cleaned.ends_with(".ksy") {
+        candidates.push(PathBuf::from(cleaned));
+    }
+    for anc in dir.ancestors().take(4) {
+        if cleaned.ends_with(".ksy") {
+            candidates.push(anc.join(cleaned));
+        } else {
+            candidates.push(anc.join(format!("{cleaned}.ksy")));
+        }
+    }
+    for cand in candidates {
+        if let Ok(s) = std::fs::read_to_string(&cand) {
+            return Some(s);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -2333,5 +2742,177 @@ mod tests {
         assert_eq!(two.fields[1].value, Some(TemplateValue::UInt(0x55)));
         let three = parse_ksy(ksy).unwrap().apply(&[3, 0x55]);
         assert_eq!(three.fields.len(), 1);
+    }
+
+    #[test]
+    fn imports_merged_via_resolver_types_and_enums() {
+        let imported = "meta:\n  id: sub\ntypes:\n  thing:\n    seq:\n      - id: x\n        type: u1\n        enum: kind\nenums:\n  kind:\n    7: seven\n";
+        let root = "meta:\n  imports:\n    - sub\nseq:\n  - id: item\n    type: 'sub::thing'\n  - id: flag\n    type: u1\n    if: item.x == kind::seven\n";
+        let tpl = parse_ksy_with_imports(root, |spec| {
+            if spec == "sub" { Some(imported.to_string()) } else { None }
+        })
+        .unwrap();
+        let tree = tpl.apply(&[7, 0xAB]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let item = &tree.fields[0];
+        assert_eq!(item.children[0].value, Some(TemplateValue::UInt(7)));
+        // Enum merged from the import labels the imported type's field.
+        assert_eq!(item.children[0].enum_label.as_deref(), Some("seven"));
+        assert_eq!(tree.fields[1].value, Some(TemplateValue::UInt(0xAB)));
+        let miss = tpl.apply(&[3, 0xAB]);
+        assert_eq!(miss.fields.len(), 1);
+        assert_eq!(miss.consumed, 1);
+    }
+
+    #[test]
+    fn imports_cycle_and_unresolved_are_errors() {
+        let a = "meta:\n  imports:\n    - b\nseq:\n  - id: x\n    type: u1\n";
+        let b = "meta:\n  imports:\n    - a\nseq:\n  - id: y\n    type: u1\n";
+        let err = parse_ksy_with_imports(a, |s| match s {
+            "a" => Some(a.to_string()),
+            "b" => Some(b.to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(err.message.contains("import cycle"), "{err}");
+        assert_eq!(err.line, 3);
+
+        let missing = "meta:\n  imports:\n    - nope\nseq:\n  - id: x\n    type: u1\n";
+        let err = parse_ksy_with_imports(missing, |_| None).unwrap_err();
+        assert!(err.message.contains("cannot resolve import 'nope'"), "{err}");
+        assert_eq!(err.line, 3);
+    }
+
+    #[test]
+    fn imports_from_file_sibling_parent_and_missing() {
+        let base = std::env::temp_dir().join(format!("hhd-ksy-import-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("common")).unwrap();
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(
+            base.join("common/shared.ksy"),
+            "types:\n  shared_t:\n    seq:\n      - id: v\n        type: u1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("sub/helper.ksy"),
+            "types:\n  helper_t:\n    seq:\n      - id: v\n        type: u2\n",
+        )
+        .unwrap();
+        let root_path = base.join("sub/root.ksy");
+        std::fs::write(
+            &root_path,
+            "meta:\n  imports:\n    - /common/shared\n    - helper\nseq:\n  - id: a\n    type: 'shared::shared_t'\n  - id: b\n    type: 'helper::helper_t'\n",
+        )
+        .unwrap();
+        let tree = parse_ksy_from_file(&root_path).unwrap().apply(&[1, 0x34, 0x12]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.fields[0].children[0].value, Some(TemplateValue::UInt(1)));
+        assert_eq!(tree.fields[1].children[0].value, Some(TemplateValue::UInt(0x1234)));
+
+        // An absent import file defers through the file loader (the type
+        // would fail at decode time if actually used).
+        let lone_path = base.join("sub/lone.ksy");
+        std::fs::write(&lone_path, "meta:\n  imports:\n    - absent_xyz\nseq:\n  - id: x\n    type: u1\n").unwrap();
+        let lone = parse_ksy_from_file(&lone_path).unwrap().apply(&[9]);
+        assert!(lone.errors.is_empty(), "{:?}", lone.errors);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parameterized_type_used_twice_with_different_args() {
+        let ksy = "seq:\n  - id: a\n    type: element(2)\n  - id: n\n    type: u1\n  - id: b\n    type: element(n)\ntypes:\n  element:\n    params:\n      - id: n\n        type: u4\n    seq:\n      - id: data\n        type: bytes\n        size: n\n";
+        let tree = parse_ksy(ksy).unwrap().apply(&[0xAA, 0xBB, 3, 1, 2, 3]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.consumed, 6);
+        let a = &tree.fields[0];
+        assert_eq!(a.type_name, "element(2)");
+        assert_eq!(a.len, 2);
+        assert_eq!(a.children[0].value, Some(TemplateValue::Bytes(vec![0xAA, 0xBB])));
+        let b = &tree.fields[2];
+        assert_eq!(b.len, 3);
+        assert_eq!(b.children[0].value, Some(TemplateValue::Bytes(vec![1, 2, 3])));
+    }
+
+    #[test]
+    fn parameterized_bool_arg_controls_field() {
+        let ksy = "seq:\n  - id: n\n    type: u1\n  - id: x\n    type: rec(n > 1)\n  - id: y\n    type: rec(false)\ntypes:\n  rec:\n    params:\n      - id: flag\n        type: bool\n    seq:\n      - id: payload\n        type: u1\n      - id: extra\n        type: u1\n        if: flag\n";
+        let tree = parse_ksy(ksy).unwrap().apply(&[2, 10, 20, 30]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.consumed, 4);
+        let x = &tree.fields[1];
+        assert_eq!(x.children.len(), 2);
+        assert_eq!(x.children[1].value, Some(TemplateValue::UInt(20)));
+        let y = &tree.fields[2];
+        assert_eq!(y.children.len(), 1);
+        assert_eq!(y.children[0].value, Some(TemplateValue::UInt(30)));
+    }
+
+    #[test]
+    fn type_argument_errors_carry_lines() {
+        let tail = "types:\n  element:\n    params:\n      - id: n\n        type: u4\n    seq:\n      - id: data\n        type: bytes\n        size: n\n";
+        let too_many = format!("seq:\n  - id: a\n    type: element(1, 2)\n{tail}");
+        let err = parse_ksy(&too_many).unwrap_err();
+        assert_eq!(err.line, 3);
+        assert!(err.message.contains("expects 1 type argument, got 2"), "{err}");
+
+        let none_given = format!("seq:\n  - id: a\n    type: element\n{tail}");
+        let err = parse_ksy(&none_given).unwrap_err();
+        assert_eq!(err.line, 3);
+        assert!(err.message.contains("got 0"), "{err}");
+
+        let prim_args = "seq:\n  - id: a\n    type: u2(3)\n";
+        let err = parse_ksy(prim_args).unwrap_err();
+        assert_eq!(err.line, 3);
+        assert!(err.message.contains("does not take type arguments"), "{err}");
+
+        let unknown = "seq:\n  - id: a\n    type: mystery(1)\n";
+        let err = parse_ksy(unknown).unwrap_err();
+        assert!(err.message.contains("unknown type 'mystery'"), "{err}");
+    }
+
+    #[test]
+    fn sizeof_function_and_member_forms() {
+        let ksy = "seq:\n  - id: header\n    type: hdr\n  - id: rest\n    type: bytes\n    size: _sizeof(header)\n  - id: m\n    type: u1\n  - id: one\n    type: bytes\n    size: m._sizeof\n  - id: two\n    type: bytes\n    size: _sizeof(m) + 1\ntypes:\n  hdr:\n    seq:\n      - id: magic\n        type: str\n        size: 2\n      - id: n\n        type: u2\n";
+        let mut data = Vec::new();
+        data.extend_from_slice(b"BM");
+        data.extend_from_slice(&[0x34, 0x12]);
+        data.extend_from_slice(&[1, 2, 3, 4]);
+        data.push(0xEE);
+        data.push(0x99);
+        data.extend_from_slice(&[0x77, 0x88]);
+        let tree = parse_ksy(ksy).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let f = |name: &str| tree.fields.iter().find(|f| f.name == name).unwrap();
+        assert_eq!(f("header").len, 4);
+        assert_eq!(f("rest").value, Some(TemplateValue::Bytes(vec![1, 2, 3, 4])));
+        assert_eq!(f("one").value, Some(TemplateValue::Bytes(vec![0x99])));
+        assert_eq!(f("two").value, Some(TemplateValue::Bytes(vec![0x77, 0x88])));
+        assert_eq!(tree.consumed, data.len() as u64);
+
+        let bad = "seq:\n  - id: x\n    type: bytes\n    size: _sizeof(nope)\n";
+        let tree = parse_ksy(bad).unwrap().apply(&[1]);
+        assert!(
+            tree.errors.iter().any(|e| e.contains("unknown identifier 'nope' in _sizeof")),
+            "{:?}",
+            tree.errors
+        );
+    }
+
+    #[test]
+    fn prim_switch_bool_field_and_param_instance_bmp_like() {
+        let ksy = "seq:\n  - id: len_header\n    type: u4\n  - id: header\n    type: inner(len_header)\ntypes:\n  inner:\n    params:\n      - id: len_header\n        type: u4\n    seq:\n      - id: w\n        type:\n          switch-on: is_core\n          cases:\n            true: u2\n            false: u4\n      - id: flag\n        type: bool\n    instances:\n      is_core:\n        value: len_header == 12\n";
+        let data = [12, 0, 0, 0, 0x44, 0x33, 1];
+        let tree = parse_ksy(ksy).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let header = &tree.fields[1];
+        let w = header.children.iter().find(|c| c.name == "w").unwrap();
+        assert_eq!(w.type_name, "u2");
+        assert_eq!(w.value, Some(TemplateValue::UInt(0x3344)));
+        let flag = header.children.iter().find(|c| c.name == "flag").unwrap();
+        assert_eq!(flag.value, Some(TemplateValue::UInt(1)));
+        let is_core = header.children.iter().find(|c| c.name == "is_core").unwrap();
+        assert_eq!(is_core.value, Some(TemplateValue::UInt(1)));
+        assert_eq!(tree.consumed, 7);
     }
 }

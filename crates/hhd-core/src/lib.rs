@@ -22,7 +22,7 @@ pub mod template;
 
 pub use checksum::{ChecksumAlgo};
 pub use copyas::CopyAsFormat;
-pub use ksy::parse_ksy;
+pub use ksy::{parse_ksy, parse_ksy_from_file, parse_ksy_with_imports};
 pub use search::FloatKind;
 pub use template::{FieldNode, Template, TemplateError, TemplateTree, TemplateValue};
 pub use document::{ByteInfo, DocError, HexDocument, Offset, OffsetBase};

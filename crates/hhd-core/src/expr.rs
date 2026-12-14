@@ -2,7 +2,8 @@
 //!
 //! Supports integer/bool/string literals (hex, binary, `_` separators),
 //! list literals, identifiers, `_root`/`_parent`/`this` scope references,
-//! `_io.size`/`_io.pos`/`_io.eof`, member access (`foo.bar`), calls
+//! `_io.size`/`_io.pos`/`_io.eof`, `_sizeof(x)` / `x._sizeof` byte lengths,
+//! member access (`foo.bar`), calls
 //! (`.to_s()`/`.to_i()`/`.length()`), indexing (`bytes[0]`), unary
 //! `-`/`not`, the usual arithmetic, comparison, bitwise, shift and logical
 //! operators, parentheses and a ternary. Binding powers (loose -> tight) are:
@@ -26,7 +27,17 @@ pub enum Value {
     /// Elements of an inline list literal (ksy array comparisons).
     List(Vec<Value>),
     /// Fields and instances of a decoded user type, for foo.bar access.
-    Struct(HashMap<String, Value>),
+    Struct(StructVal),
+}
+
+/// Field values of a decoded user type plus the byte length of each field
+/// (and of the struct itself), backing `foo._sizeof` member access.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StructVal {
+    pub fields: HashMap<String, Value>,
+    pub sizes: HashMap<String, u64>,
+    /// Total decoded byte length of the struct node, when known.
+    pub len: Option<u64>,
 }
 
 impl fmt::Display for Value {
@@ -127,6 +138,8 @@ enum Node {
     Scoped(Scope, String),
     Neg(Box<Node>),
     Not(Box<Node>),
+    /// `_sizeof(expr)`: decoded byte length of a previously decoded field.
+    Sizeof(Box<Node>),
     List(Vec<Node>),
     Member {
         base: Box<Node>,
@@ -396,6 +409,14 @@ impl Parser {
                         method: field,
                         args,
                     };
+                } else if matches!(field.as_str(), "to_i" | "to_s" | "length") {
+                    // Kaitai allows zero-arg method calls without parens
+                    // (e.g. header_type::bitmap_info_header.to_i).
+                    lhs = Node::Call {
+                        base: Box::new(lhs),
+                        method: field,
+                        args: Vec::new(),
+                    };
                 } else {
                     lhs = Node::Member {
                         base: Box::new(lhs),
@@ -471,6 +492,12 @@ impl Parser {
                         Ok(Node::Scope(scope))
                     }
                 }
+                "_sizeof" if self.peek() == Some(&Tok::Sym("(".to_string())) => {
+                    self.take();
+                    let inner = self.parse_bp(0)?;
+                    self.expect(")")?;
+                    Ok(Node::Sizeof(Box::new(inner)))
+                }
                 "and" | "or" => Err(format!("unexpected keyword '{w}'")),
                 _ => Ok(Node::Ident(w)),
             },
@@ -541,6 +568,8 @@ pub fn parse_expr(src: &str) -> Result<Expr, String> {
 #[derive(Debug, Clone)]
 pub struct Env {
     scopes: Vec<HashMap<String, Value>>,
+    /// Decoded byte length per bound name, parallel to scopes (for _sizeof).
+    field_sizes: Vec<HashMap<String, u64>>,
     /// Current stream position, exposed as `_io.pos`.
     pos: u64,
     /// Sizes of the active (sub)streams; the last one backs `_io.size`.
@@ -555,6 +584,7 @@ impl Env {
     pub fn new(size: u64) -> Self {
         Self {
             scopes: vec![HashMap::new()],
+            field_sizes: vec![HashMap::new()],
             pos: 0,
             sizes: vec![size],
             bases: vec![0],
@@ -600,6 +630,7 @@ impl Env {
     /// Enter a fresh local scope (e.g. one user-type element).
     pub fn push(&mut self) {
         self.scopes.push(HashMap::new());
+        self.field_sizes.push(HashMap::new());
     }
 
     /// Leave the innermost scope, unless it is the root.
@@ -607,6 +638,74 @@ impl Env {
         if self.scopes.len() > 1 {
             self.scopes.pop();
         }
+        if self.field_sizes.len() > 1 {
+            self.field_sizes.pop();
+        }
+    }
+
+    /// Record the decoded byte length of a name in the current scope.
+    pub fn set_size(&mut self, name: &str, len: u64) {
+        self.field_sizes
+            .last_mut()
+            .expect("Env always has a root scope")
+            .insert(name.to_string(), len);
+    }
+
+    fn size_in_scope(&self, idx: usize, name: &str) -> Option<u64> {
+        self.field_sizes.get(idx).and_then(|s| s.get(name)).copied()
+    }
+
+    fn scope_index(&self, scope: Scope) -> Result<usize, String> {
+        match scope {
+            Scope::Root => Ok(0),
+            Scope::This => Ok(self.scopes.len() - 1),
+            Scope::Parent => {
+                if self.scopes.len() < 2 {
+                    return Err("no parent scope".into());
+                }
+                Ok(self.scopes.len() - 2)
+            }
+            Scope::Io => unreachable!(),
+        }
+    }
+
+    /// Decoded byte length of the field a _sizeof operand denotes.
+    fn sizeof_node(&self, node: &Node) -> Result<Value, String> {
+        let size = match node {
+            Node::Ident(name) => self
+                .size_in_scope(self.scopes.len() - 1, name)
+                .ok_or_else(|| format!("unknown identifier '{name}' in _sizeof"))?,
+            Node::Scoped(scope, name) => {
+                let idx = self.scope_index(*scope)?;
+                self.size_in_scope(idx, name).ok_or_else(|| {
+                    format!("unknown identifier '{}.{name}' in _sizeof", scope.keyword())
+                })?
+            }
+            Node::Member { base, field } => match self.eval_node(base)? {
+                Value::Struct(s) => s
+                    .sizes
+                    .get(field)
+                    .copied()
+                    .ok_or_else(|| format!("unknown member '{field}' in _sizeof"))?,
+                other => {
+                    return Err(format!(
+                        "cannot access member '{field}' of {}",
+                        short_kind(&other)
+                    ))
+                }
+            },
+            Node::Sizeof(inner) => match self.sizeof_node(inner)? {
+                Value::Int(v) => u64::try_from(v).unwrap_or(0),
+                _ => return Err("_sizeof operand has no size".into()),
+            },
+            _ => match self.eval_node(node)? {
+                Value::Struct(s) => s.len.ok_or_else(|| {
+                    "cannot take _sizeof of a struct with unknown length".to_string()
+                })?,
+                _ => return Err("cannot take _sizeof of this value".to_string()),
+            },
+        };
+        Ok(Value::Int(size as i128))
     }
 
     /// Define a name in the current scope only.
@@ -648,17 +747,7 @@ impl Env {
                 _ => unreachable!("parser rejects other _io fields"),
             },
             Node::Scoped(scope, field) => {
-                let idx = match scope {
-                    Scope::Root => 0,
-                    Scope::This => self.scopes.len() - 1,
-                    Scope::Parent => {
-                        if self.scopes.len() < 2 {
-                            return Err("no parent scope".into());
-                        }
-                        self.scopes.len() - 2
-                    }
-                    Scope::Io => unreachable!(),
-                };
+                let idx = self.scope_index(*scope)?;
                 self.scopes[idx]
                     .get(field)
                     .cloned()
@@ -707,8 +796,11 @@ impl Env {
                 }
                 call_method(base, method, &values)
             }
+            Node::Sizeof(inner) => self.sizeof_node(inner),
+            Node::Member { base, field } if field == "_sizeof" => self.sizeof_node(base),
             Node::Member { base, field } => match self.eval_node(base)? {
-                Value::Struct(mut fields) => fields
+                Value::Struct(mut s) => s
+                    .fields
                     .remove(field)
                     .ok_or_else(|| format!("unknown member '{field}'")),
                 other => Err(format!(
@@ -974,6 +1066,28 @@ mod tests {
             Err(e) => e.contains("unknown identifier"),
             Ok(_) => false,
         }
+    }
+
+    #[test]
+    fn sizeof_and_bare_method_calls() {
+        let mut env = Env::new(0);
+        env.set("n", Value::Int(7));
+        env.set_size("n", 4);
+        assert_eq!(
+            parse_expr("_sizeof(n)").unwrap().eval(&env).unwrap(),
+            Value::Int(4)
+        );
+        assert_eq!(
+            parse_expr("n._sizeof + 1").unwrap().eval(&env).unwrap(),
+            Value::Int(5)
+        );
+        assert!(parse_expr("_sizeof(nope)")
+            .unwrap()
+            .eval(&env)
+            .unwrap_err()
+            .contains("unknown identifier 'nope' in _sizeof"));
+        // Kaitai zero-arg methods may omit parens (enumref.to_i).
+        assert_eq!(val("12.to_i"), Value::Int(12));
     }
 
     #[test]

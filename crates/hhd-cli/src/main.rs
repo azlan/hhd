@@ -11,7 +11,7 @@
 use hhd_core::checksum::{byte_frequencies, compute, compute_all, entropy, ChecksumAlgo};
 use hhd_core::document::HexDocument;
 use hhd_core::inspector::{inspect, Endian};
-use hhd_core::parse_ksy;
+use hhd_core::ksy::parse_ksy_from_file;
 use hhd_core::search::{find_all_from, format_hex_dump, parse_hex_pattern};
 use hhd_core::template::{parse_template, FieldNode, Template, TemplateValue};
 
@@ -206,19 +206,21 @@ fn main() {
         }
         "template" => {
             let template_path = args.get(3).cloned().unwrap_or_else(|| usage());
-            let src = match std::fs::read_to_string(&template_path) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("cannot read {template_path}: {e}");
-                    std::process::exit(1);
-                }
-            };
             let is_ksy = template_path
                 .rsplit_once('.')
                 .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("ksy"));
+            // .ksy templates go through the file-aware loader so
+            // meta.imports resolve relative to the template's directory.
             let parsed: Result<Template, _> = if is_ksy {
-                parse_ksy(&src)
+                parse_ksy_from_file(std::path::Path::new(&template_path))
             } else {
+                let src = match std::fs::read_to_string(&template_path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("cannot read {template_path}: {e}");
+                        std::process::exit(1);
+                    }
+                };
                 parse_template(&src)
             };
             let tpl = match parsed {
