@@ -14,6 +14,11 @@ In the GUI: Analysis > Load template... and pick a file, or the Open...
 button in the Template tab of the Results pane. Any extension other than
 `.ksy` is parsed as HHD's own line-oriented DSL.
 
+`hhd-cli template <file> --auto [dir]` scans a templates directory (default
+`templates`) and picks the template that cleanly decodes the file: by file
+extension first (for formats without a magic signature), otherwise by
+signature validation and most decoded fields.
+
 ## Shipped formats (42)
 
 | Template | Format |

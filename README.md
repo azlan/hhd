@@ -133,6 +133,8 @@ hhd-cli find file.bin "DE AD ?F"            # hex pattern, offsets as 0x...
 hhd-cli stats file.bin                      # byte frequencies + entropy
 hhd-cli dump file.bin [bytes-per-row]       # hex dump of the first 4 KiB
 hhd-cli template file.bin format.ksy        # decode with a .ksy (or the built-in DSL, any extension)
+hhd-cli template file.bin --auto [dir]      # pick the matching bundled template (default dir: templates)
+hhd-cli template file.bin format.ksy --json # machine-readable field tree
 ```
 
 ## Usage

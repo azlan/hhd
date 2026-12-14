@@ -1822,7 +1822,7 @@ fn compile_field(
     // rather than failing the whole template.
     let valid = match item.get("valid") {
         Some(node) if node.get("expr").is_some() => None,
-        Some(node) if prim.is_some() || is_str => parse_valid(node)?,
+        Some(node) if prim.is_some() || is_str || bits.is_some() => parse_valid(node)?,
         _ => None,
     };
 
@@ -2734,6 +2734,18 @@ mod tests {
         assert_eq!(
             tag.error.as_deref(),
             Some("validity check failed: expected \"END\", got \"BAD\"")
+        );
+    }
+
+    #[test]
+    fn valid_checks_apply_to_bit_fields() {
+        let ksy = "seq:\n  - id: sync\n    type: b11\n    valid: 0x7FF\n  - id: tail\n    type: b5\n";
+        let ok = parse_ksy(ksy).unwrap().apply(&[0xFF, 0xE0]);
+        assert!(ok.fields[0].error.is_none(), "{:?}", ok.fields[0].error);
+        let bad = parse_ksy(ksy).unwrap().apply(&[0x7E, 0x90]);
+        assert_eq!(
+            bad.fields[0].error.as_deref(),
+            Some("validity check failed: expected 2047, got 1012")
         );
     }
 

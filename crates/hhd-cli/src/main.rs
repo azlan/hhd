@@ -230,12 +230,83 @@ fn tree_to_json(file: &str, template: &str, size: u64, tree: &TemplateTree) -> S
     out.push_str(&format!("  \"errors\": [\n{view}\n  ]\n}}"));
     out
 }
+fn node_has_error(node: &FieldNode) -> bool {
+    node.error.is_some() || node.children.iter().any(node_has_error)
+}
+
+/// True when a decoded tree is error-free and consumed the whole input.
+fn tree_is_clean(tree: &TemplateTree, data_len: u64) -> bool {
+    tree.errors.is_empty()
+        && tree.consumed == data_len
+        && tree.fields.iter().all(|f| !node_has_error(f))
+}
+
+fn count_nodes(fields: &[FieldNode]) -> usize {
+    fields
+        .iter()
+        .map(|f| 1 + count_nodes(&f.children))
+        .sum()
+}
+
+/// Pick the most detailed `.ksy` in `dir` that cleanly decodes `data`.
+/// An extension hint (`file.tga` -> `tga.ksy`) wins for formats that
+/// have no magic signature of their own.
+fn find_auto_template(
+    dir: &std::path::Path,
+    data: &[u8],
+    hint_ext: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    let len = data.len() as u64;
+    if let Some(ext) = hint_ext {
+        let candidate = dir.join(format!("{}.ksy", ext.to_ascii_lowercase()));
+        if candidate.is_file() {
+            if let Ok(tpl) = parse_ksy_from_file(&candidate) {
+                if tree_is_clean(&tpl.apply(data), len) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("ksy"))
+        })
+        .collect();
+    entries.sort();
+    let mut best: Option<(usize, std::path::PathBuf)> = None;
+    for path in entries {
+        // Without any signature check (contents:/valid:) a template can
+        // "cleanly" decode arbitrary bytes; skip those for auto-detection.
+        let has_signature = std::fs::read_to_string(&path)
+            .is_ok_and(|src| src.contains("contents:") || src.contains("valid:"));
+        if !has_signature {
+            continue;
+        }
+        let Ok(tpl) = parse_ksy_from_file(&path) else {
+            continue;
+        };
+        let tree = tpl.apply(data);
+        if !tree_is_clean(&tree, len) {
+            continue;
+        }
+        let score = count_nodes(&tree.fields);
+        if best.as_ref().is_none_or(|(b, _)| score > *b) {
+            best = Some((score, path));
+        }
+    }
+    best.map(|(_, p)| p)
+}
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("");
     let usage: fn() -> ! = || {
         eprintln!("usage: hhd-cli <info|checksum|find|stats|dump|template> <file> [args...]");
         eprintln!("       hhd-cli template <file> <template.ksy|template.hexpat|template-file> [--json]");
+        eprintln!("       hhd-cli template <file> --auto [template-dir]   (default dir: templates)");
         eprintln!(
             "       A .ksy suffix selects the Kaitai Struct front-end, a .hexpat suffix the ImHex pattern front-end; otherwise the DSL is used."
         );
@@ -312,6 +383,57 @@ fn main() {
             print!("{}", format_hex_dump(&data, 0, bpr));
         }
         "template" => {
+            let is_json = args.iter().skip(3).any(|a| a == "--json");
+            if let Some(auto_idx) = args.iter().skip(3).position(|a| a == "--auto") {
+                let auto_idx = auto_idx + 3;
+                let dir = args
+                    .get(auto_idx + 1)
+                    .filter(|a| !a.starts_with("--"))
+                    .cloned()
+                    .unwrap_or_else(|| "templates".to_string());
+                let data = match doc.read_range(0, doc.len()) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        eprintln!("cannot read {path}: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                let ext_hint = std::path::Path::new(&path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase());
+                let chosen = match find_auto_template(
+                    std::path::Path::new(&dir),
+                    &data,
+                    ext_hint.as_deref(),
+                ) {
+                    Some(p) => p,
+                    None => {
+                        eprintln!("no template in '{dir}' cleanly decodes {path}");
+                        std::process::exit(1);
+                    }
+                };
+                let tpl = match parse_ksy_from_file(&chosen) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("template error at line {}: {}", e.line, e.message);
+                        std::process::exit(2);
+                    }
+                };
+                let tree = tpl.apply(&data);
+                let chosen_s = chosen.display().to_string();
+                if is_json {
+                    println!("{}", tree_to_json(&path, &chosen_s, data.len() as u64, &tree));
+                } else {
+                    eprintln!("auto template: {chosen_s}");
+                    println!("{} ({} bytes)", path, data.len());
+                    for field in &tree.fields {
+                        print_node(field, 1);
+                    }
+                    println!("consumed: {} of {} bytes", tree.consumed, data.len());
+                }
+                return;
+            }
             let template_path = args.get(3).cloned().unwrap_or_else(|| usage());
             let is_ksy = template_path
                 .rsplit_once('.')
@@ -352,7 +474,7 @@ fn main() {
                 }
             };
             let tree = tpl.apply(&data);
-            if args.iter().any(|a| a == "--json") {
+            if is_json {
                 println!(
                     "{}",
                     tree_to_json(&path, &template_path, data.len() as u64, &tree)
@@ -376,6 +498,31 @@ fn main() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn tree_is_clean_requires_full_clean_decode() {
+        let clean = TemplateTree {
+            fields: vec![FieldNode {
+                name: "a".into(),
+                type_name: "u1".into(),
+                offset: 0,
+                len: 1,
+                value: Some(TemplateValue::UInt(1)),
+                children: Vec::new(),
+                error: None,
+                enum_label: None,
+            }],
+            consumed: 1,
+            errors: Vec::new(),
+        };
+        assert!(tree_is_clean(&clean, 1));
+        assert!(!tree_is_clean(&clean, 2), "partial consumption is not clean");
+        let mut with_node_error = clean.clone();
+        with_node_error.fields[0].error = Some("bad".into());
+        assert!(!tree_is_clean(&with_node_error, 1));
+        let mut with_tree_error = clean.clone();
+        with_tree_error.errors.push("x".into());
+        assert!(!tree_is_clean(&with_tree_error, 1));
+    }
     #[test]
     fn str_and_bytes_render_differently() {
         assert_eq!(
