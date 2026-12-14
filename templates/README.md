@@ -51,7 +51,7 @@ signature validation and most decoded fields.
 | `pcapng` | PCAPNG - pcap Next Generation (section header, IDB and enhanced packets) |
 | `pdf` | PDF - Portable Document Format header, first object and xref/trailer |
 | `pe` | PE - Windows portable executable header (DOS stub + COFF + PE32/PE32+ optional header) |
-| `png` | PNG - Portable Network Graphics (IHDR fields decoded, chunks enumerated) |
+| `png` | PNG - Portable Network Graphics (chunks enumerated; IHDR and PLTE decoded) |
 | `qcow2` | QCOW2 - QEMU copy-on-write v2/v3 disk image header |
 | `sqlite` | SQLite - SQLite 3 database header (100 bytes) |
 | `stl` | STL - binary stereolithography mesh (header + triangles) |
@@ -59,7 +59,7 @@ signature validation and most decoded fields.
 | `tga` | TGA - Truevision Targa image header (v1/v2 footer parsed when present) |
 | `ttf` | TTF - TrueType sfnt version and table directory |
 | `wasm` | WASM - WebAssembly module magic, version and first section |
-| `wav` | WAV - RIFF/WAVE audio (chunks enumerated, odd sizes padded) |
+| `wav` | WAV - RIFF/WAVE audio (fmt chunk decoded; odd-sized chunks padded) |
 | `webp` | WebP - RIFF container (VP8, VP8L and VP8X chunk headers) |
 | `woff` | WOFF - Web Open Font Format header and table directory |
 | `xz` | XZ - .xz stream header and first block header (little-endian integers) |

@@ -449,6 +449,26 @@ fn looks_like_entry(text: &str, _line: usize) -> bool {
     if text == "-" || text.starts_with("- ") {
         return true;
     }
+    // Quoted keys may contain spaces or colons ('fmt ', 'a:b').
+    if text.starts_with('\'') || text.starts_with('"') {
+        let quote = text.chars().next().unwrap();
+        let rest = &text[1..];
+        let mut escaped = false;
+        for (i, c) in rest.char_indices() {
+            if quote == '"' && escaped {
+                escaped = false;
+                continue;
+            }
+            if quote == '"' && c == '\\' {
+                escaped = true;
+                continue;
+            }
+            if c == quote {
+                return rest[i + 1..].trim_start().starts_with(':');
+            }
+        }
+        return false;
+    }
     match text.split_once(':') {
         // A map key cannot contain whitespace or another colon; this keeps
         // continuation lines like "or foo == bar::baz" out of the key path.
@@ -2791,6 +2811,14 @@ mod tests {
         let tree = parse_ksy(expr_bound).unwrap().apply(&[0]);
         assert!(tree.errors.is_empty(), "{:?}", tree.errors);
         assert_eq!(tree.fields[0].error, None);
+    }
+
+    #[test]
+    fn quoted_switch_case_keys_with_spaces_parse_as_map() {
+        let ksy = "meta:\n  id: t\n  endian: le\n  encoding: ASCII\nseq:\n  - id: a\n    type: str\n    size: 4\n  - id: b\n    type:\n      switch-on: a\n      cases:\n        'fmt ': u1\n        _: u2\n";
+        let tree = parse_ksy(ksy).unwrap().apply(b"fmt \x01\x02");
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.fields[1].value, Some(TemplateValue::UInt(1)));
     }
 
     #[test]
