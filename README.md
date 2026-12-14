@@ -119,7 +119,10 @@ xdg-desktop-portal (rfd), and its binary
 is also named `hhd`. See `crates/hhd-wayland/README.md` for its scope.
 
 Running with no argument opens an empty editor; file paths open as tabs and
-drag & drop works too. On Windows `hhd.exe` is a GUI-subsystem binary
+drag & drop works too. `--readonly` opens the given files read-only, and
+`--template <file.ksy|tpl>` decodes the active document with that template on
+startup (Template pane populated; `.ksy`/`.hexpat` by extension, anything else
+as the built-in DSL). On Windows `hhd.exe` is a GUI-subsystem binary
 (no console window); on Linux the wayland `hhd` is a plain ELF binary.
 `hhd-cli` stays a console tool:
 

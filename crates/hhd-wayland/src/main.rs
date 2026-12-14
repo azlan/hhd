@@ -11732,20 +11732,37 @@ fn dispatch_timed(
 }
 
 fn main() {
-    let initial: Vec<PathBuf> = std::env::args()
-        .skip(1)
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .collect();
+    // CLI: [--readonly] [--template <file>] [files...]
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut readonly = false;
+    let mut template_path: Option<PathBuf> = None;
+    {
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--readonly" => readonly = true,
+                "--template" => template_path = args.next().map(PathBuf::from),
+                _ if arg.starts_with("--template=") => {
+                    template_path = Some(PathBuf::from(&arg["--template=".len()..]));
+                }
+                _ => {
+                    let p = PathBuf::from(arg);
+                    if p.is_file() {
+                        files.push(p);
+                    }
+                }
+            }
+        }
+    }
     let settings = load_settings();
     let mut tabs: Vec<Editor> = Vec::new();
-    for p in initial.iter() {
+    for p in files.iter() {
         match HexDocument::open_path(p) {
             Ok(doc) => tabs.push(Editor::new(doc)),
             Err(e) => eprintln!("hhd: cannot open {}: {e}", p.display()),
         }
     }
-    if std::env::args().any(|a| a == "--readonly") {
+    if readonly {
         for t in &mut tabs {
             t.readonly = true;
         }
@@ -11754,6 +11771,24 @@ fn main() {
         tabs.push(Editor::new(HexDocument::new_empty()));
     }
     let active = tabs.len() - 1;
+    // CLI --template: decode it into the active tab up front so the GUI
+    // starts with the Template pane populated (also headless-testable).
+    let mut startup_template = false;
+    if let Some(tpl) = template_path {
+        if let Some(tab) = tabs.last_mut() {
+            let len = tab.doc.len();
+            match tab.doc.read_range(0, len) {
+                Ok(data) => match template_pane::load_template_file(&tpl, &data) {
+                    Ok(state) => {
+                        tab.template = Some(state);
+                        startup_template = true;
+                    }
+                    Err(e) => eprintln!("hhd: {e}"),
+                },
+                Err(e) => eprintln!("hhd: cannot read document for template: {e}"),
+            }
+        }
+    }
 
     let conn = match Connection::connect_to_env() {
         Ok(c) => c,
@@ -11887,8 +11922,8 @@ fn main() {
         search_results: Vec::new(),
         goto_base_mem: None,
         goto_rel_mem: GotoRel::Begin,
-        search_dock_open: init_show_results,
-        search_dock_tab: 1,
+        search_dock_open: init_show_results || startup_template,
+        search_dock_tab: if startup_template { 3 } else { 1 },
         search_dock_h: init_results_h.clamp(90.0, 1200.0),
         search_selected_row: None,
         search_scroll: 0.0,
