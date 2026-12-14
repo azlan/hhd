@@ -2615,11 +2615,49 @@ enum CursorShape {
 /// border so the invisible resize zone is findable by mouse.
 const CSD_EDGE_W: f64 = 10.0;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum ToolFocus {
     Editor,
     Inspector,
     Results,
+}
+
+/// Keyboard focus implied by a pointer press at (x, y): the pane
+/// under the pointer owns the keyboard until the next press (or Esc,
+/// which returns to the editor). Hidden panes pass None; presses
+/// outside every pane (menu bar, toolbar, title bar) return None so
+/// the current focus is kept.
+fn focus_for_press(
+    x: f64,
+    y: f64,
+    editor: Rect,
+    inspector: Option<Rect>,
+    results: Option<Rect>,
+) -> Option<ToolFocus> {
+    if inspector.is_some_and(|r| r.contains(x, y)) {
+        Some(ToolFocus::Inspector)
+    } else if results.is_some_and(|r| r.contains(x, y)) {
+        Some(ToolFocus::Results)
+    } else if editor.contains(x, y) {
+        Some(ToolFocus::Editor)
+    } else {
+        None
+    }
+}
+
+/// Focus after a press: the pane under the press wins over `current`
+/// (a miss keeps it). Widget handlers run during the frame draw and
+/// may select rows after the press was handled, so the latest press
+/// is re-applied at the end of the frame with this same rule.
+fn focus_after_press(
+    current: ToolFocus,
+    x: f64,
+    y: f64,
+    editor: Rect,
+    inspector: Option<Rect>,
+    results: Option<Rect>,
+) -> ToolFocus {
+    focus_for_press(x, y, editor, inspector, results).unwrap_or(current)
 }
 
 struct App {
@@ -7564,6 +7602,15 @@ impl App {
             ed.hscroll_bytes = (ed.hscroll_bytes + ui.st.wheel_x).clamp(0, bpr);
             self.dirty = true;
         }
+        // Widget handlers run while drawing; a template/checksum row
+        // click selects on release, which can land in the same frame
+        // as a newer press in another pane (a fast follow-up click).
+        // Re-assert the newest press's pane so it keeps the keyboard.
+        if let Some((px, py)) = ui.st.press {
+            if self.dialog.is_none() {
+                self.apply_press_focus(px, py);
+            }
+        }
         // Text-field Ctrl+C/X: publish to the Wayland clipboard.
         if let Some(txt) = ui.st.clipboard_out.take() {
             if let Some(qh) = self.qh_stored.clone() {
@@ -7918,6 +7965,30 @@ impl App {
         self.dirty = true;
     }
 
+    /// Panes the pointer can move keyboard focus to. The inspector
+    /// and Results dock only participate while visible (their rects
+    /// are stale when hidden).
+    fn focus_panes(&self) -> (Rect, Option<Rect>, Option<Rect>) {
+        (
+            self.editor_rect,
+            self.settings.show_inspector.then_some(self.inspector_rect),
+            self.search_dock_open.then_some(self.results_rect),
+        )
+    }
+
+    /// Pointer press -> keyboard focus (see `focus_after_press`).
+    fn apply_press_focus(&mut self, x: f64, y: f64) {
+        let (editor, inspector, results) = self.focus_panes();
+        self.tool_focus = focus_after_press(
+            self.tool_focus,
+            x,
+            y,
+            editor,
+            inspector,
+            results,
+        );
+    }
+
     /// Template list click / keyboard nav: select the node's byte
     /// range (len 0 -> caret), scroll it visible, and show its
     /// full details in the status line.
@@ -7937,7 +8008,6 @@ impl App {
             return;
         };
         self.template_selected_row = Some(resolved);
-        self.tool_focus = ToolFocus::Results;
         let (start, len) = template_pane::selection_range(&row, self.editor().len());
         if len == 0 {
             let ed = &mut self.tabs[self.active];
@@ -8022,7 +8092,6 @@ impl App {
                 ui.text(rect.x + 470.0, y, &fit_text(ui, &row.usage, FontKind::Sans, 12.0, 300.0), FontKind::Sans, 12.0, ui.st.palette.text);
                 if ui.clickable("dock_checksum_row", r) {
                     self.checksum_row_selected = true;
-                    self.tool_focus = ToolFocus::Results;
                     self.dirty = true;
                 }
                 y += 20.0;
@@ -11453,13 +11522,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                             state.ui.on_press(x, y);
                             state.left_down = true;
                             if state.dialog.is_none() {
-                                if state.inspector_rect.contains(x, y) {
-                                    state.tool_focus = ToolFocus::Inspector;
-                                } else if state.results_rect.contains(x, y) {
-                                    state.tool_focus = ToolFocus::Results;
-                                } else if state.editor_rect.contains(x, y) {
-                                    state.tool_focus = ToolFocus::Editor;
-                                }
+                                state.apply_press_focus(x, y);
                             }
                         } else if button == 0x111 {
                             state.ui.on_right_press(x, y);
@@ -12059,5 +12122,79 @@ mod tests {
             Ok(hhd_core::document::GotoOutcome::Target(255))
         );
         assert!(goto_target(0, 1000, OffsetBase::Decimal, GotoRel::Begin, "FF").is_err());
+    }
+
+    // ---- pointer press -> tool focus ------------------------------
+    //
+    // Layout mirror used by the focus tests: editor left, inspector
+    // right, Results dock across the bottom.
+    fn panes() -> (Rect, Option<Rect>, Option<Rect>) {
+        (
+            Rect::new(0.0, 140.0, 900.0, 594.0),
+            Some(Rect::new(903.0, 140.0, 297.0, 594.0)),
+            Some(Rect::new(0.0, 734.0, 1200.0, 66.0)),
+        )
+    }
+
+    #[test]
+    fn hex_press_takes_focus_back_from_results() {
+        let (ed, insp, res) = panes();
+        // Regression: a template-row click leaves focus on Results;
+        // the next hex-view press must own the keyboard again even
+        // when the row's release is processed after that press.
+        assert_eq!(
+            focus_after_press(ToolFocus::Results, 100.0, 200.0, ed, insp, res),
+            ToolFocus::Editor
+        );
+        assert_eq!(focus_for_press(100.0, 200.0, ed, insp, res), Some(ToolFocus::Editor));
+    }
+
+    #[test]
+    fn template_row_press_keeps_results_focus() {
+        let (ed, insp, res) = panes();
+        // Row clicks focus the dock (arrow-key navigation follows).
+        assert_eq!(
+            focus_after_press(ToolFocus::Editor, 120.0, 760.0, ed, insp, res),
+            ToolFocus::Results
+        );
+        assert_eq!(
+            focus_after_press(ToolFocus::Results, 400.0, 750.0, ed, insp, res),
+            ToolFocus::Results
+        );
+    }
+
+    #[test]
+    fn inspector_press_focuses_inspector() {
+        let (ed, insp, res) = panes();
+        assert_eq!(
+            focus_after_press(ToolFocus::Editor, 950.0, 300.0, ed, insp, res),
+            ToolFocus::Inspector
+        );
+    }
+
+    #[test]
+    fn hidden_panes_do_not_take_focus() {
+        // With the inspector hidden the editor spans the full width
+        // and the dock rect is stale; neither may claim the press.
+        let ed = Rect::new(0.0, 140.0, 1200.0, 594.0);
+        assert_eq!(
+            focus_after_press(ToolFocus::Editor, 950.0, 300.0, ed, None, None),
+            ToolFocus::Editor
+        );
+        assert_eq!(focus_for_press(950.0, 300.0, ed, None, None), Some(ToolFocus::Editor));
+    }
+
+    #[test]
+    fn press_outside_panes_keeps_focus() {
+        let (ed, insp, res) = panes();
+        // Menu bar / toolbar / title bar presses never move focus.
+        for current in [ToolFocus::Editor, ToolFocus::Inspector, ToolFocus::Results] {
+            assert_eq!(focus_for_press(10.0, 20.0, ed, insp, res), None);
+            assert_eq!(focus_after_press(current, 10.0, 20.0, ed, insp, res), current);
+        }
+        // The editor/dock boundary belongs to the dock (its rect
+        // starts there); the byte row above it stays the editor's.
+        assert_eq!(focus_for_press(100.0, 733.0, ed, insp, res), Some(ToolFocus::Editor));
+        assert_eq!(focus_for_press(100.0, 734.0, ed, insp, res), Some(ToolFocus::Results));
     }
 }
