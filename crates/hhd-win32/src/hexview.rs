@@ -24,7 +24,7 @@ pub const COL_SEL_FG: u32 = rgb(255, 255, 255);
 pub const COL_UNDEFINED: u32 = rgb(140, 140, 140);
 pub const COL_HL: u32 = rgb(30, 100, 200);
 pub const COL_GHOST: u32 = rgb(150, 150, 150);
-pub const COL_BOOKMARK: u32 = rgb(200, 120, 0);
+pub const COL_BOOKMARK: u32 = rgb(210, 30, 30);
 // Data-comparison diff highlighting (better than HxD's same-colour
 // bold bytes): amber fill for every differing byte, deep-red fill +
 // frame for the current jump target, red tick in the gutter per
@@ -65,7 +65,8 @@ pub fn geom(app: &App, bpr: usize) -> Geom {
     let cw = app.char_w.max(1);
     let offset_digits = app.offset_width();
     let offset_w = cw * offset_digits as i32;
-    let marker_w = cw;
+    // HxD leaves a wider gutter for its red bookmark glyph.
+    let marker_w = cw + crate::dialogs::scale(8, app.dpi);
     let offset_x = marker_w;
     let hex_x = offset_x + offset_w + cw * 2;
     let show_hex = app.show_hex();
@@ -392,18 +393,25 @@ pub fn paint(app: &mut App, hdc: HDC, client_w: i32, client_h: i32) {
                 first_off + r as u64 * bpr as u64
             };
             if tab.bookmarks.iter().flatten().any(|&bk| bk == row_off) {
-                // orange triangle in the marker column
+                // Small red bookmark ribbon in the gutter (HxD draws
+                // a red flag icon at this position).
                 unsafe {
+                    let x0 = 1;
+                    let x1 = (g.marker_w - 1).max(x0 + 6);
+                    let y0 = y + 1;
+                    let y1 = y + row_h - 1;
+                    let pts = [
+                        POINT { x: x0, y: y0 },
+                        POINT { x: x1, y: y0 },
+                        POINT { x: x1, y: y1 },
+                        POINT { x: (x0 + x1) / 2, y: y0 + (y1 - y0) * 2 / 3 },
+                        POINT { x: x0, y: y1 },
+                    ];
                     let brush = CreateSolidBrush(COL_BOOKMARK);
                     let old = SelectObject(hdc, brush as HGDIOBJ);
-                    let pen = CreatePen(PS_SOLID, 1, COL_BOOKMARK);
+                    let pen = CreatePen(PS_SOLID, 1, rgb(20, 20, 20));
                     let oldp = SelectObject(hdc, pen as HGDIOBJ);
-                    let pts = [
-                        POINT { x: 1, y: y + 3 },
-                        POINT { x: 1, y: y + row_h - 4 },
-                        POINT { x: cw - 2, y: y + row_h / 2 },
-                    ];
-                    Polygon(hdc, pts.as_ptr(), 3);
+                    Polygon(hdc, pts.as_ptr(), 5);
                     SelectObject(hdc, old);
                     SelectObject(hdc, oldp);
                     DeleteObject(brush as HGDIOBJ);

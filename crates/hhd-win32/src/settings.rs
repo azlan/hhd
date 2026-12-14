@@ -128,7 +128,7 @@ impl Default for Settings {
             bytes_per_row: 16,
             charset: TextCharset::WindowsAnsi,
             show_inspector: true,
-            show_results: true,
+            show_results: false,
             adapt_width: false,
             visible_columns: VisibleColumns::Both,
             byte_group: 1,

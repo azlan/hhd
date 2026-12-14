@@ -423,7 +423,7 @@ impl App {
             checksum_scope_selected: false,
             checksum_compare: None,
             checksum_row: None,
-            checksum_expected_visible: true,
+            checksum_expected_visible: false,
             checksum_calculating: false,
             checksum_gen: 0,
             generate_state: dialogs::GenerateState {
@@ -1169,15 +1169,19 @@ impl App {
                 set(3, if tab.doc.is_modified() { "* Modified *" } else { "" });
                 let mode = if tab.insert_mode { "Insert" } else { "Overwrite" };
                 set(4, mode);
-                let mut last = format!("{} | {}", tab.column_label(), self.charset.label());
+                // HxD keeps the status bar minimal: Offset and mode
+                // always, Block/Length/Modified only when relevant, and
+                // no charset/column/bookmark text (bookmarks use the
+                // hex-view gutter instead).
+                let mut last = String::new();
                 if !self.status_message.is_empty() {
-                    last.push_str(&format!(" | {}", self.status_message));
-                }
-                if let Some((i, v)) = tab.bookmarks.iter().enumerate().find_map(|(i, b)| b.map(|v| (i, v))) {
-                    last.push_str(&format!(" | Bookmark {i}: 0x{v:X}"));
+                    last.push_str(&self.status_message);
                 }
                 if let Some(cmp) = &self.compare {
-                    last.push_str(&format!(" | Compare {}/{}", cmp.idx + 1, cmp.diffs.len().max(1)));
+                    if !last.is_empty() {
+                        last.push_str(" | ");
+                    }
+                    last.push_str(&format!("Compare {}/{}", cmp.idx + 1, cmp.diffs.len().max(1)));
                 }
                 set(5, &last);
             }
@@ -1791,14 +1795,9 @@ impl App {
             mv(self.status_hwnd, 0, h - status_h, w, status_h);
             // status parts
             if !self.status_hwnd.is_null() {
-                let mut edges: Vec<i32> = vec![
-                    s(180),
-                    s(180) + s(180),
-                    s(180) + s(180) + s(140),
-                    s(180) + s(180) + s(140) + s(120),
-                    s(180) + s(180) + s(140) + s(120) + s(110),
-                    -1,
-                ];
+                // Offset | Block | Length | Modified | mode | transient
+                // (mode starts at ~680px like HxD's status bar).
+                let mut edges: Vec<i32> = vec![s(180), s(400), s(560), s(680), s(820), -1];
                 SendMessageW(self.status_hwnd, SB_SETPARTS, edges.len(), edges.as_mut_ptr() as isize);
             }
             self.update_hex_scrollbar();

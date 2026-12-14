@@ -129,6 +129,10 @@ pub struct Builder {
     pub hwnd: HWND,
     pub dpi: u32,
     font: HFONT,
+    // Per-dialog control metrics (100 = unchanged). Keeps a few
+    // oversized dialogs close to HxD's proportions.
+    dx: i32,
+    dy: i32,
 }
 
 /// WM_CHAR filter for numeric EDITs: silently drops keystrokes
@@ -229,10 +233,10 @@ impl Builder {
                 pcw(class),
                 t.as_ptr(),
                 style | WS_CHILD | WS_VISIBLE,
-                self.s(x),
-                self.s(y),
-                self.s(w),
-                self.s(h),
+                self.s(x * self.dx / 100),
+                self.s(y * self.dy / 100),
+                self.s(w * self.dx / 100),
+                self.s(h * self.dy / 100),
                 self.hwnd,
                 id as *mut c_void,
                 0 as HINSTANCE,
@@ -525,7 +529,9 @@ pub fn create_hex_font(family: &str, height_px: i32, bold: bool, italic: bool, u
 
 fn make_font(dpi: u32, bold: bool) -> HFONT {
     unsafe {
-        let h = ((9 * dpi as i32) / 72).max(8);
+        // HxD's dialogs use Tahoma 8pt; 9pt made every dialog
+        // noticeably larger than the reference.
+        let h = ((8 * dpi as i32) / 72).max(8);
         let face = wide("Tahoma");
         CreateFontW(
             -h,
@@ -553,12 +559,23 @@ where
     S: DialogHandler + 'static,
     F: FnOnce(&Builder, &mut S),
 {
+    run_metrics(parent, title, w, h, 100, 100, handler, build)
+}
+
+/// Like `run`, but scales this dialog's client size and every control
+/// by dx/dy percent (HxD-sized metrics for the few dialogs that were
+/// visibly oversized).
+pub fn run_metrics<S, F>(parent: HWND, title: &str, w: i32, h: i32, dx: i32, dy: i32, handler: S, build: F) -> (S, i32)
+where
+    S: DialogHandler + 'static,
+    F: FnOnce(&Builder, &mut S),
+{
     unsafe {
         let cls = dialog_class::<S>();
         let dpi = if parent.is_null() { 96 } else { GetDpiForWindow(parent) }.max(96);
         let font = make_font(dpi, false);
-        let pw = scale(w, dpi);
-        let ph = scale(h, dpi);
+        let pw = scale(w * dx / 100, dpi);
+        let ph = scale(h * dy / 100, dpi);
         // Clamp to the whole virtual screen (not the primary), so a
         // dialog centred on a parent on a secondary monitor stays there.
         let (vx, vy) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
@@ -580,14 +597,14 @@ where
         // size so the caption does not clip bottom controls.
         let (win_w, win_h) = {
             let mut wr = RECT { left: 0, top: 0, right: pw, bottom: ph };
-            AdjustWindowRectEx(&mut wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 0, WS_EX_DLGMODALFRAME);
+            AdjustWindowRectEx(&mut wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 0, 0);
             (wr.right - wr.left, wr.bottom - wr.top)
         };
         x = clamp_vs(x, win_w, vx, vw);
         y = clamp_vs(y, win_h, vy, vh);
         let t = wide(title);
         let hwnd = CreateWindowExW(
-            WS_EX_DLGMODALFRAME,
+            0,
             cls,
             t.as_ptr(),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
@@ -605,7 +622,7 @@ where
         }
         let st: Box<DlgState<S>> = Box::new(DlgState::<S> {
             handler,
-            builder: Builder { hwnd, dpi, font },
+            builder: Builder { hwnd, dpi, font, dx, dy },
             result: IDCANCEL,
             closed: false,
         });
@@ -951,22 +968,23 @@ impl DialogHandler for GotoState {
 pub fn goto_dialog(parent: HWND, initial: &str, base: usize, relative: usize, caret: u64, len: u64) -> Option<(Option<u64>, usize, usize)> {
     let st = GotoState { text: initial.to_string(), base, relative, caret, len, target: None };
     let init = initial.to_string();
-    let (st, res) = run(parent, "Go to", 260, 196, st, move |b: &Builder, _s: &mut GotoState| {
-        b.label("Offset:", 12, 10, 200, 18);
-        let e = b.edit_numeric(10, &init, 12, 30, 236, 22, 20, 21, 22);
+    let (st, res) = run(parent, "Go to", 232, 222, st, move |b: &Builder, _s: &mut GotoState| {
+        b.label("Offset:", 12, 12, 200, 18);
+        let e = b.edit_numeric(10, &init, 12, 30, 208, 20, 20, 21, 22);
         unsafe {
             SendMessageW(e, EM_SETSEL, 0, -1);
             SetFocus(e);
         }
-        b.radio(20, "hex", 12, 62, 70, 20, true, base == 0);
-        b.radio(21, "dec", 86, 62, 70, 20, false, base == 1);
-        b.radio(22, "oct", 160, 62, 70, 20, false, base == 2);
-        b.groupbox("Offset relative to", 12, 90, 236, 62);
-        b.radio(30, "begin", 22, 110, 90, 18, true, relative == 0);
-        b.radio(31, "current offset", 22, 130, 200, 18, false, relative == 1);
-        b.radio(32, "end (backwards)", 120, 110, 120, 18, false, relative == 2);
-        b.def_button(IDOK, "OK", 92, 162, 76, 26);
-        b.button(IDCANCEL, "Cancel", 176, 162, 76, 26);
+        b.groupbox("", 12, 60, 208, 36);
+        b.radio(20, "hex", 20, 76, 62, 18, true, base == 0);
+        b.radio(21, "dec", 86, 76, 62, 18, false, base == 1);
+        b.radio(22, "oct", 152, 76, 62, 18, false, base == 2);
+        b.groupbox("Offset relative to", 12, 100, 208, 88);
+        b.radio(30, "begin", 22, 122, 180, 18, true, relative == 0);
+        b.radio(31, "current offset", 22, 146, 180, 18, false, relative == 1);
+        b.radio(32, "end (backwards)", 22, 170, 180, 18, false, relative == 2);
+        b.def_button(IDOK, "OK", 66, 196, 70, 22);
+        b.button(IDCANCEL, "Cancel", 144, 196, 70, 22);
     });
     if res != IDOK {
         return None;
@@ -1206,11 +1224,13 @@ pub fn find_dialog(parent: HWND, p: &FindParams, with_replace: bool) -> Option<(
     let fkind = p.float_kind;
     let bits_sel = [0u32, 8, 16, 24, 32, 64].iter().position(|&x| x == p.bits).unwrap_or(0) as i32;
     let endian_sel = if p.endian_big { 1 } else { 0 };
-    let (st, res) = run(
+    let (st, res) = run_metrics(
         parent,
         if with_replace { "Replace" } else { "Find" },
         460,
         if with_replace { 330 } else { 290 },
+        87,
+        93,
         st,
         move |b: &Builder, _s: &mut FindState| {
             let tabs = b.tab_control(F_TAB, &["Text-string", "Hex-values", "Integer number", "Floating point number"], 12, 8, 436, 30);
@@ -3178,7 +3198,7 @@ pub fn options_dialog(parent: HWND, draft: &crate::settings::Settings) -> Option
         let pt = if d.font_size >= 1.0 { d.font_size.round() as i32 } else { 9 };
         format!("{fam}, {pt}pt")
     };
-    let (st, res) = run(parent, "Options", 560, 580, st, move |b: &Builder, s: &mut OptionsState| {
+    let (st, res) = run_metrics(parent, "Options", 560, 580, 89, 97, st, move |b: &Builder, s: &mut OptionsState| {
         b.tab_control(OPT_TAB, &["General", "Format", "View", "Data inspector", "Export"], 12, 8, 536, 32);
         // ---- General ----
         b.groupbox_id(150, "Integration into Explorer context-menu", 12, 48, 536, 84);
