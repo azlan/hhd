@@ -18,7 +18,7 @@ button in the Template tab of the Results pane. Any extension other than
 
 | Template | Format |
 |---|---|
-| `7z` | 7z - 7-Zip signature header and start header |
+| `7z` | 7z - 7-Zip signature header, packed streams area, and next-header id |
 | `avi` | AVI - RIFF AVI container (chunk tree with recursive LIST) |
 | `bmp` | BMP - Windows bitmap (BITMAPINFOHEADER, 24/32-bit style) |
 | `bz2` | BZIP2 - bzip2 stream header and first block magic (RFC-style BZh format) |
