@@ -269,6 +269,9 @@ pub(crate) struct FieldSpec {
     /// .hexpat `[[no_unique_address]]`: decode at the current offset but
     /// restore the scope cursor afterwards (overlay/visualizer fields).
     pub(crate) overlay: bool,
+    /// .hexpat `[[transform("fn")]]` type: expressions see the decoded
+    /// struct through this function's return value (e.g. RAR's vint).
+    pub(crate) transform: Option<String>,
     /// .hexpat pointer declarator (`Type *name : PtrType @ expr;`): a
     /// prototype spec of the pointee. This field's kind is the integer
     /// pointer-storage type; its decoded value is the stored target
@@ -620,6 +623,7 @@ fn parse_field(
         valid: None,
         place: None,
         overlay: false,
+        transform: None,
         pointer: None,
         line,
     })
@@ -1177,10 +1181,15 @@ fn node_expr(node: &FieldNode) -> ExprValue {
             return wide_int_value(bytes, endian, signed, bits);
         }
     }
-    match &node.value {
-        Some(value) => expr_of(value),
-        None => struct_of_node(node),
+    if let Some(value) = &node.value {
+        return expr_of(value);
     }
+    if let Some(first) = node.children.first() {
+        if first.name == format!("{}[0]", node.name) {
+            return ExprValue::List(node.children.iter().map(node_expr).collect());
+        }
+    }
+    struct_of_node(node)
 }
 
 /// Convert a decoded value for expression evaluation. Floats stay floats;
@@ -1290,6 +1299,16 @@ fn bind_field(env: &mut Env, spec: &FieldSpec, decoded: &FieldNode) {
             _ => expr_of(decoded.value.as_ref().unwrap()),
         }
     } else {
+        // A transform type binds the transform function's result so
+        // expressions like array counts see the decoded value.
+        if let Some(fname) = &spec.transform {
+            if let Ok(value) = env.call_fn(fname, vec![struct_of_node(decoded)]) {
+                let mut value = value;
+                stamp_scope(env, spec, None, &mut value);
+                env.set(&spec.name, value);
+                return;
+            }
+        }
         match &decoded.value {
             Some(value) => expr_of(value),
             None => match spec.kind {
@@ -1733,6 +1752,7 @@ pub(crate) fn decode_fn_placed(env: &mut Env, decl: &PlacedDecl) -> Result<(), S
             valid: None,
             place: None,
             overlay: false,
+            transform: None,
             pointer: None,
             line: decl.line,
         };

@@ -84,6 +84,12 @@
 //!   types the enum decodes as the transform *value's* fixed-width
 //!   integer, not by running the transform over the (possibly
 //!   variable-length) encoding - the RAR `vint` enum case.
+//! - Transform types on ordinary fields: a field whose type carries
+//!   `[[transform("fn")]]` decodes as its struct (children stay in the
+//!   tree) and binds the transform function's return value into
+//!   expressions, so `vint size;` can size a following array. Requires
+//!   the fn to be runtime-compilable; otherwise the struct value is
+//!   bound instead (previous behavior).
 //! - Fields: `u8`/`s8`/`u16`/`s16`/`u24`/`s24`/`u32`/`s32`/`u48`/`s48`/
 //!   `u64`/`s64`/`u96`/`s96`/`u128`/`s128`, `float`, `double` (also
 //!   `f32`/`f64` spellings), `bool`,
@@ -7100,9 +7106,33 @@ impl Parser {
         Err(err(line, format!("unknown type '{name}'")))
     }
 
+    /// Transform function name of a user type, resolving aliases and
+    /// qualified spellings (mirrors the enum-base lookup below).
+    fn transform_fn_for_type(&self, type_name: &str) -> Option<String> {
+        let ultimate = self
+            .alias_ultimate(type_name)
+            .unwrap_or_else(|| type_name.to_string());
+        let key = self.find_type_key(&ultimate)?;
+        self.transforms
+            .get(&key)
+            .or_else(|| self.transforms.get(&ultimate))
+            .or_else(|| {
+                self.transforms
+                    .iter()
+                    .find(|(k, _)| k.ends_with(&format!("::{ultimate}")))
+                    .map(|(_, v)| v)
+            })
+            .cloned()
+    }
+
     fn fixup_fields(&self, specs: &mut [FieldSpec]) -> Result<(), TemplateError> {
         for spec in specs.iter_mut() {
             self.fixup_kind(&mut spec.kind, &mut spec.enum_labels, spec.line)?;
+            if let Kind::User(type_name) = &spec.kind {
+                if spec.transform.is_none() {
+                    spec.transform = self.transform_fn_for_type(type_name);
+                }
+            }
             if let Some(pointee) = &mut spec.pointer {
                 self.fixup_kind(&mut pointee.kind, &mut pointee.enum_labels, pointee.line)?;
             }
@@ -7303,6 +7333,7 @@ fn field_spec(
         valid: None,
         place: None,
         overlay: false,
+        transform: None,
         pointer: None,
         line,
     }
@@ -7479,6 +7510,34 @@ fn parse_hexpat_inner(
                 line,
                 format!("internal error: bitfield member '{field_name}' of '{def_name}' not found"),
             ));
+        }
+    }
+    // Transform fns are invoked from the evaluator, not from pattern
+    // text: make sure they are compiled at runtime when they need it.
+    let transform_fns: Vec<String> = parser.transforms.values().cloned().collect();
+    for fname in transform_fns {
+        let Some((q, def)) = parser
+            .fns
+            .iter()
+            .find(|(k, _)| *k == &fname)
+            .or_else(|| {
+                parser
+                    .fns
+                    .iter()
+                    .find(|(k, _)| k.rsplit("::").next() == Some(fname.as_str()))
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+        else {
+            continue;
+        };
+        if parser.fn_is_side_effectful(&q, &def) {
+            // A fn that fails to compile keeps the old (struct) behavior.
+            let _ = parser.compile_fn_body(&q, &def, 0);
+            if q != fname {
+                if let Some(body) = parser.compiled_fns.borrow().get(&q).cloned() {
+                    parser.compiled_fns.borrow_mut().entry(fname).or_insert(body);
+                }
+            }
         }
     }
     let endian = parser.template_endian.unwrap_or(Endian::Little);
@@ -7740,6 +7799,26 @@ File file;
         let kinds = field(&other.fields[0], "kinds");
         assert_eq!(kinds.children[0].value, Some(TemplateValue::UInt(0x7F)));
         assert_eq!(kinds.children[0].enum_label, None);
+    }
+
+    #[test]
+    fn transform_type_field_values_use_transform_fn() {
+        let src = "\nstruct vint {\n    u8 data[while(std::mem::read_unsigned($, 1) & 0x80 != 0)];\n    u8 last;\n} [[sealed, transform(\"vint_value\")]];\n\nfn vint_value(vint vi) {\n    u64 value = 0;\n    u8 i = 0;\n    for (i = 0, i < sizeof(vi.data), i = i + 1) {\n        value |= (vi.data[i] & 0x7F) << (i * 7);\n    }\n    value |= vi.last << (i * 7);\n    return value;\n};\n\nstruct S {\n    vint size;\n    u8 arr[size];\n};\nS s;\n";
+        // One-byte vint (3) then three bytes.
+        let tree = parse_hexpat(src).unwrap().apply(&[0x03, 0xAA, 0xBB, 0xCC]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let s = &tree.fields[0];
+        assert_eq!(s.len, 4);
+        let arr = field(s, "arr");
+        assert_eq!(names(arr), vec!["arr[0]", "arr[1]", "arr[2]"]);
+        assert_eq!(field(arr, "arr[2]").value, Some(TemplateValue::UInt(0xCC)));
+        // Multi-byte vint 0x82 0x01 -> 130.
+        let mut data = vec![0x82u8, 0x01];
+        data.extend(std::iter::repeat(0x55u8).take(130));
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.fields[0].len, 132);
+        assert_eq!(field(&tree.fields[0], "arr").children.len(), 130);
     }
 
     #[test]

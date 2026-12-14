@@ -1340,6 +1340,7 @@ fn compile_instance(
                     valid: None,
                     place: None,
             overlay: false,
+                    transform: None,
                     pointer: None,
                     line,
                 });
@@ -1380,6 +1381,7 @@ fn compile_instance(
             valid: None,
             place: None,
             overlay: false,
+            transform: None,
             pointer: None,
             line,
         });
@@ -1894,6 +1896,7 @@ fn compile_field(
         valid,
         place: None,
                     overlay: false,
+        transform: None,
         pointer: None,
         line,
     })
