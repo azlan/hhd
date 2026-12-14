@@ -9,6 +9,7 @@
 
 #![recursion_limit = "512"]
 
+mod template_pane;
 mod ui;
 
 use std::fs::File;
@@ -1063,6 +1064,10 @@ struct Editor {
     hscroll_bytes: i64,
     readonly: bool,
     bookmarks: [Option<u64>; 10],
+    /// Binary template loaded for this document (Results >
+    /// Template pane); snapshot flagged `stale` on edits
+    /// (template_pane::TemplateState, flat list -- no tree widget).
+    template: Option<template_pane::TemplateState>,
     metrics: Metrics,
 }
 
@@ -1083,6 +1088,7 @@ impl Editor {
             hscroll_bytes: 0,
             readonly: false,
             bookmarks: [None; 10],
+            template: None,
             metrics: Metrics {
                 cw: 8.5,
                 row_h: 20.0,
@@ -2113,6 +2119,9 @@ enum ConfirmKind {
     PromptReplaceAllSize {
         batch: Vec<(u64, u64, Vec<u8>)>,
     },
+    TemplateLoad {
+        path: PathBuf,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2480,6 +2489,8 @@ enum Action {
     CopyChecksum,
     DeleteChecksumRow,
     Statistics,
+    LoadTemplate,
+    CloseTemplate,
     CompareOpen,
     SplitOpen,
     ConcatOpen,
@@ -2676,6 +2687,8 @@ struct App {
     search_dock_h: f64,
     search_selected_row: Option<usize>,
     search_scroll: f64,
+    template_selected_row: Option<usize>,
+    template_scroll: f64,
     last_row_click: Option<(Instant, usize)>,
     last_mode_click: Option<Instant>,
     // Generate-checksums pane (HxD model, mirrors hhd-win32):
@@ -3096,6 +3109,7 @@ impl App {
             }
         }
         ed.ensure_visible();
+        self.mark_template_stale();
         self.dirty = true;
     }
 
@@ -4126,6 +4140,7 @@ impl App {
             let _ = ed.doc.replace(*off, *len, repl);
         }
         ed.doc.end_group();
+        self.mark_template_stale();
         self.status_msg = Some(format!("Replaced {count} occurrence(s)"));
         self.dirty = true;
     }
@@ -4217,6 +4232,7 @@ impl App {
                 }
             }
             ed.doc.end_group();
+            self.mark_template_stale();
             self.status_msg = Some(format!("Replaced {total} occurrence(s)"));
             self.dirty = true;
             return;
@@ -4491,7 +4507,9 @@ impl App {
             Action::Quit => self.request_quit(),
             Action::Undo => {
                 let ed = &mut self.tabs[self.active];
+                let mut edited = false;
                 if let Some(hint) = ed.doc.undo() {
+                    edited = true;
                     if let Some((pos, slot)) = hint {
                         ed.caret = pos.min(ed.len());
                         ed.slot = slot;
@@ -4499,11 +4517,16 @@ impl App {
                 }
                 ed.anchor = None;
                 ed.ensure_visible();
+                if edited {
+                    self.mark_template_stale();
+                }
                 self.dirty = true;
             }
             Action::Redo => {
                 let ed = &mut self.tabs[self.active];
+                let mut edited = false;
                 if let Some(hint) = ed.doc.redo() {
+                    edited = true;
                     if let Some((pos, slot)) = hint {
                         ed.caret = pos.min(ed.len());
                         ed.slot = slot;
@@ -4511,6 +4534,9 @@ impl App {
                 }
                 ed.anchor = None;
                 ed.ensure_visible();
+                if edited {
+                    self.mark_template_stale();
+                }
                 self.dirty = true;
             }
             Action::Cut => {
@@ -4646,6 +4672,8 @@ impl App {
             Action::SearchHitJump(off, len) => {
                 self.select_range_caret_first(off, len as u64);
             }
+            Action::LoadTemplate => self.load_template_dialog(),
+            Action::CloseTemplate => self.close_template(),
             Action::CompareOpen => {
                 let src1 = self
                     .editor()
@@ -4791,6 +4819,7 @@ impl App {
                                 ed.slot = 0;
                                 ed.scroll_row = 0;
                                 ed.ensure_visible();
+                                self.mark_template_stale();
                                 self.status_msg = Some("Refreshed".to_string());
                             }
                             Err(e) => {
@@ -4855,6 +4884,11 @@ impl App {
                             }
                         }
                         self.dirty = true;
+                    }
+                    Some(ConfirmKind::TemplateLoad { path }) => {
+                        if choice == 0 {
+                            self.apply_template_path(path);
+                        }
                     }
                     Some(ConfirmKind::Quit) => {
                         if choice == 0 {
@@ -5413,6 +5447,31 @@ impl App {
                             }
                             _ => {}
                         }
+                    } else if self.search_dock_tab == 3 {
+                        let n = self.editor().template.as_ref().map_or(0, |s| s.rows.len());
+                        if n > 0 {
+                            let cur = self.template_selected_row.unwrap_or(0).min(n - 1);
+                            match sym {
+                                s if s == KEY_Up => {
+                                    self.template_row_selected(cur.saturating_sub(1))
+                                }
+                                s if s == KEY_Down => {
+                                    self.template_row_selected((cur + 1).min(n - 1))
+                                }
+                                s if s == KEY_Prior => {
+                                    self.template_row_selected(cur.saturating_sub(10))
+                                }
+                                s if s == KEY_Next => {
+                                    self.template_row_selected((cur + 10).min(n - 1))
+                                }
+                                s if s == KEY_Home => self.template_row_selected(0),
+                                s if s == KEY_End => self.template_row_selected(n - 1),
+                                s if s == KEY_Return || s == KEY_KP_Enter => {
+                                    self.template_row_selected(cur)
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
                 ToolFocus::Editor => {}
@@ -5582,6 +5641,7 @@ impl App {
             self.gate(PendingOp::InsertTyped { pos, byte: d << 4 });
         } else {
             self.active_editor().type_hex_digit(d);
+            self.mark_template_stale();
         }
     }
 
@@ -5603,6 +5663,7 @@ impl App {
         } else {
             let cs = self.settings.charset;
             self.tabs[self.active].type_text_char(c, cs);
+            self.mark_template_stale();
         }
     }
 
@@ -6463,6 +6524,7 @@ impl App {
                     MenuItem::check_sc("Data inspector", "Ctrl+Alt+D", self.settings.show_inspector),
                     MenuItem::check_sc("Checksums", "Ctrl+Alt+C", self.search_dock_open && self.search_dock_tab == 0),
                     MenuItem::check_sc("Search results", "Ctrl+Alt+S", self.search_dock_open && self.search_dock_tab == 1),
+                    MenuItem::check("Template pane", self.search_dock_open && self.search_dock_tab == 3),
                     MenuItem::sep(),
                     MenuItem::action("Next tool window", "Alt+F7"),
                     MenuItem::action("Prev tool window", "Shift+Alt+F7"),
@@ -6475,6 +6537,14 @@ impl App {
                 items: vec![
                     MenuItem::action("Statistics", ""),
                     MenuItem::action("Checksums...", ""),
+                    MenuItem::sep(),
+                    MenuItem::action("Load template...", ""),
+                    MenuItem::action_enabled(
+                        "Close template",
+                        "",
+                        self.editor().template.is_some(),
+                    ),
+                    MenuItem::sep(),
                     MenuItem::sub("Data comparison", vec![
                         MenuItem::action("Compare two files...", ""),
                         MenuItem::action_enabled("End data comparison", "", self.compare.is_some()),
@@ -6546,6 +6616,10 @@ impl App {
             }
             ["View", "Search results"] => {
                 self.toggle_results_pane(1, false);
+                return;
+            }
+            ["View", "Template pane"] => {
+                self.toggle_results_pane(3, false);
                 return;
             }
             ["View", "Next tool window"] => {
@@ -6664,6 +6738,8 @@ impl App {
             ["View", "Bytes per row..."] => Some(Action::BytesPerRowOpen),
             ["Analysis", "Statistics"] => Some(Action::Statistics),
             ["Analysis", "Checksums..."] => Some(Action::GenerateChecksums),
+            ["Analysis", "Load template..."] => Some(Action::LoadTemplate),
+            ["Analysis", "Close template"] => Some(Action::CloseTemplate),
             ["Analysis", "Data comparison", "Compare two files..."] => Some(Action::CompareOpen),
             ["Analysis", "Data comparison", "End data comparison"] => Some(Action::EndCompare),
             ["Tools", "Open main memory..."] => Some(Action::OpenRamPicker),
@@ -7375,6 +7451,11 @@ impl App {
                 } else if id == "search_dock" && self.search_dock_tab == 1 {
                     self.search_scroll = (self.search_scroll + steps as f64 * 30.0).clamp(0.0, self.search_results.len() as f64 * 20.0);
                     self.dirty = true;
+                } else if id == "search_dock" && self.search_dock_tab == 3 {
+                    let n = self.editor().template.as_ref().map_or(0, |s| s.rows.len());
+                    self.template_scroll = (self.template_scroll + steps as f64 * 30.0)
+                        .clamp(0.0, n as f64 * 20.0);
+                    self.dirty = true;
                 }
             } else if editor_rect.contains(ui.st.pointer.0, ui.st.pointer.1) {
                 let ed = &mut self.tabs[self.active];
@@ -7611,7 +7692,8 @@ impl App {
                 return;
             }
         };
-        if bytes.len() == byte_len {
+        let direct = bytes.len() == byte_len;
+        if direct {
             let ed = &mut self.tabs[self.active];
             ed.doc.set_edit_hint(caret, 0);
             let _ = ed.doc.overwrite(caret, &bytes);
@@ -7623,6 +7705,9 @@ impl App {
                 old_len: byte_len as u64,
                 replacement: bytes,
             });
+        }
+        if direct {
+            self.mark_template_stale();
         }
         self.inspector_texts.clear();
         self.dirty = true;
@@ -7644,6 +7729,140 @@ impl App {
         self.dirty = true;
     }
 
+
+    /// Template trees are snapshots: mark stale on document edits
+    /// (no auto re-apply -- the pane path line tells the user to
+    /// reload, mirroring hhd-win32's after_edit).
+    fn mark_template_stale(&mut self) {
+        if let Some(state) = &mut self.tabs[self.active].template {
+            state.stale = true;
+        }
+    }
+
+    /// Analysis > Load template... / pane Open...: pick a file,
+    /// parse and apply it to the active document, then show the
+    /// Template pane (rfd/portal plumbing like other opens).
+    fn load_template_dialog(&mut self) {
+        let picked = rfd::FileDialog::new()
+            .set_title("Load template")
+            .add_filter("Templates (*.ksy;*.tpl;*.txt)", &["ksy", "tpl", "txt"])
+            .pick_file();
+        if let Some(path) = picked {
+            self.load_template_path(path);
+        }
+    }
+
+    fn load_template_path(&mut self, path: PathBuf) {
+        if self.editor().doc.is_ram() {
+            self.dialog = Some(Dialog::Info {
+                text: "Templates apply to file documents; RAM tabs are not supported."
+                    .to_string(),
+            });
+            self.dirty = true;
+            return;
+        }
+        let len = self.editor().len();
+        if template_pane::needs_large_read_confirm(len) {
+            let mib = len.div_ceil(1024 * 1024);
+            // One paragraph: the Confirm dialog wraps the message.
+            self.confirm_kind = Some(ConfirmKind::TemplateLoad { path });
+            self.dialog = Some(Dialog::Confirm {
+                message: format!(
+                    "This document is {len} bytes ({mib} MiB). Applying a template reads the whole file into memory, which may use a lot of RAM. Continue?"
+                ),
+                buttons: vec!["Yes".into(), "No".into()],
+                dont_ask: false,
+            });
+            self.dirty = true;
+            return;
+        }
+        self.apply_template_path(path);
+    }
+
+    /// Read the whole document and parse/apply the template (also
+    /// the confirmed path for >256 MiB docs; hhd_core templates
+    /// decode an in-memory `&[u8]`, unlike piece-table editing).
+    fn apply_template_path(&mut self, path: PathBuf) {
+        let len = self.editor().len();
+        let data = match self.editor().doc.read_range(0, len) {
+            Ok(d) => d,
+            Err(e) => {
+                self.dialog = Some(Dialog::Error {
+                    text: format!("Cannot read the document:\n{e}"),
+                });
+                self.dirty = true;
+                return;
+            }
+        };
+        let state = match template_pane::load_template_file(&path, &data) {
+            Ok(s) => s,
+            Err(e) => {
+                self.dialog = Some(Dialog::Error { text: e });
+                self.dirty = true;
+                return;
+            }
+        };
+        let summary = format!(
+            "Template {}: {} field(s), {} of {} bytes decoded{}",
+            state.file_name(),
+            state.rows.len(),
+            state.tree.consumed,
+            len,
+            if state.tree.errors.is_empty() {
+                String::new()
+            } else {
+                format!(", {} error(s)", state.tree.errors.len())
+            }
+        );
+        self.tabs[self.active].template = Some(state);
+        self.template_selected_row = None;
+        self.template_scroll = 0.0;
+        // Loading reveals the pane on its Template tab; the other
+        // pane tabs keep their own state untouched.
+        self.toggle_results_pane(3, true);
+        self.status_msg = Some(summary);
+        self.dirty = true;
+    }
+
+    /// Analysis > Close template / the pane's Close button: drop
+    /// the active tab's template (the pane stays open, empty).
+    fn close_template(&mut self) {
+        if self.tabs[self.active].template.take().is_some() {
+            self.template_selected_row = None;
+            self.template_scroll = 0.0;
+            self.status_msg = Some("Template closed".to_string());
+        }
+        self.dirty = true;
+    }
+
+    /// Template list click / keyboard nav: select the node's byte
+    /// range (len 0 -> caret), scroll it visible, and show its
+    /// full details in the status line.
+    fn template_row_selected(&mut self, idx: usize) {
+        let Some(row) = self.tabs[self.active]
+            .template
+            .as_ref()
+            .and_then(|s| s.rows.get(idx))
+            .cloned()
+        else {
+            return;
+        };
+        self.template_selected_row = Some(idx);
+        self.tool_focus = ToolFocus::Results;
+        let (start, len) = template_pane::selection_range(&row, self.editor().len());
+        if len == 0 {
+            let ed = &mut self.tabs[self.active];
+            ed.caret = start.min(ed.len());
+            ed.slot = 0;
+            ed.anchor = None;
+            ed.ensure_visible();
+        } else {
+            self.select_range_caret_first(start, len);
+        }
+        self.status_msg = Some(row.detail);
+        self.dirty = true;
+    }
+
     fn draw_search_dock(&mut self, ui: &mut Ui, rect: Rect) {
         ui.fill(rect, ui.st.palette.window);
         ui.register_scroll("search_dock", rect);
@@ -7654,6 +7873,7 @@ impl App {
             "Checksum".to_string(),
             format!("Search ({} hits)", self.search_results.len()),
             "Statistics".to_string(),
+            "Template".to_string(),
         ];
         for (i, label) in tab_labels.iter().enumerate() {
             let tw = ui.measure(label, FontKind::Sans, 13.0) + 16.0;
@@ -7809,7 +8029,7 @@ impl App {
                     self.dirty = true;
                 }
             }
-        } else {
+        } else if self.search_dock_tab == 2 {
             // Statistics tab: byte-frequency heatmap (HxD model).
             let mut y = by + 2.0;
             if self.stats_rx.is_some() {
@@ -7854,6 +8074,102 @@ impl App {
                 }
             } else {
                 ui.text(rect.x + 8.0, y, "No statistics yet", FontKind::Sans, 13.0, ui.st.palette.text);
+            }
+        } else {
+            // Template tab: path/status line, Open/Close buttons and
+            // a flat pre-order list (the custom toolkit has no tree
+            // widget, so rows are indented by depth with no
+            // expand/collapse -- documented MVP limitation).
+            let (path_line, has_template, rows) = {
+                let ed = self.editor();
+                match &ed.template {
+                    Some(state) => (
+                        template_pane::summary_line(Some(state)),
+                        true,
+                        state.rows.clone(),
+                    ),
+                    None => (template_pane::summary_line(None), false, Vec::new()),
+                }
+            };
+            ui.text(
+                rect.x + 8.0,
+                by + 2.0,
+                &fit_text(ui, &path_line, FontKind::Sans, 12.0, (rect.w - 180.0).max(40.0)),
+                FontKind::Sans,
+                12.0,
+                ui.st.palette.text_dim,
+            );
+            if ui.button(
+                "dock_template_open",
+                Rect::new(rect.right() - 170.0, by - 3.0, 80.0, 22.0),
+                "Open...",
+                true,
+            ) {
+                self.actions.push(Action::LoadTemplate);
+            }
+            if ui.button(
+                "dock_template_close",
+                Rect::new(rect.right() - 82.0, by - 3.0, 80.0, 22.0),
+                "Close",
+                has_template,
+            ) {
+                self.close_template();
+            }
+            let y = by + 24.0;
+            if !has_template {
+                ui.text(
+                    rect.x + 8.0,
+                    y,
+                    "No template loaded. Use Open... or Analysis > Load template...",
+                    FontKind::Sans,
+                    13.0,
+                    ui.st.palette.text_dim,
+                );
+            } else {
+                let row_h = 20.0;
+                let vis = ((rect.bottom() - y) / row_h).floor().max(1.0) as usize;
+                let max_scroll =
+                    (rows.len().saturating_sub(vis) as f64 * row_h).max(0.0);
+                self.template_scroll = self.template_scroll.clamp(0.0, max_scroll);
+                // Keep the (keyboard/click) selection visible.
+                if let Some(sel) = self
+                    .template_selected_row
+                    .filter(|&s| s < rows.len())
+                {
+                    let skip = (self.template_scroll / row_h) as usize;
+                    if sel < skip {
+                        self.template_scroll = sel as f64 * row_h;
+                    } else if sel >= skip + vis {
+                        self.template_scroll = (sel + 1 - vis) as f64 * row_h;
+                    }
+                }
+                let skip = (self.template_scroll / row_h) as usize;
+                for (vi, idx) in (skip..rows.len()).take(vis).enumerate() {
+                    let ry = y + vi as f64 * row_h;
+                    let r = Rect::new(rect.x + 2.0, ry - 2.0, rect.w - 4.0, row_h);
+                    if self.template_selected_row == Some(idx) {
+                        ui.fill_rrect(r, 4.0, ui.st.palette.button_hover);
+                    }
+                    let row = &rows[idx];
+                    let indent = rect.x + 8.0 + row.depth as f64 * 18.0;
+                    ui.text(
+                        indent,
+                        ry,
+                        &fit_text(
+                            ui,
+                            &row.label,
+                            FontKind::Mono,
+                            12.0,
+                            (rect.right() - indent - 8.0).max(40.0),
+                        ),
+                        FontKind::Mono,
+                        12.0,
+                        ui.st.palette.text,
+                    );
+                    if ui.clickable(&format!("dock_template_row_{idx}"), r) {
+                        self.template_row_selected(idx);
+                    }
+                }
             }
         }
     }
@@ -10519,6 +10835,7 @@ impl App {
         ed.slot = 0;
         ed.anchor = None;
         ed.ensure_visible();
+        self.mark_template_stale();
         self.dirty = true;
         Ok(())
     }
@@ -11366,6 +11683,8 @@ fn main() {
         search_dock_h: init_results_h.clamp(90.0, 1200.0),
         search_selected_row: None,
         search_scroll: 0.0,
+        template_selected_row: None,
+        template_scroll: 0.0,
         last_row_click: None,
         last_mode_click: None,
         checksum_docs: Vec::new(),
