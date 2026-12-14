@@ -302,35 +302,89 @@ impl App {
     }
 
     pub fn load_template_path(&mut self, main: HWND, path: PathBuf) {
-        let Some(tab) = self.active_tab() else {
-            return;
-        };
-        if tab.doc.is_ram() {
-            dialogs::info_box(
-                main,
-                "HHD Hex Editor",
-                "Templates apply to file documents; RAM tabs are not supported.",
-            );
+        self.load_template_path_inner(main, path, false);
+    }
+
+    /// Startup restore of the remembered template (Settings
+    /// `last_template`): only when `--template` was not given and
+    /// the file exists. Silent: no dialogs ever; failures (incl.
+    /// the >256 MiB large-read threshold, which is never read
+    /// silently) leave only a status-line note.
+    pub fn restore_last_template(&mut self, main: HWND) {
+        if self.startup_template.is_some() || self.last_template.is_empty() {
             return;
         }
-        let len = tab.doc.len();
-        if !confirm_large_read(main, len) {
+        let path = PathBuf::from(&self.last_template);
+        if !path.is_file() {
+            self.status_message = format!("Last template not found: {}", self.last_template);
+            self.update_status();
+            return;
+        }
+        self.load_template_path_inner(main, path, true);
+    }
+
+    fn load_template_path_inner(&mut self, main: HWND, path: PathBuf, silent: bool) {
+        let (is_ram, len) = match self.active_tab() {
+            Some(tab) => (tab.doc.is_ram(), tab.doc.len()),
+            None => return,
+        };
+        if is_ram {
+            if silent {
+                self.status_message =
+                    "Last template not restored: templates do not apply to RAM documents".into();
+                self.update_status();
+            } else {
+                dialogs::info_box(
+                    main,
+                    "HHD Hex Editor",
+                    "Templates apply to file documents; RAM tabs are not supported.",
+                );
+            }
+            return;
+        }
+        if silent {
+            if needs_large_read_confirm(len) {
+                self.status_message = format!(
+                    "Last template not auto-restored: document is {len} bytes (over 256 MiB)"
+                );
+                self.update_status();
+                return;
+            }
+            // At or under the threshold confirm_large_read would
+            // not prompt, so a silent restore needs no confirmation.
+        } else if !confirm_large_read(main, len) {
             return;
         }
         // Limitation: hhd_core templates decode an in-memory &[u8], so
         // applying one materialises the full document here even though
         // HexDocument normally streams it through the piece table.
-        let data = match tab.doc.read_range(0, len) {
-            Ok(d) => d,
-            Err(e) => {
-                actions::error_box(main, &format!("Cannot read the document:\n{e}"));
-                return;
-            }
+        let data = match self.active_tab() {
+            Some(tab) => match tab.doc.read_range(0, len) {
+                Ok(d) => d,
+                Err(e) => {
+                    if silent {
+                        self.status_message = format!(
+                            "Last template not restored: cannot read the document: {e}"
+                        );
+                        self.update_status();
+                    } else {
+                        actions::error_box(main, &format!("Cannot read the document:\n{e}"));
+                    }
+                    return;
+                }
+            },
+            None => return,
         };
         let state = match load_template_file(&path, &data) {
             Ok(s) => s,
             Err(e) => {
-                actions::error_box(main, &e);
+                if silent {
+                    self.status_message =
+                        format!("Last template not restored: {}", e.replace('\n', " "));
+                    self.update_status();
+                } else {
+                    actions::error_box(main, &e);
+                }
                 return;
             }
         };
@@ -349,6 +403,10 @@ impl App {
         if let Some(tab) = self.active_tab_mut() {
             tab.template = Some(state);
         }
+        // Remember for the next startup (Settings `last_template`,
+        // shared with hhd-wayland); persisted via the usual
+        // save-on-change / save-on-close settings mechanism below.
+        self.last_template = path.to_string_lossy().into_owned();
         // Loading must reveal the pane on its Template tab; the other
         // pane tabs keep their own state untouched.
         self.show_results = true;
@@ -361,6 +419,7 @@ impl App {
         self.status_message = summary;
         self.update_status();
         self.invalidate_all();
+        self.save_settings_now();
     }
 
     /// Analysis > Close template / the pane's Close button: drop the
@@ -371,6 +430,10 @@ impl App {
             Some(tab) => tab.template = None,
             None => return,
         }
+        // Closing manually also forgets the remembered template,
+        // so it is not restored at the next startup.
+        self.last_template.clear();
+        self.save_settings_now();
         self.status_message = "Template closed".into();
         self.update_status();
         if self.show_results && self.results_tab == 3 {

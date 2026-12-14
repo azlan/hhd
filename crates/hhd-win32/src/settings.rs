@@ -76,6 +76,7 @@ pub struct Settings {
     pub font_family: String,
     pub font_size: f32, // points; 0 = automatic (9pt)
     pub font_path: String,
+    pub last_template: String, // last loaded template path (shared key with hhd-wayland)
     pub fmt_offset_fg: Rgba,
     pub fmt_data_fg: Rgba,
     pub fmt_data_odd_fg: Rgba,
@@ -169,6 +170,7 @@ impl Default for Settings {
             font_family: String::new(),
             font_size: 0.0,
             font_path: String::new(),
+            last_template: String::new(),
             fmt_offset_fg: [0, 0, 180, 255],
             fmt_data_fg: [0, 0, 0, 255],
             fmt_data_odd_fg: [128, 96, 96, 255],
@@ -397,6 +399,7 @@ pub fn save_settings_to(path: &Path, s: &Settings) -> std::io::Result<()> {
         "font_family": s.font_family,
         "font_size": s.font_size,
         "font_path": s.font_path,
+        "last_template": s.last_template,
         "fmt_offset_fg": rgba_json(&s.fmt_offset_fg),
         "fmt_data_fg": rgba_json(&s.fmt_data_fg),
         "fmt_data_odd_fg": rgba_json(&s.fmt_data_odd_fg),
@@ -520,6 +523,7 @@ fn settings_from_json(v: &serde_json::Value) -> Settings {
     str_key("theme", &mut s.theme);
     str_key("font_family", &mut s.font_family);
     str_key("font_path", &mut s.font_path);
+    str_key("last_template", &mut s.last_template);
     if let Some(n) = get("font_size").and_then(|x| x.as_f64()) {
         if (0.0..=72.0).contains(&n) { s.font_size = n as f32; }
     }
@@ -620,6 +624,7 @@ mod tests {
         s.inspector_renames = vec![("Int8".into(), "Byte".into())];
         s.export_intel_bpl = 16;
         s.font_family = "Consolas".into();
+        s.last_template = r"C:\templates\png.ksy".into();
         s.font_size = 11.0;
         s.window_x = -120;
         s.window_y = 240;

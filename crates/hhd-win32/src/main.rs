@@ -331,6 +331,10 @@ pub struct App {
     /// `--template <file>` CLI argument, applied after the window
     /// is created (the pane controls must exist first).
     pub startup_template: Option<std::path::PathBuf>,
+    /// Last successfully loaded template path (Settings
+    /// `last_template`, shared key with hhd-wayland); restored
+    /// at startup when `--template` was not given.
+    pub last_template: String,
     // Options-dialog state mirrored from Settings
     pub open_maximized: bool,
     pub parallel_instances: bool,
@@ -526,6 +530,7 @@ impl App {
             hover_btn: 0,
             startup_readonly: std::env::args().any(|a| a == "--readonly"),
             startup_template: None,
+            last_template: saved.last_template.clone(),
             open_maximized: saved.open_maximized,
             parallel_instances: saved.parallel_instances,
             config_mode: saved.config_mode.clone(),
@@ -651,6 +656,7 @@ impl App {
             font_family: self.font_family.clone(),
             font_size: self.font_size,
             font_path: self.font_path.clone(),
+            last_template: self.last_template.clone(),
             fmt_offset_fg: self.fmt_offset_fg,
             fmt_data_fg: self.fmt_data_fg,
             fmt_data_odd_fg: self.fmt_data_odd_fg,
@@ -776,6 +782,7 @@ impl App {
         self.font_family = s.font_family.clone();
         self.font_size = s.font_size;
         self.font_path = s.font_path.clone();
+        self.last_template = s.last_template.clone();
         self.fmt_offset_fg = s.fmt_offset_fg;
         self.fmt_data_fg = s.fmt_data_fg;
         self.fmt_data_odd_fg = s.fmt_data_odd_fg;
@@ -4628,6 +4635,8 @@ fn main() {
         }
         if let Some(tpl) = (*app_ptr).startup_template.clone() {
             (*app_ptr).load_template_path(hwnd, tpl);
+        } else {
+            (*app_ptr).restore_last_template(hwnd);
         }
         let show_cmd = if start_maximized { SW_SHOWMAXIMIZED } else { SW_SHOW };
         let showing = ShowWindow(hwnd, show_cmd);
