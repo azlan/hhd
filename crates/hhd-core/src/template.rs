@@ -3,7 +3,10 @@
 //! Parsing and decoding live entirely in the backend; frontends only render the
 //! resulting field tree if they choose to.
 
-use crate::expr::{is_truthy, parse_expr, Env, Expr, IoSnapshot, StructVal, Value as ExprValue};
+use crate::expr::{
+    is_truthy, parse_expr, AssignOp, Env, Expr, FnBody, IoSnapshot, StructVal, Value as ExprValue,
+    VarType,
+};
 use crate::inspector::Endian;
 use std::collections::HashMap;
 use std::fmt;
@@ -118,6 +121,21 @@ pub(crate) enum Kind {
     /// Kaitai `type: b1`..`b64`: a bit-sized unsigned integer. The bool
     /// is signed (sign-extend), used by .hexpat bitfield/slice fields.
     Bits(usize, Endian, bool),
+    /// .hexpat variable declaration ('Type name [= expr];') inside a
+    /// scope: binds a mutable variable in Env and produces no field
+    /// node. 'init' None stores the type's default value.
+    VarDecl {
+        ty: VarType,
+        init: Option<Expr>,
+    },
+    /// .hexpat assignment statement ('name op= expr;'; Set for plain '=').
+    VarAssign {
+        op: AssignOp,
+        expr: Expr,
+    },
+    /// .hexpat fn call statement: evaluates the compiled call (for its
+    /// side effects) and produces no field node.
+    FnCall(Expr),
     /// Kaitai instance `value:`: a lazily-resolved expression.
     Value(Expr),
     /// An instance whose expression could not be compiled; shows an error
@@ -281,6 +299,9 @@ pub struct Template {
     fields: Vec<FieldSpec>,
     instances: Vec<FieldSpec>,
     types: HashMap<String, TypeDef>,
+    /// Compiled .hexpat fn bodies for '_call_fn(...)', keyed by the
+    /// call-site name. Empty for the DSL and .ksy front-ends.
+    fns: HashMap<String, std::rc::Rc<FnBody>>,
 }
 
 impl Template {
@@ -318,6 +339,7 @@ impl Template {
         fields: Vec<FieldSpec>,
         instances: Vec<FieldSpec>,
         types: HashMap<String, TypeDef>,
+        fns: HashMap<String, std::rc::Rc<FnBody>>,
     ) -> Self {
         Self {
             id,
@@ -325,6 +347,7 @@ impl Template {
             fields,
             instances,
             types,
+            fns,
         }
     }
 
@@ -333,6 +356,9 @@ impl Template {
     pub fn apply(&self, data: &[u8]) -> TemplateTree {
         let mut env = Env::new(data.len() as u64);
         env.set_data(data);
+        for (name, body) in &self.fns {
+            env.register_fn(name, body.clone());
+        }
         let mut stack = EvalCtx::default();
         let limit = data.len() as u64;
         let (mut fields, consumed, failure) = eval_scope(
@@ -740,6 +766,7 @@ pub fn parse_template(src: &str) -> Result<Template, TemplateError> {
                 )
             })
             .collect(),
+        fns: HashMap::new(),
     })
 }
 
@@ -787,7 +814,14 @@ fn decode(kind: &Kind, type_name: &str, bytes: &[u8]) -> TemplateValue {
         }
         Kind::Bytes { .. } => TemplateValue::Bytes(bytes.to_vec()),
         Kind::Str { encoding, .. } => TemplateValue::Str(decode_str(bytes, encoding)),
-        Kind::Bits(..) | Kind::Value(_) | Kind::Unsupported(_) | Kind::User(_) | Kind::Switch { .. } => {
+        Kind::Bits(..)
+        | Kind::Value(_)
+        | Kind::Unsupported(_)
+        | Kind::User(_)
+        | Kind::Switch { .. }
+        | Kind::VarDecl { .. }
+        | Kind::VarAssign { .. }
+        | Kind::FnCall(_) => {
             // User types never carry a scalar value; only their children do.
             let _ = type_name;
             TemplateValue::Bytes(Vec::new())
@@ -828,10 +862,12 @@ fn resolve_count(count: &Count, env: &mut Env) -> Result<u64, String> {
                 "array count is too large".to_string()
             }
         }),
-        ExprValue::Bool(_) | ExprValue::Float(_) | ExprValue::Str(_) | ExprValue::Bytes(_)
-        | ExprValue::List(_) | ExprValue::Struct(_) => {
-            Err("array count must be an integer".to_string())
-        }
+        ExprValue::Bool(_)
+        | ExprValue::Float(_)
+        | ExprValue::Str(_)
+        | ExprValue::Bytes(_)
+        | ExprValue::List(_)
+        | ExprValue::Struct(_) => Err("array count must be an integer".to_string()),
     }
 }
 
@@ -1259,12 +1295,7 @@ fn path_resolvable(children: &[FieldNode], segments: &[(String, usize)]) -> bool
         let Some(node) = level
             .iter()
             .find(|c| c.name == *name)
-            .and_then(|c| {
-                c.children
-                    .iter()
-                    .find(|e| e.name == elem_name)
-                    .or(Some(c))
-            })
+            .and_then(|c| c.children.iter().find(|e| e.name == elem_name).or(Some(c)))
             .or_else(|| level.iter().find(|c| c.name == elem_name))
         else {
             return false;
@@ -1645,6 +1676,41 @@ fn eval_instance(
     Ok(Some(decoded))
 }
 
+/// Whether a spec is a .hexpat variable action (declaration, assignment
+/// or fn call statement): executed in place, never a field node.
+fn is_var_action(spec: &FieldSpec) -> bool {
+    matches!(
+        spec.kind,
+        Kind::VarDecl { .. } | Kind::VarAssign { .. } | Kind::FnCall(_)
+    )
+}
+
+/// Execute one .hexpat variable action against the environment. A
+/// declaration binds in the current scope; an assignment searches the
+/// live scope stack for its target (globals stay assignable from nested
+/// scopes and fn bodies; the innermost declaration shadows outer ones).
+fn eval_var_action(spec: &FieldSpec, env: &mut Env) -> Result<(), String> {
+    match &spec.kind {
+        Kind::VarDecl { ty, init } => {
+            let value = match init {
+                Some(expr) => Some(env.eval(expr)?),
+                None => None,
+            };
+            env.declare_var(&spec.name, ty.clone(), value)?;
+            Ok(())
+        }
+        Kind::VarAssign { op, expr } => {
+            let value = env.eval(expr)?;
+            env.assign_var(&spec.name, *op, value)?;
+            Ok(())
+        }
+        Kind::FnCall(expr) => {
+            env.eval(expr)?;
+            Ok(())
+        }
+        _ => Err("not a variable action".to_string()),
+    }
+}
 /// Evaluate one scope. Returns its nodes, the cursor after its last good
 /// field, and an optional (field name, message) for a scope that stopped.
 #[allow(clippy::too_many_arguments)]
@@ -1698,14 +1764,38 @@ fn eval_scope(
                 }
                 Err(message) => {
                     out.push(node(spec, cursor, 0, None, Vec::new()));
-                    return (out, cursor.saturating_sub(start), Some((spec.name.clone(), message)));
+                    return (
+                        out,
+                        cursor.saturating_sub(start),
+                        Some((spec.name.clone(), message)),
+                    );
                 }
             }
         }
-        // .hexpat '@ expr' placement: seek before decoding; the cursor
-        // resumes after the decoded bytes. (ImHex calculated pointers
-        // inside a struct do not move the struct cursor; this engine's
-        // documented choice is the seek-and-continue cursor.)
+        // .hexpat variable actions: declarations, assignments and fn call
+        // statements execute in place (honoring the branch condition
+        // checked above) and produce no field node; the cursor and any
+        // pending bitfield run are untouched.
+        if is_var_action(spec) {
+            env.set_pos(cursor);
+            match eval_var_action(spec, env) {
+                Ok(()) => continue,
+                Err(message) => {
+                    let message = format!("line {}: {}", spec.line, message);
+                    let mut failed = node(spec, cursor, 0, None, Vec::new());
+                    failed.error = Some(message.clone());
+                    out.push(failed);
+                    return (
+                        out,
+                        cursor.saturating_sub(start),
+                        Some((spec.name.clone(), message)),
+                    );
+                }
+            }
+        } // .hexpat '@ expr' placement: seek before decoding; the cursor
+          // resumes after the decoded bytes. (ImHex calculated pointers
+          // inside a struct do not move the struct cursor; this engine's
+          // documented choice is the seek-and-continue cursor.)
         let mut restore_to: Option<u64> = None;
         if let Some(place) = &spec.place {
             if bit > 0 {
@@ -1760,7 +1850,11 @@ fn eval_scope(
                 let mut failed = node(spec, cursor, 0, None, Vec::new());
                 failed.error = Some(message.clone());
                 out.push(failed);
-                return (out, cursor.saturating_sub(start), Some((spec.name.clone(), message)));
+                return (
+                    out,
+                    cursor.saturating_sub(start),
+                    Some((spec.name.clone(), message)),
+                );
             }
             let raw = read_bits(data, cursor as usize, bit, *n, *endian);
             let (template_value, env_value) = if *signed {
@@ -1815,7 +1909,15 @@ fn eval_scope(
     if bit > 0 {
         cursor += (bit + 7) / 8;
     }
-    eval_instances(&pending, data, limit, env, types, stack, &mut instance_nodes);
+    eval_instances(
+        &pending,
+        data,
+        limit,
+        env,
+        types,
+        stack,
+        &mut instance_nodes,
+    );
     out.extend(instance_nodes);
     flush_deferred(env, data, types, stack, &mut out, false);
     (out, cursor.saturating_sub(start), None)
@@ -1861,8 +1963,25 @@ fn eval_union_scope(
                 }
             }
         }
-        // .hexpat placement inside a union member: seek for this member
-        // only; other members still decode at the union start.
+        // .hexpat variable actions in a union: executed in member order
+        // at the union offset, no node, no size contribution.
+        if is_var_action(spec) {
+            env.set_pos(start);
+            match eval_var_action(spec, env) {
+                Ok(()) => continue,
+                Err(message) => {
+                    let message = format!("line {}: {}", spec.line, message);
+                    let mut failed = node(spec, start, 0, None, Vec::new());
+                    failed.error = Some(message.clone());
+                    out.push(failed);
+                    if first_failure.is_none() {
+                        first_failure = Some((spec.name.clone(), message));
+                    }
+                    continue;
+                }
+            }
+        } // .hexpat placement inside a union member: seek for this member
+          // only; other members still decode at the union start.
         let mut member_start = start;
         if let Some(place) = &spec.place {
             env.set_pos(start);
@@ -1970,7 +2089,16 @@ fn eval_body_scope(
     if body.is_union {
         eval_union_scope(&body.fields, data, start, limit, env, types, stack)
     } else {
-        eval_scope(&body.fields, &body.instances, data, start, limit, env, types, stack)
+        eval_scope(
+            &body.fields,
+            &body.instances,
+            data,
+            start,
+            limit,
+            env,
+            types,
+            stack,
+        )
     }
 }
 
@@ -2155,6 +2283,11 @@ fn eval_field(
         Kind::Unsupported(message) => {
             fail(node(spec, offset, 0, None, Vec::new()), message.clone())
         }
+        Kind::VarDecl { .. } | Kind::VarAssign { .. } | Kind::FnCall(_) => fail(
+            node(spec, offset, 0, None, Vec::new()),
+            "variable declarations, assignments and fn call statements cannot be decoded as fields"
+                .to_string(),
+        ),
         Kind::Bits(..) | Kind::Value(_) => fail(
             node(spec, offset, 0, None, Vec::new()),
             "bit and value fields cannot be decoded here".to_string(),
@@ -2225,11 +2358,18 @@ fn eval_field(
             }
         }
         Kind::Bytes { count, terminator } => {
-            let (n, value_len) =
-                match byte_span(count, *terminator, spec.repeat_eos, offset, data, limit, env) {
-                    Ok(span) => span,
-                    Err(e) => return fail(node(spec, offset, 0, None, Vec::new()), e),
-                };
+            let (n, value_len) = match byte_span(
+                count,
+                *terminator,
+                spec.repeat_eos,
+                offset,
+                data,
+                limit,
+                env,
+            ) {
+                Ok(span) => span,
+                Err(e) => return fail(node(spec, offset, 0, None, Vec::new()), e),
+            };
             if offset.saturating_add(n) > total {
                 return fail(
                     node(spec, offset, 0, None, Vec::new()),
@@ -2255,11 +2395,18 @@ fn eval_field(
             terminator,
             encoding,
         } => {
-            let (n, value_len) =
-                match byte_span(count, *terminator, spec.repeat_eos, offset, data, limit, env) {
-                    Ok(span) => span,
-                    Err(e) => return fail(node(spec, offset, 0, None, Vec::new()), e),
-                };
+            let (n, value_len) = match byte_span(
+                count,
+                *terminator,
+                spec.repeat_eos,
+                offset,
+                data,
+                limit,
+                env,
+            ) {
+                Ok(span) => span,
+                Err(e) => return fail(node(spec, offset, 0, None, Vec::new()), e),
+            };
             if offset.saturating_add(n) > total {
                 return fail(
                     node(spec, offset, 0, None, Vec::new()),
@@ -2309,7 +2456,13 @@ fn eval_field(
                         let at = offset as usize;
                         let bytes = data[at..at + n as usize].to_vec();
                         Ok((
-                            node(spec, offset, n, Some(TemplateValue::Bytes(bytes)), Vec::new()),
+                            node(
+                                spec,
+                                offset,
+                                n,
+                                Some(TemplateValue::Bytes(bytes)),
+                                Vec::new(),
+                            ),
                             offset + n,
                         ))
                     }
@@ -2350,8 +2503,13 @@ fn eval_field(
                     );
                 }
                 let value = read_bits(data, offset as usize, 0, nbits, bendian);
-                let mut decoded =
-                    node(spec, offset, span, Some(TemplateValue::UInt(value)), Vec::new());
+                let mut decoded = node(
+                    spec,
+                    offset,
+                    span,
+                    Some(TemplateValue::UInt(value)),
+                    Vec::new(),
+                );
                 decoded.type_name = arm.type_name.clone();
                 return Ok((decoded, offset + span));
             }

@@ -1997,7 +1997,7 @@ fn compile_ksy(
     if let Some(node) = types_node {
         compile_types(node, &defaults, &names, &root_enums, 0, "", &mut types)?;
     }
-    let template = Template::from_parts(id, endian, fields, instances, types);
+    let template = Template::from_parts(id, endian, fields, instances, types, HashMap::new());
     Ok((template, root_enums))
 }
 

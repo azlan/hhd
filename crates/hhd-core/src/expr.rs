@@ -176,7 +176,10 @@ enum Node {
     Offsetof(Box<Node>),
     /// Built-in helper call (`_read_unsigned`, `_pow`, ...): the .hexpat
     /// front-end translates `std::mem::read_unsigned` and friends to these.
-    FuncCall { name: String, args: Vec<Node> },
+    FuncCall {
+        name: String,
+        args: Vec<Node>,
+    },
     List(Vec<Node>),
     Member {
         base: Box<Node>,
@@ -596,8 +599,8 @@ impl Parser {
                         Node::Offsetof(Box::new(inner))
                     })
                 }
-                "_read_unsigned" | "_read_signed" | "_read_string" | "_pow" | "_min"
-                | "_max" | "_abs"
+                "_read_unsigned" | "_read_signed" | "_read_string" | "_pow" | "_min" | "_max"
+                | "_abs" | "_call_fn"
                     if self.peek() == Some(&Tok::Sym("(".to_string())) =>
                 {
                     self.take(); // '('
@@ -676,10 +679,7 @@ fn describe(tok: Option<&Tok>) -> String {
 /// syntax; it never panics.
 pub fn parse_expr(src: &str) -> Result<Expr, String> {
     let toks = lex(src)?;
-    let mut parser = Parser {
-        toks,
-        pos: 0,
-    };
+    let mut parser = Parser { toks, pos: 0 };
     let node = parser.parse_bp(0)?;
     if parser.pos != parser.toks.len() {
         return Err(format!(
@@ -726,6 +726,120 @@ struct LazyInstance {
     referenced: bool,
 }
 
+/// Declared type of a mutable pattern variable (.hexpat locals/globals).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VarType {
+    UInt(u32),
+    SInt(u32),
+    Float(u32),
+    Bool,
+    Str,
+    Bytes,
+    Struct,
+    /// 'auto' (or an untyped fn parameter): the kind is inferred from the
+    /// first assigned value and later assignments must match it.
+    Any,
+}
+
+impl VarType {
+    fn display(&self) -> String {
+        match self {
+            Self::UInt(bits) => format!("u{bits}"),
+            Self::SInt(bits) => format!("s{bits}"),
+            Self::Float(bits) => format!("float{bits}"),
+            Self::Bool => "bool".to_string(),
+            Self::Str => "string".to_string(),
+            Self::Bytes => "bytes".to_string(),
+            Self::Struct => "struct".to_string(),
+            Self::Any => "auto".to_string(),
+        }
+    }
+
+    fn byte_size(&self) -> Option<u64> {
+        match self {
+            Self::UInt(bits) | Self::SInt(bits) | Self::Float(bits) => {
+                Some((*bits as u64).div_ceil(8))
+            }
+            Self::Bool => Some(1),
+            _ => None,
+        }
+    }
+
+    fn default_value(&self) -> Value {
+        match self {
+            Self::Float(_) => Value::Float(0.0),
+            Self::Bool | Self::UInt(_) | Self::SInt(_) | Self::Any => Value::Int(0),
+            Self::Str => Value::Str(String::new()),
+            Self::Bytes => Value::Bytes(Vec::new()),
+            Self::Struct => Value::Struct(StructVal::default()),
+        }
+    }
+}
+
+/// A variable assignment operator (.hexpat assignment statements).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AssignOp {
+    Set,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+}
+
+impl AssignOp {
+    fn binop(self) -> Option<BinOp> {
+        match self {
+            Self::Set => None,
+            Self::Add => Some(BinOp::Add),
+            Self::Sub => Some(BinOp::Sub),
+            Self::Mul => Some(BinOp::Mul),
+            Self::Div => Some(BinOp::Div),
+            Self::Mod => Some(BinOp::Mod),
+            Self::BitAnd => Some(BinOp::BitAnd),
+            Self::BitOr => Some(BinOp::BitOr),
+            Self::BitXor => Some(BinOp::BitXor),
+            Self::Shl => Some(BinOp::Shl),
+            Self::Shr => Some(BinOp::Shr),
+        }
+    }
+}
+
+/// One compiled .hexpat fn body, executed by Env at a call site so
+/// assignments to caller-visible variables take effect.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FnBody {
+    pub(crate) params: Vec<FnParam>,
+    pub(crate) stmts: Vec<FnStmt>,
+    pub(crate) ret: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FnParam {
+    pub(crate) name: String,
+    pub(crate) ty: VarType,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum FnStmt {
+    Decl {
+        name: String,
+        ty: VarType,
+        init: Option<Expr>,
+    },
+    Assign {
+        name: String,
+        op: AssignOp,
+        expr: Expr,
+    },
+    Expr(Expr),
+}
+
 /// Scope stack for expression evaluation. Scopes live in an arena (ids stay
 /// stable after a scope is popped, so lazy instances can be resolved later
 /// in their declaring context); `stack` holds the live arena ids, root
@@ -754,9 +868,19 @@ pub struct Env {
     /// Absolute offsets where the active substreams start; positions inside a
     /// bounded substream are relative to its start.
     bases: Vec<u64>,
-    /// Document bytes backing `_read_unsigned` and friends (empty unless the
-    /// template engine provided them via `set_data`).
+    /// Document bytes backing '_read_unsigned' and friends (empty unless the
+    /// template engine provided them via 'set_data').
     data: std::rc::Rc<[u8]>,
+    /// Mutable pattern variables per arena scope (.hexpat locals/globals),
+    /// parallel to 'scopes'. Plain-name lookup falls back to enclosing
+    /// live scopes for variables only; fields stay current-scope-only.
+    variables: Vec<HashMap<String, Value>>,
+    /// Declared types of 'variables', parallel to the arena.
+    variable_types: Vec<HashMap<String, VarType>>,
+    /// Compiled .hexpat fn bodies callable via '_call_fn(...)'.
+    fns: HashMap<String, std::rc::Rc<FnBody>>,
+    /// Active '_call_fn' nesting depth (recursion guard).
+    fn_depth: usize,
 }
 
 impl Env {
@@ -775,6 +899,10 @@ impl Env {
             sizes: vec![size],
             bases: vec![0],
             data: std::rc::Rc::from([]),
+            variables: vec![HashMap::new()],
+            variable_types: vec![HashMap::new()],
+            fns: HashMap::new(),
+            fn_depth: 0,
         }
     }
 
@@ -785,6 +913,8 @@ impl Env {
         self.lazy.push(HashMap::new());
         self.child_scopes.push(HashMap::new());
         self.scope_links.push(None);
+        self.variables.push(HashMap::new());
+        self.variable_types.push(HashMap::new());
         let id = self.scopes.len() - 1;
         self.stack.push(id);
         id
@@ -1206,6 +1336,8 @@ impl Env {
     pub(crate) fn set_in_scope(&mut self, scope: usize, name: &str, value: Value) {
         self.scopes[scope].insert(name.to_string(), value);
         self.lazy[scope].remove(name);
+        self.variables[scope].remove(name);
+        self.variable_types[scope].remove(name);
     }
 
     /// Define a name in the current scope only.
@@ -1214,15 +1346,152 @@ impl Env {
         self.set_in_scope(id, name, value);
     }
 
-    /// Look up a plain name in the current scope only, resolving a lazy
-    /// instance registered there on first reference.
+    /// Look up a plain name in the current scope (variables first, then
+    /// fields/lazy instances there), then enclosing-scope variables.
+    /// Lazy instances resolve on first reference.
+    /// Declare a mutable pattern variable in the current scope. With no
+    /// value the type's default (0 / 0.0 / false / empty) is stored;
+    /// 'auto' variables take the value's kind. A variable shadows a field
+    /// binding of the same name in this scope from then on.
+    pub(crate) fn declare_var(
+        &mut self,
+        name: &str,
+        ty: VarType,
+        value: Option<Value>,
+    ) -> Result<Value, String> {
+        let id = self.scope_id();
+        let stored = match value {
+            Some(v) => normalize_var_value(&ty, v, name)?,
+            None => ty.default_value(),
+        };
+        self.scopes[id].remove(name);
+        self.lazy[id].remove(name);
+        self.variables[id].insert(name.to_string(), stored.clone());
+        self.variable_types[id].insert(name.to_string(), ty.clone());
+        if let Some(size) = ty.byte_size() {
+            self.field_sizes[id].insert(name.to_string(), size);
+        }
+        Ok(stored)
+    }
+
+    /// Assign to a mutable pattern variable: the innermost enclosing
+    /// declaration wins (including the current scope), so a global stays
+    /// assignable from nested scopes and fn bodies, while a shadowing
+    /// local captures the assignment. Falls back to a field binding of
+    /// the same name in an enclosing scope. Unknown names are an error.
+    pub(crate) fn assign_var(
+        &mut self,
+        name: &str,
+        op: AssignOp,
+        value: Value,
+    ) -> Result<Value, String> {
+        let stack = self.stack.clone();
+        for &id in stack.iter().rev() {
+            if let Some(current) = self.variables[id].get(name).cloned() {
+                let ty = self.variable_types[id]
+                    .get(name)
+                    .cloned()
+                    .unwrap_or(VarType::Any);
+                let computed = apply_assign_op(op, current.clone(), value.clone(), name)?;
+                let stored = match &ty {
+                    VarType::Any => auto_normalize(current, computed, name)?,
+                    _ => normalize_var_value(&ty, computed, name)
+                        .map_err(|e| format!("{e} (assignment to '{name}')"))?,
+                };
+                self.variables[id].insert(name.to_string(), stored.clone());
+                return Ok(stored);
+            }
+            if let Some(current) = self.scopes[id].get(name).cloned() {
+                let computed = apply_assign_op(op, current, value.clone(), name)?;
+                self.scopes[id].insert(name.to_string(), computed.clone());
+                return Ok(computed);
+            }
+            if self.lazy[id].contains_key(name) {
+                let current = self.resolve_lazy(id, name, true)?;
+                let computed = apply_assign_op(op, current, value.clone(), name)?;
+                self.set_in_scope(id, name, computed.clone());
+                return Ok(computed);
+            }
+        }
+        Err(format!("unknown variable '{name}' in assignment"))
+    }
+
+    /// Register a compiled .hexpat fn body for '_call_fn(...)' calls.
+    pub(crate) fn register_fn(&mut self, name: &str, body: std::rc::Rc<FnBody>) {
+        self.fns.entry(name.to_string()).or_insert(body);
+    }
+
+    /// Execute a compiled .hexpat fn body: parameters bind as variables in
+    /// a fresh scope; assignments search outward through the caller stack,
+    /// so globals mutate in place while locals stay local. A body without
+    /// 'return' yields 0 (void statement calls discard it).
+    pub(crate) fn call_fn(&mut self, name: &str, args: Vec<Value>) -> Result<Value, String> {
+        let body = self
+            .fns
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("unknown function '{name}'"))?;
+        if args.len() != body.params.len() {
+            return Err(format!(
+                "function '{name}' called with {} argument(s), expected {}",
+                args.len(),
+                body.params.len()
+            ));
+        }
+        if self.fn_depth >= 32 {
+            return Err(format!("function '{name}' called too deeply (recursive?)"));
+        }
+        self.fn_depth += 1;
+        self.push();
+        let outcome = (|| -> Result<Value, String> {
+            for (param, arg) in body.params.iter().zip(args.iter()) {
+                if !param.name.is_empty() {
+                    self.declare_var(&param.name, param.ty.clone(), Some(arg.clone()))?;
+                }
+            }
+            for stmt in &body.stmts {
+                match stmt {
+                    FnStmt::Decl { name, ty, init } => {
+                        let value = match init {
+                            Some(expr) => Some(self.eval(expr)?),
+                            None => None,
+                        };
+                        self.declare_var(name, ty.clone(), value)?;
+                    }
+                    FnStmt::Assign { name, op, expr } => {
+                        let value = self.eval(expr)?;
+                        self.assign_var(name, *op, value)?;
+                    }
+                    FnStmt::Expr(expr) => {
+                        self.eval(expr)?;
+                    }
+                }
+            }
+            match &body.ret {
+                Some(expr) => self.eval(expr),
+                None => Ok(Value::Int(0)),
+            }
+        })();
+        self.pop();
+        self.fn_depth -= 1;
+        outcome.map_err(|e| format!("in function '{name}': {e}"))
+    }
     pub fn get(&mut self, name: &str) -> Result<Value, String> {
         let id = self.scope_id();
+        if let Some(v) = self.variables[id].get(name).cloned() {
+            return Ok(v);
+        }
         if let Some(v) = self.scopes[id].get(name).cloned() {
             return Ok(v);
         }
         if self.lazy[id].contains_key(name) {
             return self.resolve_lazy(id, name, true);
+        }
+        let stack = self.stack.clone();
+        for &sid in stack.iter().rev().skip(1) {
+            if let Some(v) = self.variables[sid].get(name).cloned() {
+                return Ok(v);
+            }
         }
         Err(format!("unknown identifier '{name}'"))
     }
@@ -1294,11 +1563,7 @@ impl Env {
                     other => Err(format!("cannot index {}", short_kind(&other))),
                 }
             }
-            Node::Call {
-                base,
-                method,
-                args,
-            } => {
+            Node::Call { base, method, args } => {
                 let base = self.eval_node(base)?;
                 let mut values = Vec::with_capacity(args.len());
                 for arg in args {
@@ -1378,79 +1643,138 @@ impl Env {
             values.push(self.eval_node(arg)?);
         }
         let arity = |want: &str| -> String {
-            format!("function '{name}' called with {} argument(s) (expected {want})", values.len())
+            format!(
+                "function '{name}' called with {} argument(s) (expected {want})",
+                values.len()
+            )
         };
         match name {
+            "_call_fn" => {
+                if values.is_empty() {
+                    return Err("_call_fn requires a function name".to_string());
+                }
+                let fname = match &values[0] {
+                    Value::Str(s) => s.clone(),
+                    _ => return Err("_call_fn requires a function name".to_string()),
+                };
+                self.call_fn(&fname, values[1..].to_vec())
+            }
             "_pow" => {
-                if values.len() != 2 { return Err(arity("2")); }
+                if values.len() != 2 {
+                    return Err(arity("2"));
+                }
                 match (&values[0], &values[1]) {
                     (Value::Int(b), Value::Int(e)) => {
-                        let exp = u32::try_from(*e).map_err(|_| "exponent of _pow is negative or too large".to_string())?;
-                        b.checked_pow(exp).map(Value::Int)
+                        let exp = u32::try_from(*e)
+                            .map_err(|_| "exponent of _pow is negative or too large".to_string())?;
+                        b.checked_pow(exp)
+                            .map(Value::Int)
                             .ok_or_else(|| "integer overflow in _pow".to_string())
                     }
                     _ => {
-                        let b = as_number(&values[0]).ok_or_else(|| "_pow requires numbers".to_string())?;
-                        let e = as_number(&values[1]).ok_or_else(|| "_pow requires numbers".to_string())?;
+                        let b = as_number(&values[0])
+                            .ok_or_else(|| "_pow requires numbers".to_string())?;
+                        let e = as_number(&values[1])
+                            .ok_or_else(|| "_pow requires numbers".to_string())?;
                         Ok(Value::Float(b.powf(e)))
                     }
                 }
             }
             "_min" | "_max" => {
-                if values.len() != 2 { return Err(arity("2")); }
+                if values.len() != 2 {
+                    return Err(arity("2"));
+                }
                 let is_min = name == "_min";
                 match (&values[0], &values[1]) {
-                    (Value::Int(a), Value::Int(b)) => Ok(Value::Int(if is_min { (*a).min(*b) } else { (*a).max(*b) })),
+                    (Value::Int(a), Value::Int(b)) => {
+                        Ok(Value::Int(if is_min { (*a).min(*b) } else { (*a).max(*b) }))
+                    }
                     _ => {
-                        let a = as_number(&values[0]).ok_or_else(|| format!("{name} requires numbers"))?;
-                        let b = as_number(&values[1]).ok_or_else(|| format!("{name} requires numbers"))?;
+                        let a = as_number(&values[0])
+                            .ok_or_else(|| format!("{name} requires numbers"))?;
+                        let b = as_number(&values[1])
+                            .ok_or_else(|| format!("{name} requires numbers"))?;
                         Ok(Value::Float(if is_min { a.min(b) } else { a.max(b) }))
                     }
                 }
             }
             "_abs" => {
-                if values.len() != 1 { return Err(arity("1")); }
+                if values.len() != 1 {
+                    return Err(arity("1"));
+                }
                 match values.into_iter().next().unwrap() {
-                    Value::Int(v) => v.checked_abs().map(Value::Int)
+                    Value::Int(v) => v
+                        .checked_abs()
+                        .map(Value::Int)
                         .ok_or_else(|| "integer overflow in _abs".to_string()),
                     Value::Float(v) => Ok(Value::Float(v.abs())),
-                    other => Err(format!("_abs requires a number, got {}", short_kind(&other))),
+                    other => Err(format!(
+                        "_abs requires a number, got {}",
+                        short_kind(&other)
+                    )),
                 }
             }
             "_read_unsigned" | "_read_signed" | "_read_string" => {
-                if values.len() < 2 || values.len() > 3 { return Err(arity("2 or 3")); }
+                if values.len() < 2 || values.len() > 3 {
+                    return Err(arity("2 or 3"));
+                }
                 let pos = as_int(values[0].clone(), name)?;
                 let n = as_int(values[1].clone(), name)?;
                 if pos < 0 || n < 0 || n > 8 {
-                    return Err(format!("{name} offset/size out of range (offset {pos}, size {n})"));
+                    return Err(format!(
+                        "{name} offset/size out of range (offset {pos}, size {n})"
+                    ));
                 }
                 let at = self.io_base().saturating_add(pos as u64);
                 let end = at.saturating_add(n as u64);
                 if end > self.data.len() as u64 {
-                    return Err(format!("{name} out of bounds at offset {pos} (size {n}, data {} byte(s))", self.data.len()));
+                    return Err(format!(
+                        "{name} out of bounds at offset {pos} (size {n}, data {} byte(s))",
+                        self.data.len()
+                    ));
                 }
                 let raw = &self.data[at as usize..end as usize];
                 match name {
                     "_read_string" => Ok(Value::Str(String::from_utf8_lossy(raw).into_owned())),
                     "_read_signed" => {
-                        let endian = if values.len() == 3 { as_int(values[2].clone(), name)? } else { 1 };
+                        let endian = if values.len() == 3 {
+                            as_int(values[2].clone(), name)?
+                        } else {
+                            1
+                        };
                         let mut v: i128 = 0;
-                        if endian == 0 { // big
-                            for &b in raw { v = (v << 8) | i128::from(b); }
-                        } else { // little / native
-                            for &b in raw.iter().rev() { v = (v << 8) | i128::from(b); }
+                        if endian == 0 {
+                            // big
+                            for &b in raw {
+                                v = (v << 8) | i128::from(b);
+                            }
+                        } else {
+                            // little / native
+                            for &b in raw.iter().rev() {
+                                v = (v << 8) | i128::from(b);
+                            }
                         }
                         let bits = (n as u32) * 8;
-                        if bits > 0 && bits < 128 && (v >> (bits - 1)) & 1 == 1 { v -= 1i128 << bits; }
+                        if bits > 0 && bits < 128 && (v >> (bits - 1)) & 1 == 1 {
+                            v -= 1i128 << bits;
+                        }
                         Ok(Value::Int(v))
                     }
                     _ => {
-                        let endian = if values.len() == 3 { as_int(values[2].clone(), name)? } else { 1 };
+                        let endian = if values.len() == 3 {
+                            as_int(values[2].clone(), name)?
+                        } else {
+                            1
+                        };
                         let mut v: i128 = 0;
                         if endian == 0 {
-                            for &b in raw { v = (v << 8) | i128::from(b); }
+                            for &b in raw {
+                                v = (v << 8) | i128::from(b);
+                            }
                         } else {
-                            for &b in raw.iter().rev() { v = (v << 8) | i128::from(b); }
+                            for &b in raw.iter().rev() {
+                                v = (v << 8) | i128::from(b);
+                            }
                         }
                         Ok(Value::Int(v))
                     }
@@ -1495,6 +1819,122 @@ fn call_method(base: Value, method: &str, _args: &[Value]) -> Result<Value, Stri
     }
 }
 
+/// Combine the current variable value with an assignment right-hand side.
+fn apply_assign_op(
+    op: AssignOp,
+    current: Value,
+    value: Value,
+    name: &str,
+) -> Result<Value, String> {
+    match op.binop() {
+        None => Ok(value),
+        Some(binop) => eval_binary(binop, current, value)
+            .map_err(|e| format!("{e} (in assignment to '{name}')")),
+    }
+}
+
+/// Type-check a value against a variable's declared type and normalize it
+/// for storage (bool variables are stored as 0/1 integers, float variables
+/// as floats). 'auto' variables keep the value as-is; their kind matching
+/// against the previous value is handled by the caller via re-normalizing
+/// against the declared type only, so plain assignments to an 'auto'
+/// variable are checked here against the stored kind instead.
+fn normalize_var_value(ty: &VarType, value: Value, name: &str) -> Result<Value, String> {
+    let mismatch = |value: &Value| {
+        format!(
+            "type mismatch: cannot assign {} value {} to {} variable '{name}'",
+            short_kind(value),
+            value,
+            ty.display()
+        )
+    };
+    match ty {
+        VarType::Any => Ok(value),
+        VarType::UInt(bits) | VarType::SInt(bits) => {
+            let v = match &value {
+                Value::Int(v) => *v,
+                Value::Bool(b) => i128::from(*b),
+                _ => return Err(mismatch(&value)),
+            };
+            let (min, max) = int_range(*ty == VarType::SInt(*bits), *bits);
+            if v < min || v > max {
+                return Err(format!(
+                    "type mismatch: value {v} is out of range for {} variable '{name}'",
+                    ty.display()
+                ));
+            }
+            Ok(Value::Int(v))
+        }
+        VarType::Float(_) => match value {
+            Value::Float(f) => Ok(Value::Float(f)),
+            Value::Int(v) => Ok(Value::Float(v as f64)),
+            Value::Bool(b) => Ok(Value::Float(f64::from(b))),
+            other => Err(mismatch(&other)),
+        },
+        VarType::Bool => match value {
+            Value::Bool(b) => Ok(Value::Int(i128::from(b))),
+            Value::Int(v) => Ok(Value::Int(i128::from(v != 0))),
+            Value::Float(f) => Ok(Value::Int(i128::from(f != 0.0))),
+            other => Err(mismatch(&other)),
+        },
+        VarType::Str => match value {
+            Value::Str(s) => Ok(Value::Str(s)),
+            Value::Int(v) => {
+                let c = u32::try_from(v)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .ok_or_else(|| mismatch(&Value::Int(v)))?;
+                Ok(Value::Str(c.to_string()))
+            }
+            other => Err(mismatch(&other)),
+        },
+        VarType::Bytes => match value {
+            Value::Bytes(b) => Ok(Value::Bytes(b)),
+            Value::Str(s) => Ok(Value::Bytes(s.into_bytes())),
+            other => Err(mismatch(&other)),
+        },
+        VarType::Struct => match value {
+            Value::Struct(_) => Ok(value),
+            other => Err(mismatch(&other)),
+        },
+    }
+}
+
+fn int_range(signed: bool, bits: u32) -> (i128, i128) {
+    if bits >= 127 {
+        return (i128::MIN, i128::MAX);
+    }
+    if signed {
+        let half = 1i128 << (bits - 1);
+        (-half, half - 1)
+    } else {
+        (0, (1i128 << bits) - 1)
+    }
+}
+/// Kind check for 'auto' variables: later assignments must match the kind
+/// established by the first value (int/bool share a family; an integer may
+/// widen a float variable).
+fn auto_normalize(current: Value, computed: Value, name: &str) -> Result<Value, String> {
+    let family = |v: &Value| match v {
+        Value::Int(_) | Value::Bool(_) => 0,
+        Value::Float(_) => 1,
+        Value::Str(_) => 2,
+        Value::Bytes(_) => 3,
+        Value::List(_) => 4,
+        Value::Struct(_) => 5,
+    };
+    match (&current, &computed) {
+        (Value::Float(_), Value::Int(v)) => Ok(Value::Float(*v as f64)),
+        (Value::Int(_), Value::Bool(b)) => Ok(Value::Int(i128::from(*b))),
+        _ if family(&current) == family(&computed) => Ok(computed),
+        _ => Err(format!(
+            "type mismatch: cannot assign {} value {} to auto variable '{name}' (currently {})",
+            short_kind(&computed),
+            computed,
+            short_kind(&current)
+        )),
+    }
+}
 fn as_int(value: Value, op: &str) -> Result<i128, String> {
     match value {
         Value::Int(v) => Ok(v),
@@ -1602,8 +2042,9 @@ fn eval_binary(op: BinOp, left: Value, right: Value) -> Result<Value, String> {
                         match (left, right) {
                             (Value::Int(a), Value::Int(b)) => a == b,
                             (Value::Bool(a), Value::Bool(b)) => a == b,
-                            (Value::Int(a), Value::Bool(b))
-                            | (Value::Bool(b), Value::Int(a)) => a == i128::from(b),
+                            (Value::Int(a), Value::Bool(b)) | (Value::Bool(b), Value::Int(a)) => {
+                                a == i128::from(b)
+                            }
                             // Cross-type equality is simply false.
                             _ => false,
                         }
@@ -1616,12 +2057,24 @@ fn eval_binary(op: BinOp, left: Value, right: Value) -> Result<Value, String> {
             if matches!(left, Value::Float(_)) || matches!(right, Value::Float(_)) {
                 let (av, bv) = (&left, &right);
                 let a = as_number(av).ok_or_else(|| match av {
-                    Value::Str(_) => format!("operator '{}' cannot be applied to a string", op.text()),
-                    other => format!("operator '{}' cannot be applied to {}", op.text(), short_kind(other)),
+                    Value::Str(_) => {
+                        format!("operator '{}' cannot be applied to a string", op.text())
+                    }
+                    other => format!(
+                        "operator '{}' cannot be applied to {}",
+                        op.text(),
+                        short_kind(other)
+                    ),
                 })?;
                 let b = as_number(bv).ok_or_else(|| match bv {
-                    Value::Str(_) => format!("operator '{}' cannot be applied to a string", op.text()),
-                    other => format!("operator '{}' cannot be applied to {}", op.text(), short_kind(other)),
+                    Value::Str(_) => {
+                        format!("operator '{}' cannot be applied to a string", op.text())
+                    }
+                    other => format!(
+                        "operator '{}' cannot be applied to {}",
+                        op.text(),
+                        short_kind(other)
+                    ),
                 })?;
                 return Ok(Value::Bool(match op {
                     BinOp::Lt => a < b,
