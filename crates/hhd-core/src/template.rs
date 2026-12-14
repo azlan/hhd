@@ -195,6 +195,10 @@ pub(crate) struct FieldSpec {
     /// `.ksy` `repeat: until <expr>`: stop after the element where the
     /// expression is true.
     pub(crate) repeat_until: Option<Expr>,
+    /// .hexpat `T name[while (cond)]`: decode elements while the condition
+    /// (evaluated before each element, `_io.pos` at the element start,
+    /// `_index` its 0-based position) is true.
+    pub(crate) repeat_while: Option<Expr>,
     /// `.ksy` `if:`: skip the field entirely when false.
     pub(crate) condition: Option<Expr>,
     /// `.ksy` `size:` on a user type: bound its substream to this many bytes.
@@ -219,6 +223,9 @@ pub(crate) struct FieldSpec {
     /// before decoding this field; the scope cursor continues after the
     /// decoded bytes. None for sequential fields.
     pub(crate) place: Option<Expr>,
+    /// .hexpat `[[no_unique_address]]`: decode at the current offset but
+    /// restore the scope cursor afterwards (overlay/visualizer fields).
+    pub(crate) overlay: bool,
     /// .hexpat pointer declarator (`Type *name : PtrType @ expr;`): a
     /// prototype spec of the pointee. This field's kind is the integer
     /// pointer-storage type; its decoded value is the stored target
@@ -325,6 +332,7 @@ impl Template {
     /// and stop the affected scope; no field ever indexes out of bounds.
     pub fn apply(&self, data: &[u8]) -> TemplateTree {
         let mut env = Env::new(data.len() as u64);
+        env.set_data(data);
         let mut stack = EvalCtx::default();
         let limit = data.len() as u64;
         let (mut fields, consumed, failure) = eval_scope(
@@ -534,6 +542,7 @@ fn parse_field(
         repeat_count: None,
         repeat_eos: false,
         repeat_until: None,
+        repeat_while: None,
         condition: None,
         size: None,
         pos: None,
@@ -543,6 +552,7 @@ fn parse_field(
         enum_labels: None,
         valid: None,
         place: None,
+        overlay: false,
         pointer: None,
         line,
     })
@@ -1696,10 +1706,14 @@ fn eval_scope(
         // resumes after the decoded bytes. (ImHex calculated pointers
         // inside a struct do not move the struct cursor; this engine's
         // documented choice is the seek-and-continue cursor.)
+        let mut restore_to: Option<u64> = None;
         if let Some(place) = &spec.place {
             if bit > 0 {
                 cursor += (bit + 7) / 8;
                 bit = 0;
+            }
+            if spec.overlay {
+                restore_to = Some(cursor);
             }
             env.set_pos(cursor);
             let bound = limit.min(data.len() as u64);
@@ -1732,6 +1746,9 @@ fn eval_scope(
                 }
             }
             env.set_pos(cursor);
+        }
+        if restore_to.is_none() && spec.overlay && spec.place.is_none() {
+            restore_to = Some(cursor);
         }
         if matches!(spec.kind, Kind::Bits(..)) && spec.place.is_none() {
             let Kind::Bits(n, endian, signed) = &spec.kind else {
@@ -1777,7 +1794,7 @@ fn eval_scope(
                 apply_enum_labels(spec, &mut decoded);
                 apply_valid(spec, &mut decoded);
                 out.push(decoded);
-                cursor = next;
+                cursor = restore_to.unwrap_or(next);
                 // A just-bound field may unblock instances deferred from
                 // this scope's subtrees (e.g. `_parent.x` conditions).
                 flush_deferred(env, data, types, stack, &mut out, false);
@@ -2116,6 +2133,9 @@ fn eval_field(
     types: &HashMap<String, TypeDef>,
     stack: &mut EvalCtx,
 ) -> Result<(FieldNode, u64), (FieldNode, String)> {
+    if spec.repeat_while.is_some() {
+        return eval_repeat_while(spec, offset, data, limit, env, types, stack);
+    }
     if spec.repeat_until.is_some() {
         return eval_repeat_until(spec, offset, data, limit, env, types, stack);
     }
@@ -2492,6 +2512,70 @@ fn spec_bound_size(spec: &FieldSpec, env: &mut Env) -> Result<Option<u64>, Strin
     }
 }
 
+
+/// Decode elements while the `repeat_while` condition holds, evaluated
+/// before each element with `_io.pos` at the element start (so peek
+/// expressions such as `_read_unsigned(_io.pos, 1)` see the next element).
+fn eval_repeat_while(
+    spec: &FieldSpec,
+    offset: u64,
+    data: &[u8],
+    limit: u64,
+    env: &mut Env,
+    types: &HashMap<String, TypeDef>,
+    stack: &mut EvalCtx,
+) -> Result<(FieldNode, u64), (FieldNode, String)> {
+    let cond = spec.repeat_while.as_ref().expect("caller checked repeat_while");
+    let total = limit.min(data.len() as u64);
+    let mut single = spec.clone();
+    single.repeat_while = None;
+    let mut container = node(spec, offset, 0, None, Vec::new());
+    let mut cursor = offset;
+    let mut i = 0usize;
+    while cursor < total {
+        env.push();
+        env.set("_index", ExprValue::Int(i as i128));
+        env.set_pos(cursor);
+        let cont = match env.eval(cond) {
+            Ok(value) => is_truthy(value),
+            Err(message) => {
+                env.pop();
+                container.len = cursor - offset;
+                container.error = Some(message.clone());
+                return Err((container, message));
+            }
+        };
+        if !cont {
+            env.pop();
+            break;
+        }
+        let (mut child, next) = match eval_field(&single, cursor, data, limit, env, types, stack) {
+            Ok(decoded) => decoded,
+            Err((mut partial, message)) => {
+                env.pop();
+                if partial.error.is_none() {
+                    partial.error = Some(message.clone());
+                }
+                partial.name = format!("{}[{i}]", spec.name);
+                container.children.push(partial);
+                container.len = cursor - offset;
+                return Err((container, message));
+            }
+        };
+        env.pop();
+        let used = next - cursor;
+        child.name = format!("{}[{i}]", spec.name);
+        container.children.push(child);
+        container.len += used;
+        cursor = next;
+        i += 1;
+        if used == 0 {
+            break;
+        }
+    }
+    container.len = cursor - offset;
+    Ok((container, cursor))
+}
 
 /// Decode one scalar element at a time until the `repeat: until` expression
 /// is true (inclusive) or the data runs out, exactly like `repeat: eos`

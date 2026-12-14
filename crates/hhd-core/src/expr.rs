@@ -172,6 +172,11 @@ enum Node {
     Not(Box<Node>),
     /// `_sizeof(expr)`: decoded byte length of a previously decoded field.
     Sizeof(Box<Node>),
+    /// `_offsetof(expr)`: absolute offset of a previously decoded field.
+    Offsetof(Box<Node>),
+    /// Built-in helper call (`_read_unsigned`, `_pow`, ...): the .hexpat
+    /// front-end translates `std::mem::read_unsigned` and friends to these.
+    FuncCall { name: String, args: Vec<Node> },
     List(Vec<Node>),
     Member {
         base: Box<Node>,
@@ -578,11 +583,46 @@ impl Parser {
                         Ok(Node::Scope(scope))
                     }
                 }
-                "_sizeof" if self.peek() == Some(&Tok::Sym("(".to_string())) => {
+                "_sizeof" | "_offsetof"
+                    if self.peek() == Some(&Tok::Sym("(".to_string())) =>
+                {
+                    let is_sizeof = w == "_sizeof";
                     self.take();
                     let inner = self.parse_bp(0)?;
                     self.expect(")")?;
-                    Ok(Node::Sizeof(Box::new(inner)))
+                    Ok(if is_sizeof {
+                        Node::Sizeof(Box::new(inner))
+                    } else {
+                        Node::Offsetof(Box::new(inner))
+                    })
+                }
+                "_read_unsigned" | "_read_signed" | "_read_string" | "_pow" | "_min"
+                | "_max" | "_abs"
+                    if self.peek() == Some(&Tok::Sym("(".to_string())) =>
+                {
+                    self.take(); // '('
+                    let mut args = Vec::new();
+                    if self.peek() == Some(&Tok::Sym(")".to_string())) {
+                        self.take();
+                    } else {
+                        loop {
+                            args.push(self.parse_bp(0)?);
+                            match self.take() {
+                                Some(Tok::Sym(s)) if s == "," => continue,
+                                Some(Tok::Sym(s)) if s == ")" => break,
+                                other => {
+                                    return Err(format!(
+                                        "expected ',' or ')' in call to '{w}', found {}",
+                                        describe(other.as_ref())
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                    Ok(Node::FuncCall {
+                        name: w.to_string(),
+                        args,
+                    })
                 }
                 "and" | "or" => Err(format!("unexpected keyword '{w}'")),
                 _ => Ok(Node::Ident(w)),
@@ -714,6 +754,9 @@ pub struct Env {
     /// Absolute offsets where the active substreams start; positions inside a
     /// bounded substream are relative to its start.
     bases: Vec<u64>,
+    /// Document bytes backing `_read_unsigned` and friends (empty unless the
+    /// template engine provided them via `set_data`).
+    data: std::rc::Rc<[u8]>,
 }
 
 impl Env {
@@ -731,6 +774,7 @@ impl Env {
             pos: 0,
             sizes: vec![size],
             bases: vec![0],
+            data: std::rc::Rc::from([]),
         }
     }
 
@@ -941,6 +985,11 @@ impl Env {
         *self.sizes.last().expect("Env always has an io size")
     }
 
+    /// Provide the document bytes for `_read_unsigned`/`_read_string`.
+    pub fn set_data(&mut self, data: &[u8]) {
+        self.data = std::rc::Rc::from(data);
+    }
+
     /// Set the stream position used by `_io.pos` and `_io.eof`.
     pub fn set_pos(&mut self, pos: u64) {
         self.pos = pos;
@@ -1091,6 +1140,67 @@ impl Env {
         Ok(Value::Int(size as i128))
     }
 
+    fn offset_in_scope(&self, idx: usize, name: &str) -> Option<u64> {
+        self.field_offsets.get(idx).and_then(|s| s.get(name)).copied()
+    }
+
+    /// Absolute offset of the field an _offsetof operand denotes.
+    fn offsetof_node(&mut self, node: &Node) -> Result<Value, String> {
+        let offset = match node {
+            Node::Ident(name) => {
+                let id = self.scope_id();
+                if self.offset_in_scope(id, name).is_none()
+                    && self.lazy[id].contains_key(name)
+                {
+                    let _ = self.resolve_lazy(id, name, true);
+                }
+                self.offset_in_scope(id, name)
+                    .ok_or_else(|| format!("unknown identifier '{name}' in _offsetof"))?
+            }
+            Node::Scoped(scope, name) => {
+                let idx = self.scope_index(*scope)?;
+                if self.offset_in_scope(idx, name).is_none()
+                    && self.lazy[idx].contains_key(name)
+                {
+                    let _ = self.resolve_lazy(idx, name, true);
+                }
+                self.offset_in_scope(idx, name).ok_or_else(|| {
+                    format!("unknown identifier '{}.{name}' in _offsetof", scope.keyword())
+                })?
+            }
+            Node::Member { base, field } => match self.eval_node(base)? {
+                Value::Struct(s) => {
+                    if let Some(n) = s.offsets.get(field).copied() {
+                        n
+                    } else if let Some(sid) = s.scope_id {
+                        if self.offset_in_scope(sid, field).is_none()
+                            && self.lazy[sid].contains_key(field)
+                        {
+                            let _ = self.resolve_lazy(sid, field, true);
+                        }
+                        self.offset_in_scope(sid, field)
+                            .ok_or_else(|| format!("unknown member '{field}' in _offsetof"))?
+                    } else {
+                        return Err(format!("unknown member '{field}' in _offsetof"));
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "cannot access member '{field}' of {}",
+                        short_kind(&other)
+                    ))
+                }
+            },
+            _ => match self.eval_node(node)? {
+                Value::Struct(s) => s.offset.ok_or_else(|| {
+                    "cannot take _offsetof of a struct with unknown offset".to_string()
+                })?,
+                _ => return Err("cannot take _offsetof of this value".to_string()),
+            },
+        };
+        Ok(Value::Int(offset as i128))
+    }
+
     /// Define a name in arena scope `scope` only. A concrete binding
     /// supersedes (and drops) any lazy registration for the name.
     pub(crate) fn set_in_scope(&mut self, scope: usize, name: &str, value: Value) {
@@ -1196,7 +1306,9 @@ impl Env {
                 }
                 call_method(base, method, &values)
             }
+            Node::FuncCall { name, args } => self.eval_func_call(name, args),
             Node::Sizeof(inner) => self.sizeof_node(inner),
+            Node::Offsetof(inner) => self.offsetof_node(inner),
             Node::Member { base, field } if field == "_sizeof" => self.sizeof_node(base),
             Node::Member { base, field } => match self.eval_node(base)? {
                 Value::Struct(s) => {
@@ -1255,6 +1367,96 @@ impl Env {
                     self.eval_node(no)
                 }
             }
+        }
+    }
+}
+
+impl Env {
+    fn eval_func_call(&mut self, name: &str, args: &[Node]) -> Result<Value, String> {
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            values.push(self.eval_node(arg)?);
+        }
+        let arity = |want: &str| -> String {
+            format!("function '{name}' called with {} argument(s) (expected {want})", values.len())
+        };
+        match name {
+            "_pow" => {
+                if values.len() != 2 { return Err(arity("2")); }
+                match (&values[0], &values[1]) {
+                    (Value::Int(b), Value::Int(e)) => {
+                        let exp = u32::try_from(*e).map_err(|_| "exponent of _pow is negative or too large".to_string())?;
+                        b.checked_pow(exp).map(Value::Int)
+                            .ok_or_else(|| "integer overflow in _pow".to_string())
+                    }
+                    _ => {
+                        let b = as_number(&values[0]).ok_or_else(|| "_pow requires numbers".to_string())?;
+                        let e = as_number(&values[1]).ok_or_else(|| "_pow requires numbers".to_string())?;
+                        Ok(Value::Float(b.powf(e)))
+                    }
+                }
+            }
+            "_min" | "_max" => {
+                if values.len() != 2 { return Err(arity("2")); }
+                let is_min = name == "_min";
+                match (&values[0], &values[1]) {
+                    (Value::Int(a), Value::Int(b)) => Ok(Value::Int(if is_min { (*a).min(*b) } else { (*a).max(*b) })),
+                    _ => {
+                        let a = as_number(&values[0]).ok_or_else(|| format!("{name} requires numbers"))?;
+                        let b = as_number(&values[1]).ok_or_else(|| format!("{name} requires numbers"))?;
+                        Ok(Value::Float(if is_min { a.min(b) } else { a.max(b) }))
+                    }
+                }
+            }
+            "_abs" => {
+                if values.len() != 1 { return Err(arity("1")); }
+                match values.into_iter().next().unwrap() {
+                    Value::Int(v) => v.checked_abs().map(Value::Int)
+                        .ok_or_else(|| "integer overflow in _abs".to_string()),
+                    Value::Float(v) => Ok(Value::Float(v.abs())),
+                    other => Err(format!("_abs requires a number, got {}", short_kind(&other))),
+                }
+            }
+            "_read_unsigned" | "_read_signed" | "_read_string" => {
+                if values.len() < 2 || values.len() > 3 { return Err(arity("2 or 3")); }
+                let pos = as_int(values[0].clone(), name)?;
+                let n = as_int(values[1].clone(), name)?;
+                if pos < 0 || n < 0 || n > 8 {
+                    return Err(format!("{name} offset/size out of range (offset {pos}, size {n})"));
+                }
+                let at = self.io_base().saturating_add(pos as u64);
+                let end = at.saturating_add(n as u64);
+                if end > self.data.len() as u64 {
+                    return Err(format!("{name} out of bounds at offset {pos} (size {n}, data {} byte(s))", self.data.len()));
+                }
+                let raw = &self.data[at as usize..end as usize];
+                match name {
+                    "_read_string" => Ok(Value::Str(String::from_utf8_lossy(raw).into_owned())),
+                    "_read_signed" => {
+                        let endian = if values.len() == 3 { as_int(values[2].clone(), name)? } else { 1 };
+                        let mut v: i128 = 0;
+                        if endian == 0 { // big
+                            for &b in raw { v = (v << 8) | i128::from(b); }
+                        } else { // little / native
+                            for &b in raw.iter().rev() { v = (v << 8) | i128::from(b); }
+                        }
+                        let bits = (n as u32) * 8;
+                        if bits > 0 && bits < 128 && (v >> (bits - 1)) & 1 == 1 { v -= 1i128 << bits; }
+                        Ok(Value::Int(v))
+                    }
+                    _ => {
+                        let endian = if values.len() == 3 { as_int(values[2].clone(), name)? } else { 1 };
+                        let mut v: i128 = 0;
+                        if endian == 0 {
+                            for &b in raw { v = (v << 8) | i128::from(b); }
+                        } else {
+                            for &b in raw.iter().rev() { v = (v << 8) | i128::from(b); }
+                        }
+                        Ok(Value::Int(v))
+                    }
+                }
+            }
+            other => Err(format!("unknown function '{other}'")),
         }
     }
 }
@@ -1592,6 +1794,50 @@ mod tests {
             .contains("unknown identifier 'nope' in _sizeof"));
         // Kaitai zero-arg methods may omit parens (enumref.to_i).
         assert_eq!(val("12.to_i"), Value::Int(12));
+    }
+
+    #[test]
+    fn read_helpers_and_offsetof() {
+        let mut env = Env::new(4);
+        env.set_data(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        env.set("n", Value::Int(7));
+        env.set_offset("n", 2);
+        assert_eq!(
+            parse_expr("_read_unsigned(0, 1)").unwrap().eval(&mut env).unwrap(),
+            Value::Int(0xAA)
+        );
+        assert_eq!(
+            parse_expr("_read_unsigned(1, 2)").unwrap().eval(&mut env).unwrap(),
+            Value::Int(0xCCBB)
+        );
+        assert_eq!(
+            parse_expr("_read_unsigned(1, 2, 0)").unwrap().eval(&mut env).unwrap(),
+            Value::Int(0xBBCC)
+        );
+        assert_eq!(
+            parse_expr("_read_signed(3, 1)").unwrap().eval(&mut env).unwrap(),
+            Value::Int(-35)
+        );
+        assert_eq!(
+            parse_expr("_read_string(1, 2)").unwrap().eval(&mut env).unwrap(),
+            Value::Str("\u{fffd}\u{fffd}".to_string())
+        );
+        assert!(parse_expr("_read_unsigned(3, 2)")
+            .unwrap()
+            .eval(&mut env)
+            .unwrap_err()
+            .contains("out of bounds"));
+        assert_eq!(
+            parse_expr("_pow(2, 10) + _min(3, 9) + _max(3, 9) + _abs(0 - 5)")
+                .unwrap()
+                .eval(&mut env)
+                .unwrap(),
+            Value::Int(1024 + 3 + 9 + 5)
+        );
+        assert_eq!(
+            parse_expr("_offsetof(n)").unwrap().eval(&mut env).unwrap(),
+            Value::Int(2)
+        );
     }
 
     #[test]

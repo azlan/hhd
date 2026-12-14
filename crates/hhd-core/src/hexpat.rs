@@ -33,12 +33,30 @@
 //!   significant bits, left_to_right into the most significant bits.
 //! - '#include "other.hexpat"' resolved relative to the including
 //!   file (via parse_hexpat_from_file); include cycles are an error
-//!   and nesting is capped. Angle-bracket system includes are deferred.
-//! - Tiny std subset in expressions: 'std::mem::size_of(x)' (same as
-//!   'sizeof(x)'; a built-in type name gives its byte size),
-//!   'std::mem::size()' (data size), 'std::endian::little'/'big'
-//!   (= 1/0) and 'std::mem::Endian::Little'/'Big'/'Native' (= 1/0/2,
-//!   the std enum order). All other 'std::...' names are deferred.
+//!   and nesting is capped. Angle-bracket system includes under the
+//!   built-in '<std/...>' / '<type/...>' modules are provided by the
+//!   subset below (other system paths resolve relative to the file
+//!   when present, else error). 'import std.mem;' / 'import type.x;'
+//!   statements are likewise accepted.
+//! - Preprocessor macros: object-like and function-like '#define'
+//!   (applied to uses after the definition) and '#undef'. Expansion
+//!   is token-level (arguments are parenthesized on substitution).
+//! - '[[...]]' attributes are consumed and ignored, except
+//!   '[[... no_unique_address ...]]', which marks the field as an
+//!   overlay: it decodes at the current offset but the scope cursor
+//!   is restored afterwards (visualizer fields over the whole file).
+//! - Std subset in expressions: 'std::mem::size_of(x)' (same as
+//!   'sizeof(x)'; a built-in or fixed-size user type name gives its
+//!   byte size, a variable gives its decoded size),
+//!   'std::mem::size()' (data size), 'std::mem::eof()',
+//!   'std::mem::read_unsigned(offset, size[, endian])' /
+//!   'read_signed' / 'read_string' (peek at stream-relative offsets;
+//!   endian 0 = big, 1/little/native = little), 'std::math::pow' /
+//!   'min' / 'max' / 'abs', 'std::string::to_string(x)',
+//!   'std::endian::little'/'big' (= 1/0) and
+//!   'std::mem::Endian::Little'/'Big'/'Native' (= 1/0/2, the std
+//!   enum order), 'builtin::std::...' (prefix dropped) and
+//!   'addressof(field)'. All other 'std::...' names are deferred.
 //! - The top level is an implicit struct body: declarations decode
 //!   sequentially from offset 0, so both plain top-level fields and a
 //!   single placed-type declaration such as `Header header;` work.
@@ -76,6 +94,38 @@
 //!   storage only. A bad target (past the end, negative) errors the
 //!   child, not the pointer. Pointer-to-pointer and expression
 //!   dereference (`*p`, `p->field`) are deferred.
+//! - Namespaces: `namespace a::b { ... }` registers types, enums and
+//!   functions under the qualified name; unqualified references inside
+//!   (or anywhere) resolve through a suffix fallback, and
+//!   `ns::Type` / `ns::Enum::Member` / `ns::fn(...)` work in type
+//!   and expression position. `using namespace ns;` is accepted.
+//! - Scoped/generic built-in types: `type::time32_t`/`time64_t`,//!   `std::time::EpochTime`/`FileTime`, `type::byte` (fixed-size
+//!   integer spellings), `type::GUID` (16 raw bytes),
+//!   `type::Magic<"GIF">` / `type::Magic<u8[N]>` (raw bytes of the
+//!   given size) and `type::Size<T>` (decodes as T). Other generics
+//!   are deferred.
+//! - Functions: `fn name(params) { ... }` definitions are inlined at
+//!   call sites. Bodies must be straight-line: `Type local = expr;`
+//!   locals plus one final `return expr;` (side-effect statements are
+//!   skipped). Control flow in a body is a clear error naming the
+//!   function, raised only when the function is actually called.
+//! - 'match': `match (expr) { (pat): decls ... (_): decls }` with
+//!   `|` alternatives; arm fields carry `expr == pat` (plus the
+//!   negation of earlier arms). 'if (c) break;' in a statement list
+//!   guards the remaining fields in that list with `not (c)` (the
+//!   enclosing 'while' array does not stop early - approximation).
+//! - Struct inheritance: `struct Child : Parent { ... }` prepends
+//!   the parent's fields (the parent must be defined first).
+//! - Unsized and while arrays: `char name[];` reads a
+//!   NUL-terminated string, `T name[];` repeats to the stream end,
+//!   and `T name[while (cond)]` decodes elements while cond holds
+//!   (evaluated before each element). Enum ranges
+//!   (`A = 0 ... 7`) label every value in the range.
+//! - Call statements (`std::error("...");` and friends) and
+//!   `name = expr;` assignment statements in pattern bodies are
+//!   parsed and ignored: mutable pattern globals/locals are not
+//!   modelled, so fields referencing them fail at evaluation with
+//!   'unknown identifier' instead of failing the whole parse.
 //! - Type aliases: `using Alias = [le|be] Type;` (chains allowed;
 //!   alias targets may be built-ins, enums or structs) and the forward
 //!   declaration `using Name;`. Aliases are file-global wherever the
@@ -83,8 +133,8 @@
 //!   bitfield member type, pointer (pointee or storage) type and in
 //!   `sizeof(...)` for built-in targets.
 //! - `$` in expressions is the current stream-relative offset
-//!   (`_io.pos` here), evaluated at the field/seek point; `$[n]`
-//!   byte reads are deferred.
+//!   (`_io.pos` here), evaluated at the field/seek point; `$[expr]`
+//!   reads the byte at `$ + expr`.
 //! - Conditionals: `if (expr) { ... }` blocks, single-statement forms
 //!   (`if (expr) u8 x;`), `else if` chains and `else`, at the top level
 //!   and inside structs. Branch fields get the branch condition (with
@@ -94,7 +144,8 @@
 //!   subset ([`crate::expr`]): `&&` -> `and`, `||` -> `or`, prefix `!`
 //!   -> `not`, `true`/`false` -> `1`/`0`, `Enum::Member` -> its numeric
 //!   value, `parent.field` -> `_parent.field`, `sizeof(x)` ->
-//!   `_sizeof(x)`, and prefix `~x` -> `(-(x) - 1)`. Member access,
+//!   `_sizeof(x)`, `addressof(x)` -> `_offsetof(x)`, and prefix
+//!   `~x` -> `(-(x) - 1)`. Member access,
 //!   indexing, arithmetic, comparison, bitwise/shift operators,
 //!   parentheses and the ternary operator are supported.
 //!
@@ -104,20 +155,22 @@
 //! their written dimensions (`u8[4]`, `Point[count]`).
 //!
 //! Deliberately deferred (each produces a clear parse error naming the
-//! construct and its line): 'match' statements, other preprocessor
-//! directives besides '#pragma endian' / '#pragma bitfield_order' /
-//! '#include "..."', angle-bracket system includes, the rest of the
-//! standard library ('std::...' names and functions beyond the tiny
-//! subset above), user functions ('fn'/'auto'), loops and other
-//! statements, namespaces and scoped type names, templates/generics
-//! ('Type<...>'), attributes ('[[...]]', including
-//! '[[left_to_right]]'), field initializers/assignments, unsized
-//! arrays ('Type x[];'), enum ranges ('A = 0x00 ... 0x7F'), 96/128-bit
-//! integers and 'sizeof(UserType)' (the engine's integer primitives
-//! are at most 8 bytes; 'sizeof(builtin)' and alias-to-built-in are
-//! supported). Bitfield approximations: nested bitfields and regular
-//! interleaved fields start at the next byte boundary, a bitfield's
-//! size rounds up to whole bytes, and bit slices cannot be placed.
+//! construct and its line unless noted): 'while'/'for' loop
+//! statements, 'fn' bodies with control flow, mutable pattern
+//! variables (assignments are parsed and ignored - see above),
+//! field initializers ('Type x = expr;'), the rest of the standard
+//! library beyond the subset above (e.g.
+//! 'std::mem::find_sequence_in_range'), string formatting
+//! ('std::format' in evaluated positions; inside '[[...]]' it is
+//! simply skipped with the attribute), templates/generics beyond
+//! the built-in 'type::Size'/'type::Magic' spellings, struct
+//! parameters, 'parent.parent' chains (translate but fail at
+//! evaluation), pointer dereference in expressions ('*p', 'p->f'),
+//! the comma operator, and 96/128-bit integers (the engine's
+//! integer primitives are at most 8 bytes). Bitfield approximations:
+//! nested bitfields and regular interleaved fields start at the
+//! next byte boundary, a bitfield's size rounds up to whole bytes,
+//! and bit slices cannot be placed.
 
 use crate::expr::{parse_expr, Env, Value as ExprValue};
 use crate::inspector::Endian;
@@ -150,6 +203,9 @@ enum TokKind {
     PragmaBitfieldOrder(Endian),
     /// '#include': path plus system (angle-bracket) flag.
     Include(String, bool),
+    /// '#define NAME body' (params None) or '#define NAME(a, b) body'.
+    MacroDef(String, Option<Vec<String>>, String),
+    MacroUndef(String),
     Eof,
 }
 
@@ -181,6 +237,8 @@ impl Token {
                     format!("#include \"{path}\"")
                 }
             }
+            TokKind::MacroDef(name, _, _) => format!("#define {name}"),
+            TokKind::MacroUndef(name) => format!("#undef {name}"),
             TokKind::Eof => "end of input".to_string(),
         }
     }
@@ -468,9 +526,35 @@ fn handle_directive(text: &str, line: usize, out: &mut Vec<Token>) -> Result<(),
             });
             Ok(())
         }
+        Some(keyword @ ("define" | "undef")) => {
+            let rest = body[keyword.len()..].trim_start();
+            if keyword == "undef" {
+                let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if name.is_empty() || !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+                    return Err(err(line, "malformed #undef (expected #undef NAME)"));
+                }
+                out.push(Token { kind: TokKind::MacroUndef(name), line });
+                return Ok(());
+            }
+            let name_len = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
+            let name = &rest[..name_len];
+            if name.is_empty() || !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+                return Err(err(line, format!("malformed #define (expected #define NAME [body], found '{rest}')")));
+            }
+            let after = &rest[name_len..];
+            let (params, replacement) = if let Some(paren) = after.strip_prefix('(') {
+                let close = paren.find(')').ok_or_else(|| err(line, "unterminated parameter list in #define"))?;
+                let params: Vec<String> = paren[..close].split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+                (Some(params), paren[close + 1..].trim().to_string())
+            } else {
+                (None, after.trim().to_string())
+            };
+            out.push(Token { kind: TokKind::MacroDef(name.to_string(), params, replacement), line });
+            Ok(())
+        }
         Some(other) => Err(err(
             line,
-            format!("unsupported preprocessor directive '#{other}' (only '#pragma endian', '#pragma bitfield_order' and '#include' are supported)"),
+            format!("unsupported preprocessor directive '#{other}' (only '#pragma endian', '#pragma bitfield_order', '#include', '#define' and '#undef' are supported)"),
         )),
         None => Err(err(line, "unsupported preprocessor directive '#'")),
     }
@@ -649,11 +733,112 @@ fn lex(src: &str) -> Result<Vec<Token>, TemplateError> {
         }
         return Err(err(line, format!("unexpected character '{c}'")));
     }
+    let mut out = expand_macros(out)?;
     out.push(Token {
         kind: TokKind::Eof,
         line,
     });
     Ok(out)
+}
+
+/// Expand object-like and function-like `#define` macros sequentially:
+/// a macro only applies to uses after its definition (and until `#undef`).
+fn expand_macros(out: Vec<Token>) -> Result<Vec<Token>, TemplateError> {
+    let mut macros: HashMap<String, (Option<Vec<String>>, Vec<Token>)> = HashMap::new();
+    let mut toks = out;
+    let mut result: Vec<Token> = Vec::new();
+    let mut i = 0usize;
+    let mut expansions = 0usize;
+    while i < toks.len() {
+        let tok = toks[i].clone();
+        match &tok.kind {
+            TokKind::MacroDef(name, params, replacement) => {
+                let mut rt = lex(replacement).map_err(|e| {
+                    err(tok.line, format!("in replacement of '#define {name}': {}", e.message))
+                })?;
+                if matches!(rt.last().map(|t| &t.kind), Some(TokKind::Eof)) {
+                    rt.pop();
+                }
+                macros.insert(name.clone(), (params.clone(), rt));
+            }
+            TokKind::MacroUndef(name) => {
+                macros.remove(name);
+            }
+            TokKind::Ident(name) if macros.contains_key(name) => {
+                let (params, repl) = macros.get(name).unwrap().clone();
+                expansions += 1;
+                if expansions > 10000 {
+                    return Err(err(tok.line, format!("macro expansion limit exceeded at '{name}' (recursive macro?)")));
+                }
+                let with_line = |ts: &[Token]| -> Vec<Token> {
+                    ts.iter().map(|t| Token { kind: t.kind.clone(), line: tok.line }).collect()
+                };
+                match params {
+                    None => {
+                        let sub = with_line(&repl);
+                        toks.splice(i..i + 1, sub);
+                        continue;
+                    }
+                    Some(param_names) => {
+                        if toks.get(i + 1).is_some_and(|t| t.is_sym("(")) {
+                            let mut depth = 0i32;
+                            let mut close = None;
+                            for j in (i + 1)..toks.len() {
+                                if toks[j].is_sym("(") { depth += 1; }
+                                else if toks[j].is_sym(")") {
+                                    depth -= 1;
+                                    if depth == 0 { close = Some(j); break; }
+                                }
+                            }
+                            let close = close.ok_or_else(|| err(tok.line, format!("unterminated call to macro '{name}'")))?;
+                            let inner = &toks[i + 2..close];
+                            let mut args: Vec<Vec<Token>> = Vec::new();
+                            if !inner.is_empty() || !param_names.is_empty() {
+                                let mut cur: Vec<Token> = Vec::new();
+                                let (mut p, mut b, mut br) = (0i32, 0i32, 0i32);
+                                for t in inner {
+                                    match &t.kind {
+                                        TokKind::Sym(s) if s == "(" => p += 1,
+                                        TokKind::Sym(s) if s == ")" => p = (p - 1).max(0),
+                                        TokKind::Sym(s) if s == "[" => b += 1,
+                                        TokKind::Sym(s) if s == "]" => b = (b - 1).max(0),
+                                        TokKind::Sym(s) if s == "{" => br += 1,
+                                        TokKind::Sym(s) if s == "}" => br = (br - 1).max(0),
+                                        TokKind::Sym(s) if s == "," && p == 0 && b == 0 && br == 0 => {
+                                            args.push(std::mem::take(&mut cur));
+                                            continue;
+                                        }
+                                        _ => {}
+                                    }
+                                    cur.push(t.clone());
+                                }
+                                args.push(cur);
+                            }
+                            if args.len() != param_names.len() {
+                                return Err(err(tok.line, format!("macro '{name}' expects {} argument(s), got {}", param_names.len(), args.len())));
+                            }
+                            let mut sub: Vec<Token> = Vec::new();
+                            for t in &repl {
+                                if let Some(p) = t.ident().and_then(|id| param_names.iter().position(|pn| pn == id)) {
+                                    sub.push(Token { kind: TokKind::Sym("(".to_string()), line: tok.line });
+                                    sub.extend(with_line(&args[p]));
+                                    sub.push(Token { kind: TokKind::Sym(")".to_string()), line: tok.line });
+                                } else {
+                                    sub.push(Token { kind: t.kind.clone(), line: tok.line });
+                                }
+                            }
+                            toks.splice(i..=close, sub);
+                            continue;
+                        }
+                        result.push(tok);
+                    }
+                }
+            }
+            _ => result.push(tok),
+        }
+        i += 1;
+    }
+    Ok(result)
 }
 
 // -- parser ------------------------------------------------------------------
@@ -689,6 +874,7 @@ const RESERVED_NAMES: &[&str] = &[
     "or",
     "not",
     "padding",
+    "import",
     "sizeof",
     "u8",
     "u16",
@@ -756,6 +942,9 @@ enum TyInfo {
     Char(u64),
     /// A struct or enum name; enums are converted in the fix-up pass.
     User(String),
+    /// Fixed-count raw bytes (`type::guid`, `type::Magic<...>`): base byte
+    /// count plus its translated expression source when not a literal.
+    RawBytes(Count, Option<String>),
 }
 
 fn classify_type(name: &str, line: usize) -> Result<TyInfo, TemplateError> {
@@ -765,7 +954,29 @@ fn classify_type(name: &str, line: usize) -> Result<TyInfo, TemplateError> {
         "char16" => return Ok(TyInfo::Char(2)),
         "float" | "f32" => return Ok(TyInfo::Prim(Prim::Float(4))),
         "double" | "f64" => return Ok(TyInfo::Prim(Prim::Float(8))),
+        // Built-in scoped types from the imported std/type modules.
+        "type::time32_t" | "std::time::time32_t" => return Ok(TyInfo::Prim(Prim::UInt(4))),
+        "type::time64_t" | "std::time::time64_t" => return Ok(TyInfo::Prim(Prim::UInt(8))),
+        "type::time_t" | "type::EpochTime" | "std::time::EpochTime" => {
+            return Ok(TyInfo::Prim(Prim::UInt(8)))
+        }
+        "std::time::FileTime" | "type::FileTime" => return Ok(TyInfo::Prim(Prim::UInt(8))),
+        "type::byte" => return Ok(TyInfo::Prim(Prim::UInt(1))),
+        "type::guid" | "type::Guid" | "type::GUID" => {
+            return Ok(TyInfo::RawBytes(Count::Literal(16), None))
+        }
+        "std::core::BitfieldOrder" => return Ok(TyInfo::Prim(Prim::UInt(1))),
         _ => {}
+    }
+    // 'type::Size<T>' written as an alias target string: classify as T.
+    if let Some(inner) = name
+        .strip_prefix("type::Size<")
+        .or_else(|| name.strip_prefix("std::type::Size<"))
+        .and_then(|rest| rest.strip_suffix('>'))
+    {
+        if !inner.is_empty() {
+            return classify_type(inner, line);
+        }
     }
     let (signed, rest) = if let Some(rest) = name.strip_prefix('u') {
         (false, rest)
@@ -830,6 +1041,8 @@ fn builtin_type_size(name: &str) -> Option<i128> {
 enum BlockEnd {
     Eof,
     Brace,
+    /// Inside a `match` arm: ends at the next arm's '(' or the closing '}'.
+    MatchArm,
 }
 
 #[derive(Debug, Clone)]
@@ -838,6 +1051,18 @@ struct Dim {
     /// Translated expression source (for type names and char sizing).
     src: String,
     line: usize,
+    /// `Type name[];`: no size written.
+    unsized_dim: bool,
+    /// `Type name[while (cond)]`: translated condition source.
+    while_src: Option<String>,
+}
+
+/// A parsed `fn name(params) { body }` definition: the body is kept as
+/// tokens and inlined at call sites by the expression translator.
+#[derive(Debug, Clone)]
+struct FnDef {
+    params: Vec<String>,
+    body: Vec<Token>,
 }
 
 struct Parser {
@@ -877,6 +1102,19 @@ struct Parser {
     pending_enum_bits: Vec<(String, String, String, usize)>,
     /// Bitfield definition currently being parsed, for pending_enum_bits.
     bitfield_enum_context: Option<String>,
+    /// User `fn` definitions by plain and namespace-qualified name.
+    fns: HashMap<String, FnDef>,
+    /// Active parameter/local substitution while translating a `fn` body.
+    fn_subst: std::cell::RefCell<Option<HashMap<String, String>>>,
+    /// Nested `fn` inlining depth (recursion guard).
+    fn_depth: std::cell::Cell<usize>,
+    /// Enclosing `namespace a::b { ... }` segments, outermost first.
+    ns_stack: Vec<String>,
+    /// Set while consuming an attribute that contains `no_unique_address`.
+    attr_no_unique: bool,
+    /// Per-statement-list `if (c) break;` guards: fields after the break
+    /// in the same list carry `not (c)` as an extra condition.
+    break_guards: Vec<Vec<String>>,
 }
 
 impl Parser {
@@ -901,6 +1139,12 @@ impl Parser {
             include_frames: Vec::new(),
             pending_enum_bits: Vec::new(),
             bitfield_enum_context: None,
+            fns: HashMap::new(),
+            fn_subst: std::cell::RefCell::new(None),
+            fn_depth: std::cell::Cell::new(0),
+            ns_stack: Vec::new(),
+            attr_no_unique: false,
+            break_guards: Vec::new(),
         }
     }
 
@@ -944,13 +1188,49 @@ impl Parser {
                             });
                             j += 1;
                         }
-                        if let (Some(target), true) = (
-                            name_at(j),
-                            self.toks.get(j + 1).is_some_and(|t| t.is_sym(";")),
-                        ) {
-                            self.register_alias(name, Some(target), endian, line)?;
-                            i = j + 2;
-                            continue;
+                        // Target may be qualified ('std::time::EpochTime')
+                        // and/or generic, and may carry attributes.
+                        if let Some(first) = name_at(j) {
+                            let mut target = first;
+                            let mut k = j + 1;
+                            while self.toks.get(k).is_some_and(|t| t.is_sym("::"))
+                                && name_at(k + 1).is_some()
+                            {
+                                target.push_str("::");
+                                target.push_str(&name_at(k + 1).unwrap());
+                                k += 2;
+                            }
+                            if self.toks.get(k).is_some_and(|t| t.is_sym("<")) {
+                                let mut depth = 0i32;
+                                let mut m = k;
+                                target.push('<');
+                                while m < self.toks.len() {
+                                    let t = &self.toks[m];
+                                    if t.is_sym("<") {
+                                        depth += 1;
+                                        if m > k { target.push_str(&t.text()); }
+                                    } else if t.is_sym(">") {
+                                        depth -= 1;
+                                        if depth == 0 { break; }
+                                        target.push_str(&t.text());
+                                    } else if t.is_sym(">>") {
+                                        depth -= 2;
+                                        if depth <= 0 { break; }
+                                        target.push_str(&t.text());
+                                    } else {
+                                        if m > k { target.push(' '); }
+                                        target.push_str(&t.text());
+                                    }
+                                    m += 1;
+                                }
+                                target.push('>');
+                                k = m + 1;
+                            }
+                            if self.toks.get(k).is_some_and(|t| t.is_sym(";") || t.is_sym("[")) {
+                                self.register_alias(name, Some(target), endian, line)?;
+                                i = k + 1;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -1063,6 +1343,33 @@ impl Parser {
         Ok(())
     }
 
+    /// `name` qualified by the enclosing namespaces, if any.
+    fn qualified_name(&self, name: &str) -> String {
+        if self.ns_stack.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}::{name}", self.ns_stack.join("::"))
+        }
+    }
+
+    /// Registered type key for `name`: exact, or the unique
+    /// namespace-qualified key ending in `::name`.
+    fn find_type_key(&self, name: &str) -> Option<String> {
+        if self.types.contains_key(name) {
+            return Some(name.to_string());
+        }
+        let suffix = format!("::{name}");
+        self.types.keys().find(|k| k.ends_with(&suffix)).cloned()
+    }
+
+    fn find_enum_key(&self, name: &str) -> Option<String> {
+        if self.enums.contains_key(name) {
+            return Some(name.to_string());
+        }
+        let suffix = format!("::{name}");
+        self.enums.keys().find(|k| k.ends_with(&suffix)).cloned()
+    }
+
     fn peek(&self) -> &Token {
         &self.toks[self.pos.min(self.toks.len() - 1)]
     }
@@ -1162,6 +1469,37 @@ impl Parser {
         }
     }
 
+    /// Consume one `[[...]]` attribute (balanced brackets) if present.
+    /// Attributes carry presentation/metadata only in this engine.
+    fn skip_attributes(&mut self) -> Result<bool, TemplateError> {
+        if !(self.at_sym("[") && self.peek_at(1).is_sym("[")) {
+            return Ok(false);
+        }
+        let line = self.bump().line;
+        self.bump(); // second '['
+        let mut depth = 2i32;
+        while depth > 0 {
+            let tok = self.bump();
+            if matches!(tok.kind, TokKind::Eof) {
+                return Err(err(line, "unterminated attribute '[[...]]'"));
+            }
+            if tok.is_sym("[") {
+                depth += 1;
+            } else if tok.is_sym("]") {
+                depth -= 1;
+            }
+            if tok.ident() == Some("no_unique_address") {
+                self.attr_no_unique = true;
+            }
+        }
+        Ok(true)
+    }
+
+    fn skip_all_attributes(&mut self) -> Result<(), TemplateError> {
+        while self.skip_attributes()? {}
+        Ok(())
+    }
+
     fn pop_finished_include_frames(&mut self) {
         while let Some((path, end, _)) = self.include_frames.last() {
             if self.pos < *end {
@@ -1201,10 +1539,21 @@ impl Parser {
             let line = self.peek().line;
             self.bump();
             if system {
-                return Err(err(
-                    line,
-                    format!("#include <{path}> system includes are not supported in this hexpat subset yet (deferred); use a quoted relative #include resolved by parse_hexpat_from_file"),
-                ));
+                // Built-in ImHex modules are provided by the front-end
+                // subset itself; other system includes are resolved
+                // relative to the including file when present.
+                if path.starts_with("std/") || path.starts_with("type/") {
+                    continue;
+                }
+                let exists = self
+                    .include_base_dir()
+                    .is_some_and(|b| b.join(&path).exists());
+                if !exists {
+                    return Err(err(
+                        line,
+                        format!("#include <{path}> system includes are not supported in this hexpat subset yet (deferred, except the built-in <std/...> and <type/...> modules); use a quoted relative #include resolved by parse_hexpat_from_file"),
+                    ));
+                }
             }
             let Some(base) = self.include_base_dir() else {
                 return Err(err(
@@ -1333,6 +1682,89 @@ impl Parser {
         Ok(Some(self.parse_expr_src(&src, line, "condition")?))
     }
 
+    /// Static byte size of a type name (built-in, enum, alias or struct
+    /// with only fixed-size fields), for `sizeof(TypeName)`.
+    fn static_type_size(&self, name: &str) -> Option<i128> {
+        let mut visited: Vec<String> = Vec::new();
+        self.static_size_inner(name, &mut visited)
+    }
+
+    fn static_size_inner(&self, name: &str, visited: &mut Vec<String>) -> Option<i128> {
+        let ultimate = self.alias_ultimate(name).unwrap_or_else(|| name.to_string());
+        if let Some(size) = builtin_type_size(&ultimate) {
+            return Some(size);
+        }
+        let enum_prim = |prim: &Prim| match prim {
+            Prim::UInt(n) | Prim::Int(n) | Prim::Float(n) => *n as i128,
+            Prim::Bool => 1,
+        };
+        if let Some(def) = self.enums.get(&ultimate) {
+            return Some(enum_prim(&def.prim));
+        }
+        if ultimate.contains("::") {
+            if let Some(def) = self.enums.get(&ultimate) {
+                return Some(enum_prim(&def.prim));
+            }
+        }
+        let suffix = format!("::{ultimate}");
+        if let Some((_, def)) = self.enums.iter().find(|(k, _)| k.ends_with(&suffix)) {
+            return Some(enum_prim(&def.prim));
+        }
+        let def = self.types.get(&ultimate)
+            .or_else(|| self.types.iter().find(|(k, _)| k.ends_with(&suffix)).map(|(_, v)| v))?;
+        if visited.contains(&ultimate) {
+            return None;
+        }
+        visited.push(ultimate.clone());
+        let field_size = |parser: &Self, f: &FieldSpec, visited: &mut Vec<String>| -> Option<i128> {
+            let elem: i128 = match &f.kind {
+                Kind::Prim(p, _) => match p {
+                    Prim::UInt(n) | Prim::Int(n) | Prim::Float(n) => *n as i128,
+                    Prim::Bool => 1,
+                },
+                Kind::Bytes { count: Some(Count::Literal(n)), .. } => *n as i128,
+                Kind::Str { size: Some(Count::Literal(n)), .. } => *n as i128,
+                Kind::User(u) => parser.static_size_inner(u, visited)?,
+                Kind::Bits(bits, _, _) => return Some(((*bits as i128) + 7) / 8),
+                _ => return None,
+            };
+            if f.condition.is_some() || f.repeat_eos || f.repeat_while.is_some() || f.repeat_until.is_some() || f.repeat_count.is_some() {
+                return None;
+            }
+            let cnt: i128 = match &f.count {
+                None => 1,
+                Some(Count::Literal(n)) => *n as i128,
+                Some(_) => return None,
+            };
+            Some(elem * cnt)
+        };
+        if def.is_union {
+            let mut best: Option<i128> = None;
+            for f in &def.fields {
+                let s = field_size(self, f, visited)?;
+                best = Some(best.map_or(s, |b: i128| b.max(s)));
+            }
+            return best;
+        }
+        let mut total: i128 = 0;
+        let mut bit_run: i128 = 0;
+        for f in &def.fields {
+            if let Kind::Bits(bits, _, _) = &f.kind {
+                bit_run += *bits as i128;
+                continue;
+            }
+            if bit_run > 0 {
+                total += (bit_run + 7) / 8;
+                bit_run = 0;
+            }
+            total += field_size(self, f, visited)?;
+        }
+        if bit_run > 0 {
+            total += (bit_run + 7) / 8;
+        }
+        Some(total)
+    }
+
     /// Translate collected tokens into shared-expression source.
     /// `local_enum` is the (name, value->label map) of an enum currently
     /// being defined, for resolving `Name::Member` and bare members.
@@ -1358,7 +1790,11 @@ impl Parser {
             let ultimate = parser
                 .alias_ultimate(enum_name)
                 .unwrap_or_else(|| enum_name.to_string());
-            let def = parser.enums.get(&ultimate)?;
+            let def = parser.enums.get(&ultimate).or_else(|| {
+                parser
+                    .find_enum_key(&ultimate)
+                    .and_then(|k| parser.enums.get(&k))
+            })?;
             def.labels
                 .iter()
                 .find(|(_, label)| label.as_str() == member)
@@ -1405,6 +1841,80 @@ impl Parser {
                     // std::endian::little|big, std::mem::Endian::*.
                     let sym_at = |idx: usize, s: &str| toks.get(idx).is_some_and(|t| t.is_sym(s));
                     let ident_at = |idx: usize| toks.get(idx).and_then(|t| t.ident());
+                    // `fn` parameter/local substitution while inlining.
+                    if let Some(map) = self.fn_subst.borrow().as_ref() {
+                        if let Some(value) = map.get(name.as_str()).cloned() {
+                            out.push_str(&value);
+                            out.push(' ');
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    if name == "addressof" && sym_at(i + 1, "(") {
+                        out.push_str("_offsetof ");
+                        i += 1;
+                        continue;
+                    }
+                    // `builtin::std::...` is the same std subset.
+                    if name == "builtin" && sym_at(i + 1, "::") && ident_at(i + 2) == Some("std") {
+                        let rest = self.tokens_to_src(&toks[i + 2..], local_enum)?;
+                        out.push_str(&rest);
+                        out.push(' ');
+                        i = toks.len();
+                        continue;
+                    }
+                    // User `fn` call (plain or namespace-qualified): inline.
+                    {
+                        let mut segs: Vec<String> = vec![name.clone()];
+                        let mut j = i;
+                        while toks.get(j + 1).is_some_and(|t| t.is_sym("::"))
+                            && toks.get(j + 2).and_then(|t| t.ident()).is_some()
+                        {
+                            segs.push(toks[j + 2].ident().unwrap().to_string());
+                            j += 2;
+                        }
+                        if toks.get(j + 1).is_some_and(|t| t.is_sym("(")) {
+                            let qualified = segs.join("::");
+                            if let Some(def) = self.fns.get(&qualified).cloned() {
+                                let open = j + 1;
+                                let close = find_close_paren(toks, open).ok_or_else(|| {
+                                    err(tok.line, format!("unterminated call to function '{qualified}'"))
+                                })?;
+                                let inner = &toks[open + 1..close];
+                                let mut arg_sets: Vec<Vec<Token>> = Vec::new();
+                                if !inner.is_empty() {
+                                    let mut cur: Vec<Token> = Vec::new();
+                                    let (mut p, mut b, mut br) = (0i32, 0i32, 0i32);
+                                    for t in inner {
+                                        match &t.kind {
+                                            TokKind::Sym(s) if s == "(" => p += 1,
+                                            TokKind::Sym(s) if s == ")" => p = (p - 1).max(0),
+                                            TokKind::Sym(s) if s == "[" => b += 1,
+                                            TokKind::Sym(s) if s == "]" => b = (b - 1).max(0),
+                                            TokKind::Sym(s) if s == "{" => br += 1,
+                                            TokKind::Sym(s) if s == "}" => br = (br - 1).max(0),
+                                            TokKind::Sym(s) if s == "," && p == 0 && b == 0 && br == 0 => {
+                                                arg_sets.push(std::mem::take(&mut cur));
+                                                continue;
+                                            }
+                                            _ => {}
+                                        }
+                                        cur.push(t.clone());
+                                    }
+                                    arg_sets.push(cur);
+                                }
+                                let mut arg_srcs: Vec<String> = Vec::with_capacity(arg_sets.len());
+                                for a in &arg_sets {
+                                    arg_srcs.push(self.tokens_to_src(a, local_enum)?);
+                                }
+                                let expanded = self.expand_fn_call(&qualified, &def, &arg_srcs, tok.line)?;
+                                out.push_str(&expanded);
+                                out.push(' ');
+                                i = close + 1;
+                                continue;
+                            }
+                        }
+                    }
                     if name == "std" && sym_at(i + 1, "::") {
                         // Four segments: std::mem::Endian::Big|Little|Native
                         // (std enum order Big=0, Little=1, Native=2).
@@ -1442,17 +1952,24 @@ impl Parser {
                                                 continue;
                                             }
                                             if let Some(arg) = ident_at(i + 6) {
-                                                if self.types.contains_key(arg)
-                                                    || self.enums.contains_key(arg)
-                                                    || self.alias_ultimate(arg).is_some_and(|u| {
-                                                        self.types.contains_key(&u)
-                                                            || self.enums.contains_key(&u)
-                                                    })
-                                                {
-                                                    return Err(err(
-                                                        tok.line,
-                                                        format!("std::mem::size_of({arg}) with a user type name is not supported (deferred); use std::mem::size_of(variable)"),
-                                                    ));
+                                                if sym_at(i + 7, ")") {
+                                                    if let Some(size) = self.static_type_size(arg) {
+                                                        out.push_str(&format!("{size} "));
+                                                        i += 8;
+                                                        continue;
+                                                    }
+                                                    if self.types.contains_key(arg)
+                                                        || self.enums.contains_key(arg)
+                                                        || self.alias_ultimate(arg).is_some_and(|u| {
+                                                            self.types.contains_key(&u)
+                                                                || self.enums.contains_key(&u)
+                                                        })
+                                                    {
+                                                        return Err(err(
+                                                            tok.line,
+                                                            format!("std::mem::size_of({arg}) needs a fixed-size type; '{arg}' has variable-size fields"),
+                                                        ));
+                                                    }
                                                 }
                                             }
                                         }
@@ -1477,6 +1994,57 @@ impl Parser {
                                         i += 5;
                                         continue;
                                     }
+                                    (Some("mem"), "eof")
+                                        if sym_at(i + 5, "(") && sym_at(i + 6, ")") =>
+                                    {
+                                        out.push_str("_io.eof ");
+                                        i += 7;
+                                        continue;
+                                    }
+                                    (Some("mem"), "read_unsigned" | "read_signed" | "read_string")
+                                        if sym_at(i + 5, "(") =>
+                                    {
+                                        let close = find_close_paren(toks, i + 5).ok_or_else(|| {
+                                            err(tok.line, format!("unterminated call to std::mem::{last}"))
+                                        })?;
+                                        let inner = self.tokens_to_src(&toks[i + 6..close], local_enum)?;
+                                        let fname = match last.as_str() {
+                                            "read_signed" => "_read_signed",
+                                            "read_string" => "_read_string",
+                                            _ => "_read_unsigned",
+                                        };
+                                        out.push_str(&format!("{fname}({inner}) "));
+                                        i = close + 1;
+                                        continue;
+                                    }
+                                    (Some("math"), "pow" | "min" | "max" | "abs")
+                                        if sym_at(i + 5, "(") =>
+                                    {
+                                        let close = find_close_paren(toks, i + 5).ok_or_else(|| {
+                                            err(tok.line, format!("unterminated call to std::math::{last}"))
+                                        })?;
+                                        let inner = self.tokens_to_src(&toks[i + 6..close], local_enum)?;
+                                        let fname = match last.as_str() {
+                                            "pow" => "_pow",
+                                            "min" => "_min",
+                                            "max" => "_max",
+                                            _ => "_abs",
+                                        };
+                                        out.push_str(&format!("{fname}({inner}) "));
+                                        i = close + 1;
+                                        continue;
+                                    }
+                                    (Some("string"), "to_string")
+                                        if sym_at(i + 5, "(") =>
+                                    {
+                                        let close = find_close_paren(toks, i + 5).ok_or_else(|| {
+                                            err(tok.line, "unterminated call to std::string::to_string")
+                                        })?;
+                                        let inner = self.tokens_to_src(&toks[i + 6..close], local_enum)?;
+                                        out.push_str(&format!("({inner}).to_s "));
+                                        i = close + 1;
+                                        continue;
+                                    }
                                     _ => {}
                                 }
                             }
@@ -1495,49 +2063,76 @@ impl Parser {
                             }
                         }
                         if let Some(arg) = ident_at(i + 2) {
-                            if sym_at(i + 3, ")")
-                                && (self.types.contains_key(arg)
+                            if sym_at(i + 3, ")") {
+                                if let Some(size) = self.static_type_size(arg) {
+                                    out.push_str(&format!("{size} "));
+                                    i += 4;
+                                    continue;
+                                }
+                                if self.types.contains_key(arg)
                                     || self.enums.contains_key(arg)
                                     || self.alias_ultimate(arg).is_some_and(|u| {
                                         self.types.contains_key(&u) || self.enums.contains_key(&u)
-                                    }))
-                            {
-                                return Err(err(
-                                    tok.line,
-                                    format!("sizeof({arg}) with a user type name is not supported (deferred); use sizeof(variable)"),
-                                ));
-                            }
-                        }
-                    }
-                    // Scoped name: Enum::Member or a deferred namespace.
-                    if i + 2 < toks.len()
-                        && toks[i + 1].is_sym("::")
-                        && toks[i + 2].ident().is_some()
-                    {
-                        let member = toks[i + 2].ident().unwrap().to_string();
-                        match lookup_member(self, name, &member, local_enum) {
-                            Some(value) => {
-                                out.push_str(&value.to_string());
-                                out.push(' ');
-                                i += 3;
-                                continue;
-                            }
-                            None => {
-                                if self.enums.contains_key(name)
-                                    || self.enum_names.contains(name)
-                                    || local_enum.is_some_and(|(n, _)| n == name)
+                                    })
                                 {
                                     return Err(err(
                                         tok.line,
-                                        format!("unknown enum member '{name}::{member}'"),
+                                        format!("sizeof({arg}) needs a fixed-size type; '{arg}' has variable-size fields"),
                                     ));
                                 }
-                                return Err(err(
-                                    tok.line,
-                                    format!(
-                                        "scoped name '{name}::{member}' is not supported (only Enum::Member, std::mem::size_of(...), std::mem::size(), std::endian::little|big and std::mem::Endian::* are supported; other std:: names and namespaces are deferred)"
-                                    ),
-                                ));
+                            }
+                        }
+                    }
+                    // Scoped name: [ns::]Enum::Member (any segment count).
+                    {
+                        let mut segs: Vec<String> = vec![name.clone()];
+                        let mut j = i;
+                        while toks.get(j + 1).is_some_and(|t| t.is_sym("::"))
+                            && toks.get(j + 2).and_then(|t| t.ident()).is_some()
+                        {
+                            segs.push(toks[j + 2].ident().unwrap().to_string());
+                            j += 2;
+                        }
+                        if segs.len() >= 2 {
+                            let mut resolved: Option<i128> = None;
+                            let mut first_unknown: Option<String> = None;
+                            for k in (1..segs.len()).rev() {
+                                let enum_name = segs[..k].join("::");
+                                let member = &segs[k];
+                                if let Some(v) = lookup_member(self, &enum_name, member, local_enum) {
+                                    resolved = Some(v);
+                                    break;
+                                }
+                                if first_unknown.is_none()
+                                    && (self.find_enum_key(&enum_name).is_some()
+                                        || self.enum_names.contains(&enum_name)
+                                        || local_enum.is_some_and(|(n, _)| n == enum_name))
+                                {
+                                    first_unknown = Some(format!("{enum_name}::{member}"));
+                                }
+                            }
+                            match resolved {
+                                Some(v) => {
+                                    out.push_str(&v.to_string());
+                                    out.push(' ');
+                                    i = j + 1;
+                                    continue;
+                                }
+                                None => {
+                                    if let Some(u) = first_unknown {
+                                        return Err(err(
+                                            tok.line,
+                                            format!("unknown enum member '{u}'"),
+                                        ));
+                                    }
+                                    return Err(err(
+                                        tok.line,
+                                        format!(
+                                            "scoped name '{}' is not supported (only Enum::Member, std::mem::size_of(...), std::mem::size(), std::endian::little|big, std::mem::Endian::* and the std::mem/read/math subset are supported)",
+                                            segs.join("::")
+                                        ),
+                                    ));
+                                }
                             }
                         }
                     }
@@ -1583,10 +2178,27 @@ impl Parser {
                     }
                     "$" => {
                         if toks.get(i + 1).is_some_and(|t| t.is_sym("[")) {
-                            return Err(err(
-                                tok.line,
-                                "'$[n]' byte reads through '$' are not supported in this hexpat subset yet (deferred); '$' alone is the current offset",
-                            ));
+                            // `$[expr]` reads one byte at $ + expr.
+                            let mut depth = 0i32;
+                            let mut close = None;
+                            for idx in (i + 1)..toks.len() {
+                                if toks[idx].is_sym("[") {
+                                    depth += 1;
+                                } else if toks[idx].is_sym("]") {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        close = Some(idx);
+                                        break;
+                                    }
+                                }
+                            }
+                            let close = close.ok_or_else(|| {
+                                err(tok.line, "unterminated '$[...]' byte read")
+                            })?;
+                            let inner = self.tokens_to_src(&toks[i + 2..close], local_enum)?;
+                            out.push_str(&format!("_read_unsigned(_io.pos + ({inner}), 1) "));
+                            i = close + 1;
+                            continue;
                         }
                         out.push_str("_io.pos ");
                     }
@@ -1626,6 +2238,9 @@ impl Parser {
                 TokKind::Include(_, _) => {
                     return Err(err(tok.line, "unexpected '#include' inside an expression"))
                 }
+                TokKind::MacroDef(_, _, _) | TokKind::MacroUndef(_) => {
+                    return Err(err(tok.line, "unexpected macro directive inside an expression"))
+                }
                 TokKind::Eof => {}
             }
             i += 1;
@@ -1637,10 +2252,8 @@ impl Parser {
         let mut dims = Vec::new();
         loop {
             if self.at_sym("[") && self.peek_at(1).is_sym("[") {
-                return Err(err(
-                    self.peek().line,
-                    "attributes '[[...]]' are not supported in this hexpat subset yet",
-                ));
+                self.skip_attributes()?;
+                continue;
             }
             if !self.at_sym("[") {
                 break;
@@ -1648,10 +2261,15 @@ impl Parser {
             let bracket_line = self.bump().line;
             let toks = self.collect_until(&["]"])?;
             if toks.is_empty() {
-                return Err(err(
-                    bracket_line,
-                    "empty array size '[]' is not supported (unsized arrays are deferred); give an explicit size",
-                ));
+                self.expect_sym("]", "to close the array size")?;
+                dims.push(Dim {
+                    count: Count::Literal(0),
+                    src: String::new(),
+                    line: bracket_line,
+                    unsized_dim: true,
+                    while_src: None,
+                });
+                continue;
             }
             self.expect_sym("]", "to close the array size")?;
             dims.push(self.make_dim(toks, bracket_line)?);
@@ -1660,6 +2278,37 @@ impl Parser {
     }
 
     fn make_dim(&self, toks: Vec<Token>, line: usize) -> Result<Dim, TemplateError> {
+        // `while (cond)` dimension: repeat the element while cond holds.
+        if toks.first().is_some_and(|t| t.ident() == Some("while"))
+            && toks.get(1).is_some_and(|t| t.is_sym("("))
+        {
+            let mut depth = 0i32;
+            let mut close = None;
+            for (idx, t) in toks.iter().enumerate().skip(1) {
+                if t.is_sym("(") { depth += 1; }
+                else if t.is_sym(")") {
+                    depth -= 1;
+                    if depth == 0 { close = Some(idx); break; }
+                }
+            }
+            if close == Some(toks.len() - 1) {
+                let close = close.unwrap();
+                let cond_toks = &toks[2..close];
+                if cond_toks.is_empty() {
+                    return Err(err(line, "empty 'while' condition in array size"));
+                }
+                let cond_src = self.tokens_to_src(cond_toks, None)?;
+                let raw: Vec<String> = cond_toks.iter().map(|t| t.text()).collect();
+                return Ok(Dim {
+                    count: Count::Literal(0),
+                    src: format!("while({})", raw.join(" ")),
+                    line,
+                    unsized_dim: false,
+                    while_src: Some(cond_src),
+                });
+            }
+            return Err(err(line, "'while(...)' in an array size must be the whole dimension"));
+        }
         if toks.len() == 1 {
             match &toks[0].kind {
                 TokKind::Int(v) => {
@@ -1670,6 +2319,8 @@ impl Parser {
                         count: Count::Literal(*v as u64),
                         src: v.to_string(),
                         line,
+                        unsized_dim: false,
+                        while_src: None,
                     });
                 }
                 TokKind::Float(_) => {
@@ -1687,6 +2338,8 @@ impl Parser {
             count: Count::Expr(expr),
             src,
             line,
+            unsized_dim: false,
+            while_src: None,
         })
     }
 
@@ -1698,6 +2351,12 @@ impl Parser {
     ) -> Result<(Option<Count>, String, Option<String>), TemplateError> {
         if dims.is_empty() {
             return Ok((None, String::new(), None));
+        }
+        if dims.len() == 1 && (dims[0].unsized_dim || dims[0].while_src.is_some()) {
+            return Ok((None, format!("[{}]", dims[0].src), None));
+        }
+        if dims.iter().any(|d| d.unsized_dim || d.while_src.is_some()) {
+            return Err(err(dims[0].line, "an unsized ('[]') or 'while(...)' dimension must be the only dimension"));
         }
         let suffix: String = dims.iter().map(|d| format!("[{}]", d.src)).collect();
         if dims.len() == 1 {
@@ -1735,6 +2394,18 @@ impl Parser {
         cond_stack: &[String],
         end: BlockEnd,
     ) -> Result<(), TemplateError> {
+        self.break_guards.push(Vec::new());
+        let result = self.parse_statements_body(out, cond_stack, end);
+        self.break_guards.pop();
+        result
+    }
+
+    fn parse_statements_body(
+        &mut self,
+        out: &mut Vec<FieldSpec>,
+        cond_stack: &[String],
+        end: BlockEnd,
+    ) -> Result<(), TemplateError> {
         let mut seen: HashSet<String> = HashSet::new();
         loop {
             self.skip_pragmas();
@@ -1747,6 +2418,13 @@ impl Parser {
                     return Err(err(
                         self.peek().line,
                         "expected '}' to close the block, found end of input",
+                    ))
+                }
+                BlockEnd::MatchArm if self.at_sym("(") || self.at_sym("}") => break,
+                BlockEnd::MatchArm if self.at_eof() => {
+                    return Err(err(
+                        self.peek().line,
+                        "expected '}' to close the 'match', found end of input",
                     ))
                 }
                 _ => {}
@@ -1765,7 +2443,20 @@ impl Parser {
         self.skip_pragmas();
         self.expand_includes()?;
         self.skip_pragmas();
+        self.skip_all_attributes()?;
         let tok = self.peek().clone();
+        if tok.ident() == Some("if") {
+            if let Some(guard) = self.try_break_if(cond_stack)? {
+                self.push_break_guard(guard);
+                return Ok(());
+            }
+        }
+        let mut extended_stack: Vec<String> = cond_stack.to_vec();
+        if let Some(top) = self.break_guards.last() {
+            extended_stack.extend(top.iter().cloned());
+        }
+        let owned_stack = extended_stack;
+        let cond_stack: &[String] = &owned_stack;
         match &tok.kind {
             TokKind::Ident(name) => match name.as_str() {
                 "struct" => self.parse_struct_stmt(out, cond_stack, seen)?,
@@ -1779,28 +2470,43 @@ impl Parser {
                 }
                 "union" => self.parse_union_stmt(out, cond_stack, seen)?,
                 "bitfield" => self.parse_bitfield_stmt(out, cond_stack, seen)?,
-                "namespace" => {
-                    return Err(err(tok.line, "namespaces are not supported in this hexpat subset yet (deferred)"))
-                }
+                "namespace" => self.parse_namespace_stmt(out, cond_stack)?,
                 "using" => self.parse_using_stmt()?,
-                "fn" | "auto" => {
-                    return Err(err(tok.line, "functions are not supported in this hexpat subset yet (deferred)"))
-                }
-                "match" => {
-                    return Err(err(tok.line, "'match' statements are not supported in this hexpat subset yet (deferred); use if/else if"))
-                }
+                "import" => self.parse_import_stmt()?,
+                "fn" | "auto" => self.parse_fn_def()?,
+                "match" => self.parse_match(out, cond_stack)?,
                 "while" | "for" | "do" => {
                     return Err(err(tok.line, "loops are not supported in this hexpat subset yet (deferred)"))
                 }
-                "return" | "break" | "continue" => {
+                "break" => {
+                    self.bump();
+                    self.expect_sym(";", "after 'break'")?;
+                    self.push_break_guard("0".to_string());
+                }
+                "return" | "continue" => {
                     return Err(err(tok.line, format!("'{name}' statements are not supported in this hexpat subset yet (deferred)")))
                 }
                 "const" | "static" | "let" | "typedef" | "template" => {
                     return Err(err(tok.line, format!("'{name}' declarations are not supported in this hexpat subset yet (deferred)")))
                 }
                 _ => {
-                    let fields = self.parse_field_decl(cond_stack, seen)?;
-                    out.extend(fields);
+                    if self.peek_at(1).is_sym("=") {
+                        // `name = expr;` assignment to a pattern variable:
+                        // mutable globals are not modelled by the engine,
+                        // so the statement is parsed and ignored (fields
+                        // referencing the variable fail at evaluation).
+                        let _ = self.collect_until(&[";"])?;
+                        self.expect_sym(";", "after the assignment statement")?;
+                    } else if self.looks_like_call_statement() {
+                        // `std::error("...");` and friends: side-effect
+                        // statements with no decoded field; parsed and
+                        // ignored.
+                        let _ = self.collect_until(&[";"])?;
+                        self.expect_sym(";", "after the call statement")?;
+                    } else {
+                        let fields = self.parse_field_decl(cond_stack, seen)?;
+                        out.extend(fields);
+                    }
                 }
             },
             TokKind::Sym(s) if s == ";" => {
@@ -1825,6 +2531,335 @@ impl Parser {
                 ))
             }
         }
+        Ok(())
+    }
+
+    fn push_break_guard(&mut self, guard: String) {
+        if let Some(top) = self.break_guards.last_mut() {
+            top.push(guard);
+        }
+    }
+
+    /// Lookahead for `if (cond) break;`: consumes it and returns the
+    /// guard condition applying to the rest of the statement list.
+    fn try_break_if(
+        &mut self,
+        cond_stack: &[String],
+    ) -> Result<Option<String>, TemplateError> {
+        if !self.at_ident("if") || !self.peek_at(1).is_sym("(") {
+            return Ok(None);
+        }
+        let bound = self.toks.len() - self.pos;
+        let mut depth = 0i32;
+        let mut close = None;
+        for m in 1..bound {
+            let t = self.peek_at(m);
+            if t.is_sym("(") {
+                depth += 1;
+            } else if t.is_sym(")") {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(m);
+                    break;
+                }
+            }
+        }
+        let Some(close) = close else {
+            return Ok(None);
+        };
+        if self.peek_at(close + 1).ident() != Some("break")
+            || !self.peek_at(close + 2).is_sym(";")
+        {
+            return Ok(None);
+        }
+        self.bump(); // 'if'
+        self.bump(); // '('
+        let toks = self.collect_until(&[")"])?;
+        self.expect_sym(")", "to close the 'if' condition")?;
+        self.bump(); // 'break'
+        self.expect_sym(";", "after 'break'")?;
+        let cond_src = self.tokens_to_src(&toks, None)?;
+        let mut parts: Vec<String> =
+            cond_stack.iter().map(|c| format!("({c})")).collect();
+        parts.push(format!("({cond_src})"));
+        Ok(Some(format!("not ({})", parts.join(" and "))))
+    }
+
+    /// `import std.mem;` / `import type.time;`: built-in module imports.
+    /// The subset of those modules is implemented in the expression
+    /// translator; unknown modules are accepted and simply provide nothing.
+    fn parse_import_stmt(&mut self) -> Result<(), TemplateError> {
+        let tok = self.bump(); // 'import'
+        if self.peek().ident().is_none() {
+            let found = self.peek().clone();
+            return Err(err(found.line, format!("expected a module name after 'import', found '{}'", found.text())));
+        }
+        let toks = self.collect_until(&[";"])?;
+        if toks.is_empty() {
+            return Err(err(tok.line, "empty 'import' statement"));
+        }
+        self.expect_sym(";", "after the 'import' statement")?;
+        Ok(())
+    }
+
+    /// Whether the cursor starts `name(::name)*(` - a call statement.
+    fn looks_like_call_statement(&self) -> bool {
+        let mut i = 0usize;
+        if self.peek_at(i).ident().is_none() {
+            return false;
+        }
+        i += 1;
+        while self.peek_at(i).is_sym("::") && self.peek_at(i + 1).ident().is_some() {
+            i += 2;
+        }
+        self.peek_at(i).is_sym("(")
+    }
+
+    /// `fn name(params) { ... }` (optional `-> Type`): stored for
+    /// call-site inlining by tokens_to_src.
+    fn parse_fn_def(&mut self) -> Result<(), TemplateError> {
+        self.bump(); // 'fn' / 'auto'
+        self.skip_all_attributes()?;
+        let (name, line) = self.expect_ident("a function name")?;
+        self.check_name(&name, line, "function")?;
+        if self.eat_sym("->") {
+            // Return type: consume type tokens up to the parameter list.
+            loop {
+                if self.at_sym("(") || self.at_eof() {
+                    break;
+                }
+                self.bump();
+            }
+        }
+        self.expect_sym("(", "after the function name")?;
+        let mut params: Vec<String> = Vec::new();
+        loop {
+            if self.eat_sym(")") {
+                break;
+            }
+            if self.at_eof() {
+                return Err(err(line, format!("unterminated parameter list of function '{name}'")));
+            }
+            let mut seg: Vec<Token> = Vec::new();
+            let mut angle = 0i32;
+            loop {
+                if self.at_eof() {
+                    return Err(err(line, format!("unterminated parameter list of function '{name}'")));
+                }
+                if angle == 0 && (self.at_sym(",") || self.at_sym(")")) {
+                    break;
+                }
+                let t = self.bump();
+                if t.is_sym("<") { angle += 1; }
+                else if t.is_sym(">") { angle -= 1; }
+                else if t.is_sym(">>") { angle -= 2; }
+                seg.push(t);
+            }
+            match seg.iter().rev().find_map(|t| t.ident()) {
+                Some(p) => params.push(p.to_string()),
+                None => params.push(String::new()),
+            }
+            if self.eat_sym(",") {
+                continue;
+            }
+            if self.eat_sym(")") {
+                break;
+            }
+            let tok = self.peek().clone();
+            return Err(err(tok.line, format!("expected ',' or ')' in parameter list of '{name}', found '{}'", tok.text())));
+        }
+        self.expect_sym("{", "to open the function body")?;
+        let mut body: Vec<Token> = Vec::new();
+        let mut depth = 1i32;
+        loop {
+            let tok = self.bump();
+            if matches!(tok.kind, TokKind::Eof) {
+                return Err(err(line, format!("unterminated body of function '{name}'")));
+            }
+            if tok.is_sym("{") {
+                depth += 1;
+                body.push(tok);
+            } else if tok.is_sym("}") {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+                body.push(tok);
+            } else {
+                body.push(tok);
+            }
+        }
+        self.skip_all_attributes()?;
+        self.eat_sym(";");
+        let def = FnDef { params, body };
+        let qualified = self.qualified_name(&name);
+        self.fns.entry(qualified.clone()).or_insert_with(|| def.clone());
+        if qualified != name {
+            self.fns.entry(name).or_insert(def);
+        }
+        Ok(())
+    }
+
+    /// Inline a `fn` call: straight-line `Type name = expr;` locals plus a
+    /// final `return expr;` are substituted into the return expression.
+    /// Control flow in the body is a clear parse error at the call site.
+    fn expand_fn_call(
+        &self,
+        display: &str,
+        def: &FnDef,
+        arg_srcs: &[String],
+        line: usize,
+    ) -> Result<String, TemplateError> {
+        if arg_srcs.len() != def.params.len() {
+            return Err(err(line, format!("function '{display}' expects {} argument(s), got {}", def.params.len(), arg_srcs.len())));
+        }
+        let depth = self.fn_depth.get() + 1;
+        if depth > 32 {
+            return Err(err(line, format!("function '{display}' expands too deeply (recursive?)")));
+        }
+        self.fn_depth.set(depth);
+        let result = self.expand_fn_call_inner(display, def, arg_srcs, line);
+        self.fn_depth.set(depth - 1);
+        result
+    }
+
+    fn expand_fn_call_inner(
+        &self,
+        display: &str,
+        def: &FnDef,
+        arg_srcs: &[String],
+        line: usize,
+    ) -> Result<String, TemplateError> {
+        // Split the body into ';'-statements at depth 0.
+        let mut segments: Vec<Vec<Token>> = Vec::new();
+        let mut cur: Vec<Token> = Vec::new();
+        let (mut p, mut b, mut br) = (0i32, 0i32, 0i32);
+        for t in &def.body {
+            match &t.kind {
+                TokKind::Sym(s) if s == "(" => p += 1,
+                TokKind::Sym(s) if s == ")" => p = (p - 1).max(0),
+                TokKind::Sym(s) if s == "[" => b += 1,
+                TokKind::Sym(s) if s == "]" => b = (b - 1).max(0),
+                TokKind::Sym(s) if s == "{" => br += 1,
+                TokKind::Sym(s) if s == "}" => br = (br - 1).max(0),
+                TokKind::Sym(s) if s == ";" && p == 0 && b == 0 && br == 0 => {
+                    segments.push(std::mem::take(&mut cur));
+                    continue;
+                }
+                _ => {}
+            }
+            cur.push(t.clone());
+        }
+        if !cur.is_empty() {
+            segments.push(cur);
+        }
+        let mut subst: HashMap<String, String> = HashMap::new();
+        for (param, arg) in def.params.iter().zip(arg_srcs.iter()) {
+            if !param.is_empty() {
+                subst.insert(param.clone(), format!("({arg})"));
+            }
+        }
+        let previous = self.fn_subst.borrow_mut().replace(subst);
+        let mut returned: Option<String> = None;
+        let mut outcome: Result<(), TemplateError> = Ok(());
+        for seg in &segments {
+            if seg.is_empty() {
+                continue;
+            }
+            if returned.is_some() {
+                outcome = Err(err(line, format!("function '{display}' has statements after its 'return' (only straight-line locals and a final return are supported)")));
+                break;
+            }
+            let first = seg.first().and_then(|t| t.ident()).unwrap_or("");
+            match first {
+                "return" => {
+                    match self.tokens_to_src(&seg[1..], None) {
+                        Ok(src) => returned = Some(src),
+                        Err(e) => { outcome = Err(e); break; }
+                    }
+                }
+                "if" | "else" | "while" | "for" | "do" | "match" => {
+                    outcome = Err(err(line, format!("function '{display}' uses '{first}' in its body, which is not supported in this hexpat subset yet (deferred); only straight-line locals and a final 'return' can be inlined")));
+                    break;
+                }
+                _ => {
+                    // Local 'Type name = expr;' / 'name = expr;' at depth 0.
+                    let (mut p2, mut b2, mut br2) = (0i32, 0i32, 0i32);
+                    let mut eq_at = None;
+                    for (idx, t) in seg.iter().enumerate() {
+                        match &t.kind {
+                            TokKind::Sym(s) if s == "(" => p2 += 1,
+                            TokKind::Sym(s) if s == ")" => p2 = (p2 - 1).max(0),
+                            TokKind::Sym(s) if s == "[" => b2 += 1,
+                            TokKind::Sym(s) if s == "]" => b2 = (b2 - 1).max(0),
+                            TokKind::Sym(s) if s == "{" => br2 += 1,
+                            TokKind::Sym(s) if s == "}" => br2 = (br2 - 1).max(0),
+                            TokKind::Sym(s) if s == "=" && p2 == 0 && b2 == 0 && br2 == 0 => { eq_at = Some(idx); break; }
+                            _ => {}
+                        }
+                    }
+                    if let Some(eq) = eq_at {
+                        match seg[..eq].iter().rev().find_map(|t| t.ident()) {
+                            Some(local) => {
+                                match self.tokens_to_src(&seg[eq + 1..], None) {
+                                    Ok(src) => {
+                                        self.fn_subst.borrow_mut().as_mut().unwrap()
+                                            .insert(local.to_string(), format!("({src})"));
+                                    }
+                                    Err(e) => { outcome = Err(e); break; }
+                                }
+                            }
+                            None => {
+                                outcome = Err(err(line, format!("malformed local declaration in function '{display}'")));
+                                break;
+                            }
+                        }
+                    }
+                    // Other statements (declarations without initializer,
+                    // side-effect calls) contribute no substitution.
+                }
+            }
+        }
+        *self.fn_subst.borrow_mut() = previous;
+        outcome?;
+        match returned {
+            Some(src) => Ok(format!("({src})")),
+            None => Err(err(line, format!("function '{display}' has no 'return' statement (unsupported in this hexpat subset)"))),
+        }
+    }
+
+    /// `namespace a::b { ... }`: type and function definitions inside are
+    /// registered under the qualified name; unqualified references resolve
+    /// through the fix-up suffix fallback.
+    fn parse_namespace_stmt(
+        &mut self,
+        out: &mut Vec<FieldSpec>,
+        cond_stack: &[String],
+    ) -> Result<(), TemplateError> {
+        let line = self.bump().line; // 'namespace'
+        let (first, _) = self.expect_ident("a namespace name")?;
+        let mut joined = first;
+        while self.at_sym("::") && self.peek_at(1).ident().is_some() {
+            self.bump();
+            let (seg, _) = self.expect_ident("a namespace name segment after '::'")?;
+            joined.push_str("::");
+            joined.push_str(&seg);
+        }
+        self.expect_sym("{", "after the namespace name")?;
+        if self.depth >= 32 {
+            return Err(err(line, "namespaces are nested too deeply"));
+        }
+        self.depth += 1;
+        self.ns_stack.push(joined);
+        let mut inner: Vec<FieldSpec> = Vec::new();
+        let result = self.parse_statements(&mut inner, cond_stack, BlockEnd::Brace);
+        self.ns_stack.pop();
+        self.depth -= 1;
+        result?;
+        self.expect_sym("}", "to close the namespace body")?;
+        self.skip_all_attributes()?;
+        self.eat_sym(";");
+        out.extend(inner);
         Ok(())
     }
 
@@ -1893,9 +2928,154 @@ impl Parser {
         Ok(())
     }
 
+    /// `match (expr) { (pat): decls ... (_): decls }`: each arm's fields
+    /// carry the condition `expr == pat` (alternatives joined by `|`)
+    /// plus the negation of every earlier arm; `_` is the wildcard.
+    fn parse_match(
+        &mut self,
+        out: &mut Vec<FieldSpec>,
+        cond_stack: &[String],
+    ) -> Result<(), TemplateError> {
+        let line = self.bump().line; // 'match'
+        if !self.eat_sym("(") {
+            return Err(err(
+                self.peek().line,
+                format!("expected '(' after 'match', found '{}'", self.peek().text()),
+            ));
+        }
+        let subj_toks = self.collect_until(&[")"])?;
+        if subj_toks.is_empty() {
+            return Err(err(line, "empty 'match' subject"));
+        }
+        self.expect_sym(")", "to close the 'match' subject")?;
+        let subj_src = self.tokens_to_src(&subj_toks, None)?;
+        self.expect_sym("{", "after the 'match' subject")?;
+        if self.depth >= 32 {
+            return Err(err(line, "'match' blocks are nested too deeply"));
+        }
+        self.depth += 1;
+        let mut guards: Vec<String> = Vec::new();
+        let mut result: Result<(), TemplateError> = Ok(());
+        loop {
+            self.skip_pragmas();
+            if let Err(e) = self.skip_all_attributes() {
+                result = Err(e);
+                break;
+            }
+            if self.eat_sym("}") {
+                break;
+            }
+            if self.at_eof() {
+                result = Err(err(line, "expected '}' to close the 'match', found end of input"));
+                break;
+            }
+            if let Err(e) = self.parse_match_arm(out, cond_stack, &subj_src, &mut guards) {
+                result = Err(e);
+                break;
+            }
+        }
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_match_arm(
+        &mut self,
+        out: &mut Vec<FieldSpec>,
+        cond_stack: &[String],
+        subj_src: &str,
+        guards: &mut Vec<String>,
+    ) -> Result<(), TemplateError> {
+        let arm_line = self.peek().line;
+        if !self.eat_sym("(") {
+            let tok = self.peek().clone();
+            return Err(err(tok.line, format!("expected '(' at the start of a 'match' arm, found '{}'", tok.text())));
+        }
+        let pat_toks = self.collect_until(&[")"])?;
+        self.expect_sym(")", "to close the 'match' arm pattern")?;
+        self.expect_sym(":", "after the 'match' arm pattern")?;
+        if pat_toks.is_empty() {
+            return Err(err(arm_line, "empty 'match' arm pattern"));
+        }
+        // Alternatives split by '|' at depth 0.
+        let mut alts: Vec<Vec<Token>> = Vec::new();
+        {
+            let mut cur: Vec<Token> = Vec::new();
+            let (mut p, mut b, mut br) = (0i32, 0i32, 0i32);
+            for t in &pat_toks {
+                match &t.kind {
+                    TokKind::Sym(s) if s == "(" => p += 1,
+                    TokKind::Sym(s) if s == ")" => p = (p - 1).max(0),
+                    TokKind::Sym(s) if s == "[" => b += 1,
+                    TokKind::Sym(s) if s == "]" => b = (b - 1).max(0),
+                    TokKind::Sym(s) if s == "{" => br += 1,
+                    TokKind::Sym(s) if s == "}" => br = (br - 1).max(0),
+                    TokKind::Sym(s) if s == "|" && p == 0 && b == 0 && br == 0 => {
+                        alts.push(std::mem::take(&mut cur));
+                        continue;
+                    }
+                    _ => {}
+                }
+                cur.push(t.clone());
+            }
+            alts.push(cur);
+        }
+        let is_wildcard = alts.len() == 1
+            && alts[0].len() == 1
+            && alts[0][0].ident() == Some("_");
+        let arm_cond: Option<String> = if is_wildcard {
+            None
+        } else {
+            let mut parts: Vec<String> = Vec::new();
+            for alt in &alts {
+                if alt.is_empty() {
+                    return Err(err(arm_line, "empty alternative in 'match' arm pattern"));
+                }
+                let alt_src = self.tokens_to_src(alt, None)?;
+                parts.push(format!("({subj_src} == {alt_src})"));
+            }
+            Some(parts.join(" or "))
+        };
+        let mut stack: Vec<String> = cond_stack.to_vec();
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(c) = &arm_cond {
+            parts.push(format!("({c})"));
+        }
+        for g in guards.iter() {
+            parts.push(format!("(not ({g}))"));
+        }
+        if !parts.is_empty() {
+            stack.push(parts.join(" and "));
+        }
+        guards.push(arm_cond.unwrap_or_else(|| "1".to_string()));
+        if self.eat_sym("{") {
+            if self.depth >= 32 {
+                return Err(err(arm_line, "'match' arm blocks are nested too deeply"));
+            }
+            self.depth += 1;
+            let result = self.parse_statements(out, &stack, BlockEnd::Brace);
+            self.depth -= 1;
+            result?;
+            self.expect_sym("}", "to close the 'match' arm block")?;
+        } else {
+            self.parse_statements(out, &stack, BlockEnd::MatchArm)?;
+        }
+        Ok(())
+    }
+
     /// `using Alias = [le|be] Type;` or forward `using Name;`.
     fn parse_using_stmt(&mut self) -> Result<(), TemplateError> {
         self.bump(); // 'using'
+        if self.eat_ident("namespace") {
+            // `using namespace ns;`: names resolve unqualified already
+            // via the suffix fallbacks, so the statement is consumed.
+            let _ = self.expect_ident("a namespace name after 'using namespace'")?;
+            while self.at_sym("::") && self.peek_at(1).ident().is_some() {
+                self.bump();
+                let _ = self.expect_ident("a namespace name segment after '::'")?;
+            }
+            self.expect_sym(";", "after the 'using namespace' statement")?;
+            return Ok(());
+        }
         let (name, name_line) = self.expect_ident("an alias name after 'using'")?;
         self.check_name(&name, name_line, "alias")?;
         if self.types.contains_key(&name) || self.enums.contains_key(&name) {
@@ -1905,7 +3085,12 @@ impl Parser {
             ));
         }
         if self.eat_sym(";") {
-            return self.register_alias(name, None, None, name_line);
+            let qualified = self.qualified_name(&name);
+            self.register_alias(name.clone(), None, None, name_line)?;
+            if qualified != name {
+                self.register_alias(qualified, None, None, name_line)?;
+            }
+            return Ok(());
         }
         self.expect_sym("=", "after the alias name in a 'using' declaration")?;
         let mut endian = None;
@@ -1927,9 +3112,15 @@ impl Parser {
                 ));
             }
         }
-        let (target, target_line) =
-            self.expect_ident("a target type name in the 'using' declaration")?;
-        if target == "padding" {
+        let (raw_target, generics, target_line) = self.parse_type_ref()?;
+        let target = match &generics {
+            Some(gen) => {
+                let inner: Vec<String> = gen.iter().map(|t| t.text()).collect();
+                format!("{raw_target}<{}>", inner.join(" "))
+            }
+            None => raw_target.clone(),
+        };
+        if raw_target == "padding" {
             return Err(err(
                 target_line,
                 "'padding' cannot be used as a 'using' alias target",
@@ -1941,14 +3132,14 @@ impl Parser {
                 "pointer types cannot be aliased with 'using' in this subset yet (deferred); declare the pointer field directly",
             ));
         }
-        if self.at_sym("<") {
-            return Err(err(
-                target_line,
-                format!("generic alias target '{target}<...>' is not supported in this hexpat subset yet (deferred)"),
-            ));
-        }
+        self.skip_all_attributes()?;
         self.expect_sym(";", "after the 'using' declaration")?;
-        self.register_alias(name, Some(target), endian, target_line)
+        let qualified = self.qualified_name(&name);
+        self.register_alias(name.clone(), Some(target.clone()), endian, target_line)?;
+        if qualified != name {
+            self.register_alias(qualified, Some(target), endian, target_line)?;
+        }
+        Ok(())
     }
 
     fn parse_padding(&mut self, cond_stack: &[String]) -> Result<FieldSpec, TemplateError> {
@@ -1957,12 +3148,16 @@ impl Parser {
         if dims.is_empty() {
             return Err(err(line, "'padding' requires a size: padding[N]"));
         }
+        if dims.iter().any(|d| d.while_src.is_some()) {
+            return Err(err(line, "'padding[while (...)]' is not supported; give an explicit size"));
+        }
         let (count, suffix, _) = self.combine_dims(&dims)?;
         self.pad_counter += 1;
         let name = format!("_pad_{}", self.pad_counter);
         let type_name = format!("padding{suffix}");
         let condition = self.build_condition(cond_stack, line)?;
         let place = self.parse_placement()?;
+        self.skip_all_attributes()?;
         self.expect_sym(";", "after the padding declaration")?;
         let mut spec = field_spec(
             name,
@@ -1986,7 +3181,35 @@ impl Parser {
             return Ok(None);
         }
         let at_line = self.bump().line;
-        let toks = self.collect_until(&[",", ";", "}"])?;
+        // Like collect_until(&[",", ";", "}"]) but a trailing
+        // `[[attribute]]` after the placement is not part of the offset.
+        let mut toks: Vec<Token> = Vec::new();
+        {
+            let (mut parens, mut brackets, mut braces) = (0i32, 0i32, 0i32);
+            loop {
+                let tok = self.peek().clone();
+                if matches!(tok.kind, TokKind::Eof) {
+                    return Err(err(tok.line, "unexpected end of input inside a placement offset"));
+                }
+                if parens == 0 && brackets == 0 && braces == 0 {
+                    if tok.is_sym(",") || tok.is_sym(";") || tok.is_sym("}")
+                        || (tok.is_sym("[") && self.peek_at(1).is_sym("["))
+                    {
+                        break;
+                    }
+                }
+                match &tok.kind {
+                    TokKind::Sym(s) if s == "(" => parens += 1,
+                    TokKind::Sym(s) if s == ")" => parens = (parens - 1).max(0),
+                    TokKind::Sym(s) if s == "[" => brackets += 1,
+                    TokKind::Sym(s) if s == "]" => brackets = (brackets - 1).max(0),
+                    TokKind::Sym(s) if s == "{" => braces += 1,
+                    TokKind::Sym(s) if s == "}" => braces = (braces - 1).max(0),
+                    _ => {}
+                }
+                toks.push(self.bump());
+            }
+        }
         if toks.is_empty() {
             return Err(err(at_line, "expected an offset expression after '@'"));
         }
@@ -2066,11 +3289,92 @@ impl Parser {
         storage
     }
 
+    /// Parse a (possibly qualified and/or generic) type reference:
+    /// `u32`, `extra::Foo`, `type::Magic<"GIF">`. Returns the joined
+    /// name, the generic argument tokens when `'<...>'` was present, and
+    /// the starting line.
+    fn parse_type_ref(
+        &mut self,
+    ) -> Result<(String, Option<Vec<Token>>, usize), TemplateError> {
+        let (first, line) = self.expect_ident("a type name")?;
+        let mut name = first;
+        while self.at_sym("::") && self.peek_at(1).ident().is_some() {
+            self.bump();
+            let (seg, _) = self.expect_ident("a type name segment after '::'")?;
+            name.push_str("::");
+            name.push_str(&seg);
+        }
+        let mut generics: Option<Vec<Token>> = None;
+        if self.at_sym("<") {
+            self.bump();
+            let mut args: Vec<Token> = Vec::new();
+            let mut depth = 1i32;
+            loop {
+                if self.at_eof() {
+                    return Err(err(line, format!("unterminated '<...>' in type '{name}'")));
+                }
+                let t = self.bump();
+                if t.is_sym("<") {
+                    depth += 1;
+                    args.push(t);
+                } else if t.is_sym(">") {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    args.push(t);
+                } else if t.is_sym(">>") {
+                    depth -= 2;
+                    if depth <= 0 {
+                        break;
+                    }
+                    args.push(t);
+                } else {
+                    args.push(t);
+                }
+            }
+            generics = Some(args);
+        }
+        Ok((name, generics, line))
+    }
+
+    /// Byte count of a `type::Magic<...>` argument: a string literal's
+    /// byte length, or the `[N]` / `[expr]` dimension inside.
+    fn magic_count(
+        &self,
+        gen: &[Token],
+        line: usize,
+    ) -> Result<(Count, Option<String>), TemplateError> {
+        if gen.len() == 1 {
+            if let TokKind::Str(s) = &gen[0].kind {
+                return Ok((Count::Literal(s.len() as u64), None));
+            }
+        }
+        if let Some(open) = gen.iter().position(|t| t.is_sym("[")) {
+            if let Some(close) = gen[open..].iter().position(|t| t.is_sym("]")).map(|p| p + open) {
+                let inner = &gen[open + 1..close];
+                if inner.len() == 1 {
+                    if let TokKind::Int(v) = inner[0].kind {
+                        if v < 0 {
+                            return Err(err(line, "type::Magic size must not be negative"));
+                        }
+                        return Ok((Count::Literal(v as u64), None));
+                    }
+                }
+                let src = self.tokens_to_src(inner, None)?;
+                let expr = self.parse_expr_src(&src, line, "type::Magic size")?;
+                return Ok((Count::Expr(expr), Some(src)));
+            }
+        }
+        Err(err(line, "type::Magic expects a string literal or an array type argument (write type::Magic<\"GIF\"> or type::Magic<u8[3]>)"))
+    }
+
     fn parse_field_decl(
         &mut self,
         cond_stack: &[String],
         seen: &mut HashSet<String>,
     ) -> Result<Vec<FieldSpec>, TemplateError> {
+        let mut overlay = std::mem::take(&mut self.attr_no_unique);
         let mut explicit_endian: Option<Endian> = None;
         if self.at_ident("le") || self.at_ident("be") {
             let word = self.bump();
@@ -2091,27 +3395,57 @@ impl Parser {
                 ));
             }
         }
-        let (type_name, type_line) = self.expect_ident("a type name")?;
-        if self.at_sym("::") {
-            return Err(err(
-                type_line,
-                format!("scoped type name '{type_name}::...' is not supported (namespaces are deferred)"),
-            ));
+        let (raw_name, generics, type_line) = self.parse_type_ref()?;
+        let generic_text = match &generics {
+            Some(gen) => {
+                let inner: Vec<String> = gen.iter().map(|t| t.text()).collect();
+                format!("<{}>", inner.join(" "))
+            }
+            None => String::new(),
+        };
+        let display_name = format!("{raw_name}{generic_text}");
+        let mut type_name = raw_name.clone();
+        let mut ty_override: Option<TyInfo> = None;
+        if let Some(gen) = &generics {
+            let last = raw_name.rsplit("::").next().unwrap_or(&raw_name);
+            match last {
+                "Size" => {
+                    let mut inner_name = String::new();
+                    for t in gen {
+                        if let Some(id) = t.ident() {
+                            inner_name.push_str(id);
+                        } else if t.is_sym("::") {
+                            inner_name.push_str("::");
+                        }
+                    }
+                    if inner_name.is_empty() {
+                        return Err(err(type_line, format!("generic type '{display_name}' needs a type argument")));
+                    }
+                    type_name = inner_name;
+                }
+                "Magic" => {
+                    let (count, src) = self.magic_count(gen, type_line)?;
+                    ty_override = Some(TyInfo::RawBytes(count, src));
+                }
+                _ => {
+                    return Err(err(
+                        type_line,
+                        format!("generic type '{display_name}' is not supported in this hexpat subset yet (deferred)"),
+                    ));
+                }
+            }
         }
         // A '*' here starts the pointer declarator handled below.
-        if self.at_sym("<") {
-            return Err(err(
-                type_line,
-                format!("generic/template type '{type_name}<...>' is not supported in this hexpat subset yet (deferred)"),
-            ));
-        }
-        if type_name == "padding" {
+        if type_name == "padding" && generics.is_none() {
             return Err(err(
                 type_line,
                 "'le'/'be' cannot be applied to 'padding'; write padding[N];",
             ));
         }
-        let (ty, alias_endian) = self.classify_named(&type_name, type_line)?;
+        let (ty, alias_endian) = match ty_override {
+            Some(t) => (t, None),
+            None => self.classify_named(&type_name, type_line)?,
+        };
         if explicit_endian.is_some() && matches!(ty, TyInfo::User(_)) {
             return Err(err(
                 type_line,
@@ -2128,14 +3462,15 @@ impl Parser {
                         Endian::Little => "le",
                         Endian::Big => "be",
                     };
-                    format!("{type_name}{suffix}")
+                    format!("{display_name}{suffix}")
                 } else {
-                    type_name.clone()
+                    display_name.clone()
                 }
             }
             TyInfo::Bool => "bool".to_string(),
-            TyInfo::Char(_) => type_name.clone(),
-            TyInfo::User(_) => type_name.clone(),
+            TyInfo::Char(_) => display_name.clone(),
+            TyInfo::User(_) => display_name.clone(),
+            TyInfo::RawBytes(_, _) => display_name.clone(),
         };
 
         let mut specs = Vec::new();
@@ -2231,6 +3566,7 @@ impl Parser {
                 }
             }
             let place = self.parse_placement()?;
+            self.skip_all_attributes()?;
             if self.at_sym("[") {
                 return Err(err(
                     name_line,
@@ -2284,10 +3620,19 @@ impl Parser {
                 spec.place = place;
                 specs.push(spec);
             }
+            self.skip_all_attributes()?;
+            overlay |= std::mem::take(&mut self.attr_no_unique);
             if self.eat_sym(",") {
                 continue;
             }
             break;
+        }
+        self.skip_all_attributes()?;
+        overlay |= std::mem::take(&mut self.attr_no_unique);
+        if overlay {
+            for spec in &mut specs {
+                spec.overlay = true;
+            }
         }
         self.expect_sym(";", "after the field declaration")?;
         Ok(specs)
@@ -2382,6 +3727,12 @@ impl Parser {
                     "bit slices of char types are not supported; use an integer type",
                 ))
             }
+            TyInfo::RawBytes(_, _) => {
+                return Err(err(
+                    line,
+                    "bit slices of raw byte types are not supported; use an integer type",
+                ))
+            }
             TyInfo::User(user) => {
                 if let Some(def) = self.enums.get(user) {
                     enum_labels = Some(def.labels.clone());
@@ -2432,23 +3783,40 @@ impl Parser {
         let (count, suffix, expr_src) = self.combine_dims(dims)?;
         let type_name = format!("{base_type_name}{suffix}");
         let condition = self.build_condition(cond_stack, line)?;
+        let unsized_dim = dims.len() == 1 && dims[0].unsized_dim;
+        let while_expr = match (dims.len(), dims.first()) {
+            (1, Some(d)) if d.while_src.is_some() => Some(
+                self.parse_expr_src(d.while_src.as_deref().unwrap(), line, "'while' array condition")?,
+            ),
+            _ => None,
+        };
         match ty {
-            TyInfo::Prim(prim) => Ok(field_spec(
-                name,
-                type_name,
-                Kind::Prim(*prim, effective_endian),
-                count,
-                condition,
-                line,
-            )),
-            TyInfo::Bool => Ok(field_spec(
-                name,
-                type_name,
-                Kind::Prim(Prim::Bool, effective_endian),
-                count,
-                condition,
-                line,
-            )),
+            TyInfo::Prim(prim) => {
+                let mut spec = field_spec(
+                    name,
+                    type_name,
+                    Kind::Prim(*prim, effective_endian),
+                    count,
+                    condition,
+                    line,
+                );
+                spec.repeat_eos = unsized_dim;
+                spec.repeat_while = while_expr;
+                Ok(spec)
+            }
+            TyInfo::Bool => {
+                let mut spec = field_spec(
+                    name,
+                    type_name,
+                    Kind::Prim(Prim::Bool, effective_endian),
+                    count,
+                    condition,
+                    line,
+                );
+                spec.repeat_eos = unsized_dim;
+                spec.repeat_while = while_expr;
+                Ok(spec)
+            }
             TyInfo::Char(elem) => {
                 let size_count = match &count {
                     None => Count::Literal(*elem),
@@ -2476,27 +3844,64 @@ impl Parser {
                 } else {
                     StrEnc::Utf16Be
                 };
-                Ok(field_spec(
+                // Unsized `char x[]` reads a NUL-terminated string;
+                // `char x[while (c)]` repeats single characters.
+                let (kind, repeat_while) = if unsized_dim {
+                    (Kind::Str { size: None, terminator: Some(0), encoding }, None)
+                } else {
+                    (Kind::Str { size: Some(size_count), terminator: None, encoding }, while_expr)
+                };
+                let mut spec = field_spec(name, type_name, kind, None, condition, line);
+                spec.repeat_while = repeat_while;
+                Ok(spec)
+            }
+            TyInfo::RawBytes(base_count, base_src) => {
+                let raw_count = match (&count, base_count, base_src) {
+                    (None, base, _) => Some(base.clone()),
+                    (Some(Count::Literal(c)), Count::Literal(b), _) => {
+                        Some(Count::Literal(c.checked_mul(*b).ok_or_else(|| err(line, "array size overflow"))?))
+                    }
+                    (Some(Count::Expr(_)), Count::Literal(b), _) => {
+                        let src = expr_src.clone().unwrap_or_default();
+                        let expr = self.parse_expr_src(&format!("({src}) * {b}"), line, "array size")?;
+                        Some(Count::Expr(expr))
+                    }
+                    (Some(Count::Literal(c)), Count::Expr(_), Some(bsrc)) => {
+                        let expr = self.parse_expr_src(&format!("({bsrc}) * {c}"), line, "array size")?;
+                        Some(Count::Expr(expr))
+                    }
+                    (Some(Count::Expr(_)), Count::Expr(_), Some(bsrc)) => {
+                        let src = expr_src.clone().unwrap_or_default();
+                        let expr = self.parse_expr_src(&format!("({src}) * ({bsrc})"), line, "array size")?;
+                        Some(Count::Expr(expr))
+                    }
+                    _ => None,
+                };
+                let mut spec = field_spec(
                     name,
                     type_name,
-                    Kind::Str {
-                        size: Some(size_count),
-                        terminator: None,
-                        encoding,
-                    },
+                    Kind::Bytes { count: raw_count, terminator: None },
                     None,
                     condition,
                     line,
-                ))
+                );
+                spec.repeat_eos = unsized_dim;
+                spec.repeat_while = while_expr;
+                Ok(spec)
             }
-            TyInfo::User(user_name) => Ok(field_spec(
-                name,
-                type_name,
-                Kind::User(user_name.clone()),
-                count,
-                condition,
-                line,
-            )),
+            TyInfo::User(user_name) => {
+                let mut spec = field_spec(
+                    name,
+                    type_name,
+                    Kind::User(user_name.clone()),
+                    count,
+                    condition,
+                    line,
+                );
+                spec.repeat_eos = unsized_dim;
+                spec.repeat_while = while_expr;
+                Ok(spec)
+            }
         }
     }
 
@@ -2504,10 +3909,14 @@ impl Parser {
         self.bump(); // 'struct'
         let (name, line) = self.expect_ident("a struct name")?;
         self.check_name(&name, line, "struct")?;
-        if self.types.contains_key(&name) || self.enums.contains_key(&name) {
-            return Err(err(line, format!("duplicate type name '{name}'")));
+        let qualified = self.qualified_name(&name);
+        if self.types.contains_key(&qualified) || self.enums.contains_key(&qualified) {
+            return Err(err(line, format!("duplicate type name '{qualified}'")));
         }
         self.claim_type_name(&name, line)?;
+        if qualified != name {
+            self.claim_type_name(&qualified, line)?;
+        }
         if self.at_sym("<") {
             return Err(err(
                 line,
@@ -2520,6 +3929,14 @@ impl Parser {
                 "struct parameters are not supported in this hexpat subset yet (deferred)",
             ));
         }
+        // Optional single inheritance: 'struct Child : Parent { ... }'
+        // prepends the parent's fields.
+        let parent: Option<String> = if self.eat_sym(":") {
+            let (pname, _, _) = self.parse_type_ref()?;
+            Some(pname)
+        } else {
+            None
+        };
         self.expect_sym("{", "after the struct name")?;
         if self.depth >= 32 {
             return Err(err(line, "structs are nested too deeply"));
@@ -2530,13 +3947,26 @@ impl Parser {
         self.depth -= 1;
         result?;
         self.expect_sym("}", "to close the struct body")?;
+        self.skip_all_attributes()?;
         self.expect_sym(";", "after the struct definition")?;
-        self.type_order.push(name.clone());
+        let (fields, instances) = match &parent {
+            Some(p) => {
+                let key = self.find_type_key(p).ok_or_else(|| {
+                    err(line, format!("parent struct '{p}' of '{name}' must be defined before '{name}' in this hexpat subset"))
+                })?;
+                let pdef = self.types.get(&key).expect("find_type_key checked").clone();
+                let mut all = pdef.fields.clone();
+                all.extend(fields);
+                (all, pdef.instances.clone())
+            }
+            None => (fields, Vec::new()),
+        };
+        self.type_order.push(qualified.clone());
         self.types.insert(
-            name,
+            qualified,
             TypeDef {
                 fields,
-                instances: Vec::new(),
+                instances,
                 params: Vec::new(),
                 is_union: false,
             },
@@ -2711,6 +4141,7 @@ impl Parser {
                 }
             }
             let place = self.parse_placement()?;
+            self.skip_all_attributes()?;
             if self.at_sym("[") {
                 return Err(err(
                     name_line,
@@ -2738,6 +4169,7 @@ impl Parser {
             }
             break;
         }
+        self.skip_all_attributes()?;
         self.expect_sym(";", &format!("after the anonymous {kind} declaration"))?;
         Ok(())
     }
@@ -2746,10 +4178,14 @@ impl Parser {
         self.bump(); // 'union'
         let (name, line) = self.expect_ident("a union name")?;
         self.check_name(&name, line, "union")?;
-        if self.types.contains_key(&name) || self.enums.contains_key(&name) {
-            return Err(err(line, format!("duplicate type name '{name}'")));
+        let qualified = self.qualified_name(&name);
+        if self.types.contains_key(&qualified) || self.enums.contains_key(&qualified) {
+            return Err(err(line, format!("duplicate type name '{qualified}'")));
         }
         self.claim_type_name(&name, line)?;
+        if qualified != name {
+            self.claim_type_name(&qualified, line)?;
+        }
         if self.at_sym("<") {
             return Err(err(
                 line,
@@ -2772,6 +4208,7 @@ impl Parser {
         self.depth -= 1;
         result?;
         self.expect_sym("}", "to close the union body")?;
+        self.skip_all_attributes()?;
         self.expect_sym(";", "after the union definition")?;
         if fields.is_empty() {
             return Err(err(
@@ -2779,9 +4216,9 @@ impl Parser {
                 format!("union '{name}' must declare at least one member"),
             ));
         }
-        self.type_order.push(name.clone());
+        self.type_order.push(qualified.clone());
         self.types.insert(
-            name,
+            qualified,
             TypeDef {
                 fields,
                 instances: Vec::new(),
@@ -2796,10 +4233,14 @@ impl Parser {
         self.bump(); // 'bitfield'
         let (name, line) = self.expect_ident("a bitfield name")?;
         self.check_name(&name, line, "bitfield")?;
-        if self.types.contains_key(&name) || self.enums.contains_key(&name) {
-            return Err(err(line, format!("duplicate type name '{name}'")));
+        let qualified = self.qualified_name(&name);
+        if self.types.contains_key(&qualified) || self.enums.contains_key(&qualified) {
+            return Err(err(line, format!("duplicate type name '{qualified}'")));
         }
         self.claim_type_name(&name, line)?;
+        if qualified != name {
+            self.claim_type_name(&qualified, line)?;
+        }
         if self.at_sym("<") {
             return Err(err(
                 line,
@@ -2817,10 +4258,11 @@ impl Parser {
             return Err(err(line, "bitfields are nested too deeply"));
         }
         self.depth += 1;
-        let result = self.parse_bitfield_body(name.clone());
+        let result = self.parse_bitfield_body(qualified.clone());
         self.depth -= 1;
         let fields = result?;
         self.expect_sym("}", "to close the bitfield body")?;
+        self.skip_all_attributes()?;
         self.expect_sym(";", "after the bitfield definition")?;
         if fields.is_empty() {
             return Err(err(
@@ -2828,9 +4270,9 @@ impl Parser {
                 format!("bitfield '{name}' must declare at least one field"),
             ));
         }
-        self.type_order.push(name.clone());
+        self.type_order.push(qualified.clone());
         self.types.insert(
-            name,
+            qualified,
             TypeDef {
                 fields,
                 instances: Vec::new(),
@@ -2965,6 +4407,7 @@ impl Parser {
                     None,
                     name_line,
                 ));
+                self.skip_all_attributes()?;
                 if self.eat_sym(",") {
                     continue;
                 }
@@ -3003,6 +4446,10 @@ impl Parser {
                 line,
                 format!("enum underlying type '{base}' must be a built-in integer type"),
             )),
+            TyInfo::RawBytes(_, _) => Err(err(
+                line,
+                format!("enum underlying type '{base}' must be a built-in integer type"),
+            )),
         }
     }
 
@@ -3010,10 +4457,14 @@ impl Parser {
         self.bump(); // 'enum'
         let (name, line) = self.expect_ident("an enum name")?;
         self.check_name(&name, line, "enum")?;
-        if self.types.contains_key(&name) || self.enums.contains_key(&name) {
-            return Err(err(line, format!("duplicate type name '{name}'")));
+        let qualified = self.qualified_name(&name);
+        if self.types.contains_key(&qualified) || self.enums.contains_key(&qualified) {
+            return Err(err(line, format!("duplicate type name '{qualified}'")));
         }
         self.claim_type_name(&name, line)?;
+        if qualified != name {
+            self.claim_type_name(&qualified, line)?;
+        }
         let (prim, endian) = if self.eat_sym(":") {
             self.parse_enum_base()?
         } else if self.bare_enum_base_ahead() {
@@ -3043,27 +4494,73 @@ impl Parser {
                     format!("duplicate enum member '{member}'"),
                 ));
             }
+            self.skip_all_attributes()?;
+            let mut ranged_next: Option<i128> = None;
             let value = if self.eat_sym("=") {
-                let toks = self.collect_until(&[",", "}"])?;
+                let raw_toks = self.collect_until(&[",", "}"])?;
+                if raw_toks.is_empty() {
+                    return Err(err(
+                        member_line,
+                        format!("expected a value after '=' for enum member '{member}'"),
+                    ));
+                }
+                // A trailing '[[attribute]]' on the member is not part of the value.
+                let toks: Vec<Token> = match raw_toks.iter().position(|t| t.is_sym("[")) {
+                    Some(p) if raw_toks.get(p + 1).is_some_and(|t| t.is_sym("[")) => {
+                        raw_toks[..p].to_vec()
+                    }
+                    _ => raw_toks,
+                };
                 if toks.is_empty() {
                     return Err(err(
                         member_line,
                         format!("expected a value after '=' for enum member '{member}'"),
                     ));
                 }
-                if toks.iter().any(|t| t.is_sym("...")) {
-                    return Err(err(member_line, "enum ranges ('A = 0x00 ... 0x7F') are not supported in this hexpat subset yet (deferred)"));
+                // Enum range 'A = lo ... hi' (or 'lo..hi'): every value in
+                // the range carries this member's label; numbering
+                // continues after hi.
+                let range_at = toks.iter().position(|t| t.is_sym("...")).map(|p| (p, 1))
+                    .or_else(|| {
+                        toks.windows(2)
+                            .position(|w| w[0].is_sym(".") && w[1].is_sym("."))
+                            .map(|p| (p, 2))
+                    });
+                if let Some((pos, dots)) = range_at {
+                    let lo_src = self.tokens_to_src(&toks[..pos], Some((&name, &labels)))?;
+                    let lo_expr = self.parse_expr_src(&lo_src, member_line, "enum range start")?;
+                    let lo = eval_const_expr(&lo_expr, member_line)?;
+                    let hi_src = self.tokens_to_src(&toks[pos + dots..], Some((&name, &labels)))?;
+                    let hi_expr = self.parse_expr_src(&hi_src, member_line, "enum range end")?;
+                    let hi = eval_const_expr(&hi_expr, member_line)?;
+                    if hi < lo {
+                        return Err(err(member_line, format!("enum range for '{member}' is empty ({lo} > {hi})")));
+                    }
+                    if hi - lo > 65536 {
+                        return Err(err(member_line, format!("enum range for '{member}' is too large ({lo}..={hi})")));
+                    }
+                    for v in lo..=hi {
+                        labels.insert(v, member.clone());
+                    }
+                    ranged_next = Some(hi.checked_add(1).ok_or_else(|| err(member_line, "enum value overflow"))?);
+                    lo
+                } else {
+                    let src = self.tokens_to_src(&toks, Some((&name, &labels)))?;
+                    let expr = self.parse_expr_src(&src, member_line, "enum value")?;
+                    eval_const_expr(&expr, member_line)?
                 }
-                let src = self.tokens_to_src(&toks, Some((&name, &labels)))?;
-                let expr = self.parse_expr_src(&src, member_line, "enum value")?;
-                eval_const_expr(&expr, member_line)?
             } else {
                 next_value
             };
-            labels.insert(value, member);
-            next_value = value
-                .checked_add(1)
-                .ok_or_else(|| err(member_line, "enum value overflow"))?;
+            if let Some(nv) = ranged_next {
+                next_value = nv;
+            } else {
+                labels.insert(value, member);
+                next_value = value
+                    .checked_add(1)
+                    .ok_or_else(|| err(member_line, "enum value overflow"))?;
+            }
+            self.skip_all_attributes()?;
             if self.eat_sym(",") {
                 continue;
             }
@@ -3085,9 +4582,10 @@ impl Parser {
                 format!("enum '{name}' must declare at least one member"),
             ));
         }
+        self.skip_all_attributes()?;
         self.expect_sym(";", "after the enum definition")?;
         self.enums.insert(
-            name,
+            qualified,
             EnumDef {
                 prim,
                 endian,
@@ -3112,25 +4610,33 @@ impl Parser {
 
     /// Convert enum-typed fields to their underlying primitive (with
     /// labels) and reject names that are neither structs nor enums.
+    fn fixup_kind(
+        &self,
+        kind: &mut Kind,
+        enum_labels: &mut Option<HashMap<i128, String>>,
+        line: usize,
+    ) -> Result<(), TemplateError> {
+        let Kind::User(name) = kind.clone() else {
+            return Ok(());
+        };
+        if let Some(key) = self.find_enum_key(&name) {
+            let def = self.enums.get(&key).expect("find_enum_key checked").clone();
+            *kind = Kind::Prim(def.prim, def.endian);
+            *enum_labels = Some(def.labels);
+            return Ok(());
+        }
+        if let Some(key) = self.find_type_key(&name) {
+            *kind = Kind::User(key);
+            return Ok(());
+        }
+        Err(err(line, format!("unknown type '{name}'")))
+    }
+
     fn fixup_fields(&self, specs: &mut [FieldSpec]) -> Result<(), TemplateError> {
         for spec in specs.iter_mut() {
-            if let Kind::User(name) = spec.kind.clone() {
-                if let Some(def) = self.enums.get(&name) {
-                    spec.kind = Kind::Prim(def.prim, def.endian);
-                    spec.enum_labels = Some(def.labels.clone());
-                } else if !self.types.contains_key(&name) {
-                    return Err(err(spec.line, format!("unknown type '{name}'")));
-                }
-            }
+            self.fixup_kind(&mut spec.kind, &mut spec.enum_labels, spec.line)?;
             if let Some(pointee) = &mut spec.pointer {
-                if let Kind::User(name) = pointee.kind.clone() {
-                    if let Some(def) = self.enums.get(&name) {
-                        pointee.kind = Kind::Prim(def.prim, def.endian);
-                        pointee.enum_labels = Some(def.labels.clone());
-                    } else if !self.types.contains_key(&name) {
-                        return Err(err(spec.line, format!("unknown type '{name}'")));
-                    }
-                }
+                self.fixup_kind(&mut pointee.kind, &mut pointee.enum_labels, pointee.line)?;
             }
         }
         Ok(())
@@ -3153,6 +4659,7 @@ fn field_spec(
         repeat_count: None,
         repeat_eos: false,
         repeat_until: None,
+        repeat_while: None,
         condition,
         size: None,
         pos: None,
@@ -3162,9 +4669,26 @@ fn field_spec(
         enum_labels: None,
         valid: None,
         place: None,
+        overlay: false,
         pointer: None,
         line,
     }
+}
+
+/// Index of the ')' matching the '(' at `open`, if any.
+fn find_close_paren(toks: &[Token], open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for idx in open..toks.len() {
+        if toks[idx].is_sym("(") {
+            depth += 1;
+        } else if toks[idx].is_sym(")") {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
 }
 
 /// The end index (exclusive) of the unary expression starting at `start`:
@@ -4425,8 +5949,10 @@ Rec r;
         assert_eq!(tree.fields[3].offset, 11);
         assert_eq!(tree.fields[3].value, Some(TemplateValue::UInt(0xB1)));
 
-        let err = parse_hexpat("u8 x[$[0]];\n").unwrap_err();
-        assert!(err.message.contains("$[n]"), "{}", err.message);
+        // $[...] reads a byte at $ + offset (here: the count is byte 0).
+        let tree2 = parse_hexpat("u8 x[$[0]];\n").unwrap().apply(&[2u8, 9, 8]);
+        assert!(tree2.errors.is_empty(), "{:?}", tree2.errors);
+        assert_eq!(tree2.fields[0].children.len(), 2);
     }
 
     #[test]
@@ -4501,7 +6027,11 @@ Rec r;
 U u;
 ").is_ok());
 
-        let include = parse_hexpat("#include <std/mem.pat>
+        // Built-in <std/...> system includes are provided by the subset.
+        assert!(parse_hexpat("#include <std/mem.pat>
+u8 x;
+").is_ok());
+        let include = parse_hexpat("#include <no_such_dir/thing.pat>
 u8 x;
 ").unwrap_err();
         assert_eq!(include.line, 1);
@@ -4535,5 +6065,234 @@ S s;
             "{}",
             std_name.message
         );
+    }
+
+    #[test]
+    fn import_attributes_and_defines() {
+        let src = r##"
+#pragma endian little
+#include <std/mem>
+import std.mem;
+import type.time;
+#define MAGIC 0x2C
+#define TWICE(v) ((v) + (v))
+using Word = u32 [[format("x")]];
+struct S {
+  u8 tag [[comment("t")]];
+  if (tag == MAGIC) { u8 pair[TWICE(2)]; }
+  padding[2] [[color("FF0000")]];
+  Word w;
+} [[static]];
+S s;
+"##;
+        let data = [0x2C, 1, 2, 3, 4, 0, 0, 5, 0, 0, 0];
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.consumed, 11);
+        let s = &tree.fields[0];
+        assert_eq!(names(s), vec!["tag", "pair", "_pad_1", "w"]);
+        let pair = field(s, "pair");
+        assert_eq!(pair.children.len(), 4);
+        assert_eq!(pair.children[3].value, Some(TemplateValue::UInt(4)));
+        assert_eq!(field(s, "w").value, Some(TemplateValue::UInt(5)));
+    }
+
+    #[test]
+    fn fn_inlining_locals_namespaces_and_control_flow_error() {
+        let src = r##"
+struct H { u8 count; };
+fn PairSize(H h) { u32 n = h.count * 2; return n + 1; }
+namespace util { fn Triple(u32 v) { return v * 3; } }
+struct S { H h; u8 data[PairSize(h)]; u8 more[util::Triple(1)]; };
+S s;
+"##;
+        let data = [2u8, 10, 11, 12, 13, 14, 20, 21, 22];
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.consumed, 9);
+        let s = &tree.fields[0];
+        assert_eq!(field(s, "data").children.len(), 5);
+        assert_eq!(field(s, "more").children.len(), 3);
+        assert_eq!(field(s, "more").children[2].value, Some(TemplateValue::UInt(22)));
+
+        let bad = "fn Bad(u8 v) { if (v) return 1; return 0; }\nstruct S { u8 d[Bad(1)]; };\nS s;\n";
+        let err = parse_hexpat(bad).unwrap_err();
+        assert!(err.message.contains("Bad"), "{}", err.message);
+        assert!(err.message.contains("if"), "{}", err.message);
+    }
+
+    #[test]
+    fn match_inheritance_and_namespaced_types() {
+        let src = r##"
+struct Base { u8 tag; u32 size; };
+struct Small : Base { u8 extra; };
+struct Big : Base { u16 a; u16 b; };
+namespace ns { struct Inner { u8 v; }; enum Kind : u8 { One = 1 }; }
+struct S {
+  u8 kind;
+  match (kind) {
+    (1): Small s;
+    (2 | 3): Big b;
+    (_): u8 other;
+  }
+  ns::Inner inner;
+  if (kind == ns::Kind::One) { u8 flagged; }
+};
+S s;
+"##;
+        let tpl = parse_hexpat(src).unwrap();
+        let data1 = [1u8, 9, 1, 0, 0, 0, 7, 8, 6];
+        let tree1 = tpl.apply(&data1);
+        assert!(tree1.errors.is_empty(), "{:?}", tree1.errors);
+        let s1 = &tree1.fields[0];
+        assert_eq!(names(s1), vec!["kind", "s", "inner", "flagged"]);
+        let small = field(s1, "s");
+        assert_eq!(names(small), vec!["tag", "size", "extra"]);
+        assert_eq!(field(small, "extra").value, Some(TemplateValue::UInt(7)));
+        let data3 = [3u8, 9, 1, 0, 0, 0, 1, 2, 3, 4, 8];
+        let tree3 = tpl.apply(&data3);
+        assert!(tree3.errors.is_empty(), "{:?}", tree3.errors);
+        let s3 = &tree3.fields[0];
+        assert_eq!(names(s3), vec!["kind", "b", "inner"]);
+        assert_eq!(field(field(s3, "b"), "a").value, Some(TemplateValue::UInt(0x0201)));
+        let tree9 = tpl.apply(&[9u8, 42, 8]);
+        assert!(tree9.errors.is_empty(), "{:?}", tree9.errors);
+        let s9 = &tree9.fields[0];
+        assert_eq!(names(s9), vec!["kind", "other", "inner"]);
+        assert_eq!(field(s9, "other").value, Some(TemplateValue::UInt(42)));
+    }
+
+    #[test]
+    fn enum_ranges_and_unsized_arrays() {
+        let src = r##"
+enum E : u8 { A = 0 ... 2, B, C = 0x10 };
+struct S { E e; char name[]; u8 rest[]; };
+S s;
+"##;
+        let tpl = parse_hexpat(src).unwrap();
+        let tree = tpl.apply(&[2u8, b'a', b'b', 0, 9, 8, 7]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.consumed, 7);
+        let s = &tree.fields[0];
+        let e = field(s, "e");
+        assert_eq!(e.enum_label.as_deref(), Some("A"));
+        assert_eq!(field(s, "name").value, Some(TemplateValue::Str("ab".to_string())));
+        let rest = field(s, "rest");
+        assert_eq!(rest.children.len(), 3);
+        assert_eq!(rest.children[2].value, Some(TemplateValue::UInt(7)));
+        let tree2 = tpl.apply(&[3u8, 0]);
+        assert!(tree2.errors.is_empty(), "{:?}", tree2.errors);
+        let e2 = field(&tree2.fields[0], "e");
+        assert_eq!(e2.enum_label.as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn while_arrays_peek_and_std_math() {
+        let src = r##"
+struct S {
+  u8 head[std::math::pow(2, 2)];
+  u8 blocks[while (std::mem::read_unsigned($, 1) != 0xFF)];
+  u8 term;
+  u8 peeked[std::math::min(2, 3)];
+  char sig[std::mem::read_unsigned($, 1)];
+};
+S s;
+"##;
+        // The peeked count byte (3) is itself the first sig byte.
+        let data = [1u8, 2, 3, 4, 10, 20, 0xFF, 7, 8, 3, b'x', b'y'];
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.consumed, 12);
+        let s = &tree.fields[0];
+        assert_eq!(field(s, "head").children.len(), 4);
+        let blocks = field(s, "blocks");
+        assert_eq!(blocks.children.len(), 2);
+        assert_eq!(blocks.children[0].value, Some(TemplateValue::UInt(10)));
+        assert_eq!(field(s, "term").value, Some(TemplateValue::UInt(0xFF)));
+        assert_eq!(field(s, "peeked").children.len(), 2);
+        assert_eq!(field(s, "sig").value, Some(TemplateValue::Str("\u{3}xy".to_string())));
+        let src2 = "struct S { u8 rest[while (!std::mem::eof())]; };\nS s;\n";
+        let tree2 = parse_hexpat(src2).unwrap().apply(&[5u8, 6, 7]);
+        assert!(tree2.errors.is_empty(), "{:?}", tree2.errors);
+        assert_eq!(field(&tree2.fields[0], "rest").children.len(), 3);
+        let src3 = "struct S { u8 a; u8 b[$[0] == 0xBB ? 1 : 0]; u8 c[addressof(a) == 0 ? 1 : 0]; };\nS s;\n";
+        let tree3 = parse_hexpat(src3).unwrap().apply(&[0xAAu8, 0xBB, 5, 6]);
+        assert!(tree3.errors.is_empty(), "{:?}", tree3.errors);
+        let s3 = &tree3.fields[0];
+        assert_eq!(field(s3, "b").children[0].value, Some(TemplateValue::UInt(0xBB)));
+        assert_eq!(field(s3, "c").children[0].value, Some(TemplateValue::UInt(5)));
+    }
+
+    #[test]
+    fn sizeof_user_type_and_no_unique_address_overlay() {
+        let src = r##"
+struct Fixed { u32 a; u16 b; };
+struct S {
+  u8 all[std::mem::size()] [[no_unique_address, hidden]];
+  Fixed f;
+  padding[sizeof(Fixed) - 4];
+  u8 tail;
+};
+S s;
+"##;
+        let data = [1u8, 0, 0, 0, 2, 0, 0, 0, 9];
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.consumed, 9);
+        let s = &tree.fields[0];
+        assert_eq!(field(s, "all").children.len(), 9);
+        let f = field(s, "f");
+        assert_eq!(f.offset, 0);
+        assert_eq!(field(f, "a").value, Some(TemplateValue::UInt(1)));
+        assert_eq!(field(s, "tail").value, Some(TemplateValue::UInt(9)));
+    }
+
+    #[test]
+    fn break_guard_skips_rest_of_struct() {
+        let src = "struct S { u8 id; if (id == 0x3B) break; u8 rest; };\nS s;\n";
+        let tpl = parse_hexpat(src).unwrap();
+        let stopped = tpl.apply(&[0x3Bu8]);
+        assert!(stopped.errors.is_empty(), "{:?}", stopped.errors);
+        assert_eq!(names(&stopped.fields[0]), vec!["id"]);
+        assert_eq!(stopped.consumed, 1);
+        let full = tpl.apply(&[1u8, 7]);
+        assert!(full.errors.is_empty(), "{:?}", full.errors);
+        assert_eq!(names(&full.fields[0]), vec!["id", "rest"]);
+        assert_eq!(field(&full.fields[0], "rest").value, Some(TemplateValue::UInt(7)));
+    }
+
+    #[test]
+    fn scoped_builtin_and_generic_types() {
+        let src = r##"
+struct S {
+  type::Magic<"GIF"> magic;
+  type::time32_t when;
+  type::Size<u32> sz;
+  type::GUID guid;
+};
+S s;
+"##;
+        let mut data = Vec::new();
+        data.extend_from_slice(b"GIF");
+        data.extend_from_slice(&1000u32.to_le_bytes());
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&[0xA0u8; 16]);
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.consumed, 27);
+        let s = &tree.fields[0];
+        assert_eq!(field(s, "magic").value, Some(TemplateValue::Bytes(b"GIF".to_vec())));
+        assert_eq!(field(s, "when").value, Some(TemplateValue::UInt(1000)));
+        assert_eq!(field(s, "sz").value, Some(TemplateValue::UInt(1)));
+        assert_eq!(field(s, "guid").len, 16);
+    }
+
+    #[test]
+    fn call_and_assignment_statements_are_parsed_and_ignored() {
+        let src = "struct S { u8 a; std::error(\"nope\"); g = 5; u8 b; };\nS s;\n";
+        let tree = parse_hexpat(src).unwrap().apply(&[1u8, 2]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(names(&tree.fields[0]), vec!["a", "b"]);
+        assert_eq!(tree.consumed, 2);
     }
 }

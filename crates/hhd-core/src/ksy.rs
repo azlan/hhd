@@ -1329,6 +1329,7 @@ fn compile_instance(
                     repeat_count: None,
                     repeat_eos: false,
                     repeat_until: None,
+                    repeat_while: None,
                     condition: None,
                     size: None,
                     pos: None,
@@ -1338,6 +1339,7 @@ fn compile_instance(
                     enum_labels: None,
                     valid: None,
                     place: None,
+            overlay: false,
                     pointer: None,
                     line,
                 });
@@ -1367,6 +1369,7 @@ fn compile_instance(
             repeat_count: None,
             repeat_eos: false,
             repeat_until: None,
+            repeat_while: None,
             condition,
             size: None,
             pos: None,
@@ -1376,6 +1379,7 @@ fn compile_instance(
             enum_labels,
             valid: None,
             place: None,
+            overlay: false,
             pointer: None,
             line,
         });
@@ -1879,6 +1883,7 @@ fn compile_field(
         repeat_count,
         repeat_eos,
         repeat_until,
+        repeat_while: None,
         condition,
         size: user_size,
         pos: None,
@@ -1888,6 +1893,7 @@ fn compile_field(
         enum_labels,
         valid,
         place: None,
+                    overlay: false,
         pointer: None,
         line,
     })
