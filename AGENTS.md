@@ -378,7 +378,9 @@ full DOS/Mac/EBCDIC charset tables, data comparison (Ctrl+K, F6),
 and the Options dialog
 (Extras > Options, Ctrl+Alt+O: General/View/Format/Data-inspector/
 Export pages editing a draft Settings copy, persisted per frontend
-(hhd.jsonc)).
+(hhd.jsonc)). Binary templates: own line-oriented DSL plus a Kaitai
+Struct `.ksy` front-end (YAML subset, expression subset) in hhd-core,
+exposed as `hhd-cli template <file> <template>`; GUI tree pane in hhd-win32.
 Remaining known gap vs HxD: disk editor (not planned). RAM editor
 is implemented in both frontends (see HxD behaviour model).
 

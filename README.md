@@ -52,6 +52,13 @@ serves as proof the backend needs no GUI.
   tiled synchronized panes); file tools (Split, Concatenate, secure
   Wipe/Shredder).
 
+- **Binary templates:** decode structured formats with the built-in
+  line-oriented DSL or Kaitai Struct `.ksy` files (hand-written YAML subset,
+  no extra dependencies): field tree with offsets, enums, switch types,
+  `contents` validation, `repeat: expr|eos|until` arrays, `valid` checks and
+  scope-aware expressions (`_root`, `_parent`, `_index`, `_io.size`).
+  Exposed through `hhd-cli template file.bin format.ksy`.
+
 - **Encodings:** full Windows-1252, DOS (CP437), MacRoman and EBCDIC (CP037)
   tables — cross-checked against HxD captures.
 
@@ -119,6 +126,7 @@ hhd-cli checksum big.iso                    # all digests (or one algorithm by n
 hhd-cli find file.bin "DE AD ?F"            # hex pattern, offsets as 0x...
 hhd-cli stats file.bin                      # byte frequencies + entropy
 hhd-cli dump file.bin [bytes-per-row]       # hex dump of the first 4 KiB
+hhd-cli template file.bin format.ksy        # decode with a .ksy (or the built-in DSL, any extension)
 ```
 
 ## Usage
