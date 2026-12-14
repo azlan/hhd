@@ -328,6 +328,9 @@ pub struct App {
     pub mouse_dragging: bool,
     pub hover_btn: i32,
     pub startup_readonly: bool,
+    /// `--template <file>` CLI argument, applied after the window
+    /// is created (the pane controls must exist first).
+    pub startup_template: Option<std::path::PathBuf>,
     // Options-dialog state mirrored from Settings
     pub open_maximized: bool,
     pub parallel_instances: bool,
@@ -522,6 +525,7 @@ impl App {
             mouse_dragging: false,
             hover_btn: 0,
             startup_readonly: std::env::args().any(|a| a == "--readonly"),
+            startup_template: None,
             open_maximized: saved.open_maximized,
             parallel_instances: saved.parallel_instances,
             config_mode: saved.config_mode.clone(),
@@ -4537,8 +4541,28 @@ fn main() {
         register_class("HHDInspector", Some(editor::inspector_wndproc), false);
         register_class("HHDSplitter", Some(editor::splitter_wndproc), false);
 
-        let initial: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).filter(|p| p.is_file()).collect();
+        // CLI: [--readonly] [--template <file>] [files...]
+        let mut initial: Vec<PathBuf> = Vec::new();
+        let mut startup_template: Option<PathBuf> = None;
+        {
+            let mut args = std::env::args().skip(1);
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--template" => startup_template = args.next().map(PathBuf::from),
+                    _ if arg.starts_with("--template=") => {
+                        startup_template = Some(PathBuf::from(&arg["--template=".len()..]));
+                    }
+                    _ => {
+                        let p = PathBuf::from(arg);
+                        if p.is_file() {
+                            initial.push(p);
+                        }
+                    }
+                }
+            }
+        }
         let mut app = Box::new(App::new(initial));
+        app.startup_template = startup_template;
         let accel = build_accelerators();
         app.accel = accel;
         let app_ptr = Box::into_raw(app);
@@ -4601,6 +4625,9 @@ fn main() {
         if hwnd.is_null() {
             drop(Box::from_raw(app_ptr));
             return;
+        }
+        if let Some(tpl) = (*app_ptr).startup_template.clone() {
+            (*app_ptr).load_template_path(hwnd, tpl);
         }
         let show_cmd = if start_maximized { SW_SHOWMAXIMIZED } else { SW_SHOW };
         let showing = ShowWindow(hwnd, show_cmd);
