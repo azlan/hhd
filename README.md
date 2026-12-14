@@ -59,6 +59,8 @@ serves as proof the backend needs no GUI.
   `contents` validation, `repeat: expr|eos|until` arrays, `valid` checks and
   scope-aware expressions (`_root`, `_parent`, `_index`, `_io.size`).
   Exposed through `hhd-cli template file.bin format.ksy`.
+  A set of ready-made templates for common formats ships in `templates/`
+  (see `templates/README.md`).
 
 - **Encodings:** full Windows-1252, DOS (CP437), MacRoman and EBCDIC (CP037)
   tables — cross-checked against HxD captures.

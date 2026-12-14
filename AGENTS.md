@@ -87,7 +87,8 @@ Pinned deps (do not casually upgrade): `rfd` 0.15, `iced-x86` 1.21+,
    (Windows: `taskkill /IM hhd.exe /F` before rebuilding).
 3. One archive per platform — `hhd-vX-windows-x64.zip` and
    `hhd-vX-linux-x64.tar.gz` — each containing only the frontend
-   binary, `hhd-cli`, `README.md` and `LICENSE-MIT`
+   binary, `hhd-cli`, `README.md`, `LICENSE-MIT` and the `templates/`
+   folder (our own .ksy templates + its README)
    (Linux tarball: files under a top-level `hhd-vX-linux-x64/` folder,
    binaries mode 755 so exec bits survive). Do **not** also upload
    `README.md`/`LICENSE-*` as standalone release assets — they are

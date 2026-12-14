@@ -19,6 +19,9 @@ install -Dm644 packaging/hhd-icon.png \
     "$PREFIX/share/icons/hicolor/256x256/apps/hhd.png"
 install -Dm644 packaging/hhd.desktop \
     "$PREFIX/share/applications/hhd.desktop"
+for tpl in templates/*.ksy; do
+    install -Dm644 "$tpl" "$PREFIX/share/hhd/templates/$(basename "$tpl")"
+done
 
 if command -v gtk-update-icon-cache >/dev/null; then
     gtk-update-icon-cache -q "$PREFIX/share/icons/hicolor" || true
