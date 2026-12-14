@@ -1337,6 +1337,8 @@ fn compile_instance(
                     contents: None,
                     enum_labels: None,
                     valid: None,
+                    place: None,
+                    pointer: None,
                     line,
                 });
             }
@@ -1373,6 +1375,8 @@ fn compile_instance(
             contents: None,
             enum_labels,
             valid: None,
+            place: None,
+            pointer: None,
             line,
         });
     }
@@ -1883,6 +1887,8 @@ fn compile_field(
         contents,
         enum_labels,
         valid,
+        place: None,
+        pointer: None,
         line,
     })
 }

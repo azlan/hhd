@@ -57,6 +57,34 @@
 //!   (`u16 grid[rows][cols];`) are flattened to one element list with
 //!   the written type name preserved. Anonymous `padding[N];` decodes
 //!   as raw bytes under a generated name (`_pad_1`, `_pad_2`, ...).
+//! - Placement: `Type name @ expr;` (also on arrays, structs, pointers
+//!   and `padding[N] @ expr;`) seeks before decoding. The expression
+//!   is absolute within the current stream (stream base + value; base 0
+//!   at the top level), and after decoding the cursor continues right
+//!   after the decoded bytes - this engine's documented choice, which
+//!   differs from ImHex calculated pointers inside a struct (those do
+//!   not contribute to the struct's size there). An out-of-bounds
+//!   placement is a field error node, like other out-of-bounds reads.
+//! - Pointers (real ImHex syntax `Type *name : PtrType @ expr;`, plus
+//!   the shorthands `Type *name @ expr;` and `Type *name;` with a
+//!   default `u32` storage type): the integer storage (the `: PtrType`
+//!   type, in the current endianness unless prefixed `le`/`be`) is
+//!   decoded at the field's own (possibly placed) offset and its value
+//!   is a stream-relative target offset. The node carries that stored
+//!   address as its value (expressions see the address) and one child
+//!   '*name' decoded at the target; the cursor advances past the
+//!   storage only. A bad target (past the end, negative) errors the
+//!   child, not the pointer. Pointer-to-pointer and expression
+//!   dereference (`*p`, `p->field`) are deferred.
+//! - Type aliases: `using Alias = [le|be] Type;` (chains allowed;
+//!   alias targets may be built-ins, enums or structs) and the forward
+//!   declaration `using Name;`. Aliases are file-global wherever the
+//!   statement appears and are usable as any field type, enum base,
+//!   bitfield member type, pointer (pointee or storage) type and in
+//!   `sizeof(...)` for built-in targets.
+//! - `$` in expressions is the current stream-relative offset
+//!   (`_io.pos` here), evaluated at the field/seek point; `$[n]`
+//!   byte reads are deferred.
 //! - Conditionals: `if (expr) { ... }` blocks, single-statement forms
 //!   (`if (expr) u8 x;`), `else if` chains and `else`, at the top level
 //!   and inside structs. Branch fields get the branch condition (with
@@ -76,24 +104,20 @@
 //! their written dimensions (`u8[4]`, `Point[count]`).
 //!
 //! Deliberately deferred (each produces a clear parse error naming the
-//! construct and its line): placement ('Type var @ offset;') and
-//! pointers ('*' declarators, '$'), 'match' statements, other
-//! preprocessor directives besides '#pragma endian' /
-//! '#pragma bitfield_order' / '#include "..."', angle-bracket system
-//! includes, the rest of the standard library ('std::...' names and
-//! functions beyond the tiny subset above), user functions
-//! ('fn'/'auto'), loops and other statements, namespaces and scoped
-//! type names, templates/generics ('Type<...>'), attributes
-//! ('[[...]]', including '[[left_to_right]]'), 'using' aliases,
-//! field initializers/assignments, unsized arrays ('Type x[];'),
-//! enum ranges ('A = 0x00 ... 0x7F'), 96/128-bit integers and
-//! 'sizeof(UserType)' (the engine's integer primitives are at most
-//! 8 bytes; 'sizeof(builtin)' is supported). Bitfield approximations:
-//! nested bitfields and regular interleaved fields start at the next
-//! byte boundary, and a bitfield's size rounds up to whole bytes.
-//! Because placement is deferred, endian-prefixed non-struct types must
-//! be declared sequentially (inside a struct or at the top level), not
-//! placed with `@`.
+//! construct and its line): 'match' statements, other preprocessor
+//! directives besides '#pragma endian' / '#pragma bitfield_order' /
+//! '#include "..."', angle-bracket system includes, the rest of the
+//! standard library ('std::...' names and functions beyond the tiny
+//! subset above), user functions ('fn'/'auto'), loops and other
+//! statements, namespaces and scoped type names, templates/generics
+//! ('Type<...>'), attributes ('[[...]]', including
+//! '[[left_to_right]]'), field initializers/assignments, unsized
+//! arrays ('Type x[];'), enum ranges ('A = 0x00 ... 0x7F'), 96/128-bit
+//! integers and 'sizeof(UserType)' (the engine's integer primitives
+//! are at most 8 bytes; 'sizeof(builtin)' and alias-to-built-in are
+//! supported). Bitfield approximations: nested bitfields and regular
+//! interleaved fields start at the next byte boundary, a bitfield's
+//! size rounds up to whole bytes, and bit slices cannot be placed.
 
 use crate::expr::{parse_expr, Env, Value as ExprValue};
 use crate::inspector::Endian;
@@ -714,6 +738,15 @@ struct EnumDef {
     labels: HashMap<i128, String>,
 }
 
+/// A `using` alias: `using Name = [le|be] Target;`, or the forward
+/// declaration `using Name;` (target `None`) fulfilled by a later
+/// struct/union/bitfield/enum definition of that name.
+#[derive(Debug, Clone)]
+struct AliasDef {
+    target: Option<String>,
+    endian: Option<Endian>,
+}
+
 /// Classification of a written type name.
 #[derive(Debug, Clone)]
 enum TyInfo {
@@ -820,6 +853,9 @@ struct Parser {
     types: HashMap<String, TypeDef>,
     type_order: Vec<String>,
     enums: HashMap<String, EnumDef>,
+    /// `using` type aliases (pre-scanned plus registered as parsed, for
+    /// aliases contributed by included files).
+    aliases: HashMap<String, AliasDef>,
     /// Enum names from a pre-scan, for forward references in messages.
     enum_names: HashSet<String>,
     pad_counter: usize,
@@ -854,6 +890,7 @@ impl Parser {
             types: HashMap::new(),
             type_order: Vec::new(),
             enums: HashMap::new(),
+            aliases: HashMap::new(),
             enum_names: HashSet::new(),
             pad_counter: 0,
             anon_counter: 0,
@@ -867,7 +904,7 @@ impl Parser {
         }
     }
 
-    fn prescan(&mut self) {
+    fn prescan(&mut self) -> Result<(), TemplateError> {
         for w in self.toks.windows(2) {
             if let (Some(name), Some(next)) = (w[0].ident(), w[1].ident()) {
                 if name == "enum" {
@@ -875,6 +912,155 @@ impl Parser {
                 }
             }
         }
+        // Pre-scan 'using' aliases so they are usable before their
+        // definition point as well (aliases spliced in later by
+        // #include are registered when their statement is parsed).
+        let mut i = 0usize;
+        while i < self.toks.len() {
+            if self.toks[i].ident() == Some("using") {
+                let line = self.toks[i].line;
+                let name_at = |j: usize| {
+                    self.toks.get(j).and_then(|t| t.ident()).map(|s| s.to_string())
+                };
+                // Forward declaration: using Name ;
+                if let (Some(name), true) = (
+                    name_at(i + 1),
+                    self.toks.get(i + 2).is_some_and(|t| t.is_sym(";")),
+                ) {
+                    self.register_alias(name, None, None, line)?;
+                    i += 3;
+                    continue;
+                }
+                // Definition: using Name = [le|be] Target ;
+                if let Some(name) = name_at(i + 1) {
+                    if self.toks.get(i + 2).is_some_and(|t| t.is_sym("=")) {
+                        let mut j = i + 3;
+                        let mut endian = None;
+                        if let Some(word) = name_at(j).filter(|w| w == "le" || w == "be") {
+                            endian = Some(if word == "le" {
+                                Endian::Little
+                            } else {
+                                Endian::Big
+                            });
+                            j += 1;
+                        }
+                        if let (Some(target), true) = (
+                            name_at(j),
+                            self.toks.get(j + 1).is_some_and(|t| t.is_sym(";")),
+                        ) {
+                            self.register_alias(name, Some(target), endian, line)?;
+                            i = j + 2;
+                            continue;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Register a 'using' alias. Re-registering the same alias (the
+    /// pre-scan plus the parsed statement) is fine; a forward
+    /// declaration may be upgraded by its definition (or vice versa).
+    fn register_alias(
+        &mut self,
+        name: String,
+        target: Option<String>,
+        endian: Option<Endian>,
+        line: usize,
+    ) -> Result<(), TemplateError> {
+        if let Some(existing) = self.aliases.get(&name) {
+            let same = existing.target == target && existing.endian == endian;
+            let upgrade = existing.target.is_none() && target.is_some();
+            let redundant_forward = existing.target.is_some() && target.is_none();
+            if same || upgrade || redundant_forward {
+                if upgrade {
+                    self.aliases
+                        .insert(name, AliasDef { target, endian });
+                }
+                return Ok(());
+            }
+            return Err(err(line, format!("duplicate 'using' alias '{name}'")));
+        }
+        self.aliases.insert(name, AliasDef { target, endian });
+        Ok(())
+    }
+
+    /// Resolve a name through the 'using' alias chain to (ultimate
+    /// type name, forced endianness from the chain), or None when the
+    /// name is not an alias. A chain ending at a forward-declared name
+    /// resolves to that name itself.
+    fn resolve_alias(
+        &self,
+        name: &str,
+        line: usize,
+    ) -> Result<Option<(String, Option<Endian>)>, TemplateError> {
+        if !self.aliases.contains_key(name) {
+            return Ok(None);
+        }
+        let mut visited: Vec<String> = Vec::new();
+        let mut current = name.to_string();
+        let mut endian: Option<Endian> = None;
+        loop {
+            if visited.contains(&current) {
+                return Err(err(
+                    line,
+                    format!(
+                        "type alias cycle detected at '{current}' (chain: {})",
+                        visited.join(" -> ")
+                    ),
+                ));
+            }
+            visited.push(current.clone());
+            let Some(def) = self.aliases.get(&current) else {
+                return Ok(Some((current, endian)));
+            };
+            if endian.is_none() {
+                endian = def.endian;
+            }
+            match &def.target {
+                Some(target) => current = target.clone(),
+                None => return Ok(Some((current, endian))),
+            }
+        }
+    }
+
+    fn alias_ultimate(&self, name: &str) -> Option<String> {
+        self.resolve_alias(name, 0).ok().flatten().map(|(ult, _)| ult)
+    }
+
+    /// Classify a written type name, resolving 'using' aliases first.
+    /// Returns the classification plus any alias-forced endianness.
+    fn classify_named(
+        &self,
+        name: &str,
+        line: usize,
+    ) -> Result<(TyInfo, Option<Endian>), TemplateError> {
+        match self.resolve_alias(name, line)? {
+            Some((ultimate, endian)) => Ok((classify_type(&ultimate, line)?, endian)),
+            None => Ok((classify_type(name, line)?, None)),
+        }
+    }
+
+    /// Byte size of an alias whose ultimate target is a built-in type.
+    fn alias_builtin_size(&self, name: &str) -> Option<i128> {
+        builtin_type_size(&self.alias_ultimate(name)?)
+    }
+
+    /// Reject a type definition whose name collides with a completed
+    /// 'using' alias; a forward-declared alias is fulfilled by it.
+    fn claim_type_name(&mut self, name: &str, line: usize) -> Result<(), TemplateError> {
+        if let Some(def) = self.aliases.get(name) {
+            if def.target.is_some() {
+                return Err(err(
+                    line,
+                    format!("duplicate type name '{name}': already defined by a 'using' alias"),
+                ));
+            }
+            self.aliases.remove(name);
+        }
+        Ok(())
     }
 
     fn peek(&self) -> &Token {
@@ -1169,7 +1355,10 @@ impl Parser {
                         .map(|(value, _)| *value);
                 }
             }
-            let def = parser.enums.get(enum_name)?;
+            let ultimate = parser
+                .alias_ultimate(enum_name)
+                .unwrap_or_else(|| enum_name.to_string());
+            let def = parser.enums.get(&ultimate)?;
             def.labels
                 .iter()
                 .find(|(_, label)| label.as_str() == member)
@@ -1243,8 +1432,10 @@ impl Parser {
                                 match (ident_at(i + 2), last.as_str()) {
                                     (Some("mem"), "size_of") => {
                                         if sym_at(i + 5, "(") && sym_at(i + 7, ")") {
-                                            if let Some(size) =
-                                                ident_at(i + 6).and_then(builtin_type_size)
+                                            if let Some(size) = ident_at(i + 6).and_then(|n| {
+                                                builtin_type_size(n)
+                                                    .or_else(|| self.alias_builtin_size(n))
+                                            })
                                             {
                                                 out.push_str(&format!("{size} "));
                                                 i += 8;
@@ -1253,6 +1444,10 @@ impl Parser {
                                             if let Some(arg) = ident_at(i + 6) {
                                                 if self.types.contains_key(arg)
                                                     || self.enums.contains_key(arg)
+                                                    || self.alias_ultimate(arg).is_some_and(|u| {
+                                                        self.types.contains_key(&u)
+                                                            || self.enums.contains_key(&u)
+                                                    })
                                                 {
                                                     return Err(err(
                                                         tok.line,
@@ -1290,7 +1485,9 @@ impl Parser {
                     // sizeof(builtin) / size_of(builtin) give the byte size;
                     // sizeof(UserType) is deferred with a clear error.
                     if (name == "sizeof" || name == "size_of") && sym_at(i + 1, "(") {
-                        if let Some(size) = ident_at(i + 2).and_then(builtin_type_size) {
+                        if let Some(size) = ident_at(i + 2).and_then(|n| {
+                            builtin_type_size(n).or_else(|| self.alias_builtin_size(n))
+                        }) {
                             if sym_at(i + 3, ")") {
                                 out.push_str(&format!("{size} "));
                                 i += 4;
@@ -1299,7 +1496,11 @@ impl Parser {
                         }
                         if let Some(arg) = ident_at(i + 2) {
                             if sym_at(i + 3, ")")
-                                && (self.types.contains_key(arg) || self.enums.contains_key(arg))
+                                && (self.types.contains_key(arg)
+                                    || self.enums.contains_key(arg)
+                                    || self.alias_ultimate(arg).is_some_and(|u| {
+                                        self.types.contains_key(&u) || self.enums.contains_key(&u)
+                                    }))
                             {
                                 return Err(err(
                                     tok.line,
@@ -1381,10 +1582,13 @@ impl Parser {
                         continue;
                     }
                     "$" => {
-                        return Err(err(
-                            tok.line,
-                            "'$' (current address) is not supported in this hexpat subset yet",
-                        ))
+                        if toks.get(i + 1).is_some_and(|t| t.is_sym("[")) {
+                            return Err(err(
+                                tok.line,
+                                "'$[n]' byte reads through '$' are not supported in this hexpat subset yet (deferred); '$' alone is the current offset",
+                            ));
+                        }
+                        out.push_str("_io.pos ");
                     }
                     "..." => {
                         return Err(err(
@@ -1578,9 +1782,7 @@ impl Parser {
                 "namespace" => {
                     return Err(err(tok.line, "namespaces are not supported in this hexpat subset yet (deferred)"))
                 }
-                "using" => {
-                    return Err(err(tok.line, "'using' type aliases are not supported in this hexpat subset yet (deferred)"))
-                }
+                "using" => self.parse_using_stmt()?,
                 "fn" | "auto" => {
                     return Err(err(tok.line, "functions are not supported in this hexpat subset yet (deferred)"))
                 }
@@ -1608,10 +1810,10 @@ impl Parser {
                 return Err(err(tok.line, "pointers ('*') are not supported in this hexpat subset yet (deferred)"))
             }
             TokKind::Sym(s) if s == "$" => {
-                return Err(err(tok.line, "'$' (current address) is not supported in this hexpat subset yet (deferred)"))
+                return Err(err(tok.line, "'$' assignment statements are not supported in this hexpat subset yet (deferred)"))
             }
             TokKind::Sym(s) if s == "@" => {
-                return Err(err(tok.line, "placement with '@' is not supported in this hexpat subset yet (deferred); declare fields sequentially"))
+                return Err(err(tok.line, "unexpected '@' (placement follows a field declaration)"))
             }
             TokKind::Sym(s) if s == "}" => {
                 return Err(err(tok.line, "expected a declaration, found '}'"))
@@ -1691,6 +1893,64 @@ impl Parser {
         Ok(())
     }
 
+    /// `using Alias = [le|be] Type;` or forward `using Name;`.
+    fn parse_using_stmt(&mut self) -> Result<(), TemplateError> {
+        self.bump(); // 'using'
+        let (name, name_line) = self.expect_ident("an alias name after 'using'")?;
+        self.check_name(&name, name_line, "alias")?;
+        if self.types.contains_key(&name) || self.enums.contains_key(&name) {
+            return Err(err(
+                name_line,
+                format!("duplicate type name '{name}': a type with this name is already defined"),
+            ));
+        }
+        if self.eat_sym(";") {
+            return self.register_alias(name, None, None, name_line);
+        }
+        self.expect_sym("=", "after the alias name in a 'using' declaration")?;
+        let mut endian = None;
+        if self.at_ident("le") || self.at_ident("be") {
+            let word = self.bump().text();
+            endian = Some(if word == "le" {
+                Endian::Little
+            } else {
+                Endian::Big
+            });
+            if self.peek().ident().is_none() {
+                let tok = self.peek().clone();
+                return Err(err(
+                    tok.line,
+                    format!(
+                        "expected a target type name after '{word}' in the 'using' declaration, found '{}'",
+                        tok.text()
+                    ),
+                ));
+            }
+        }
+        let (target, target_line) =
+            self.expect_ident("a target type name in the 'using' declaration")?;
+        if target == "padding" {
+            return Err(err(
+                target_line,
+                "'padding' cannot be used as a 'using' alias target",
+            ));
+        }
+        if self.at_sym("*") {
+            return Err(err(
+                target_line,
+                "pointer types cannot be aliased with 'using' in this subset yet (deferred); declare the pointer field directly",
+            ));
+        }
+        if self.at_sym("<") {
+            return Err(err(
+                target_line,
+                format!("generic alias target '{target}<...>' is not supported in this hexpat subset yet (deferred)"),
+            ));
+        }
+        self.expect_sym(";", "after the 'using' declaration")?;
+        self.register_alias(name, Some(target), endian, target_line)
+    }
+
     fn parse_padding(&mut self, cond_stack: &[String]) -> Result<FieldSpec, TemplateError> {
         let line = self.bump().line; // 'padding'
         let dims = self.parse_dims_impl()?;
@@ -1702,8 +1962,9 @@ impl Parser {
         let name = format!("_pad_{}", self.pad_counter);
         let type_name = format!("padding{suffix}");
         let condition = self.build_condition(cond_stack, line)?;
+        let place = self.parse_placement()?;
         self.expect_sym(";", "after the padding declaration")?;
-        Ok(field_spec(
+        let mut spec = field_spec(
             name,
             type_name,
             Kind::Bytes {
@@ -1713,7 +1974,96 @@ impl Parser {
             None,
             condition,
             line,
-        ))
+        );
+        spec.place = place;
+        Ok(spec)
+    }
+
+    /// Parse an `@ expr` placement if present (current token is `@`).
+    /// The expression runs to the next top-level `,`, `;` or `}`.
+    fn parse_placement(&mut self) -> Result<Option<crate::expr::Expr>, TemplateError> {
+        if !self.at_sym("@") {
+            return Ok(None);
+        }
+        let at_line = self.bump().line;
+        let toks = self.collect_until(&[",", ";", "}"])?;
+        if toks.is_empty() {
+            return Err(err(at_line, "expected an offset expression after '@'"));
+        }
+        let src = self.tokens_to_src(&toks, None)?;
+        Ok(Some(self.parse_expr_src(&src, at_line, "placement offset")?))
+    }
+
+    /// Parse a pointer storage type ` : [le|be] Type` (current token
+    /// is `:`). Only integer storage types are accepted.
+    fn parse_pointer_type(&mut self) -> Result<(Prim, Endian, String), TemplateError> {
+        self.bump(); // ':'
+        let mut explicit_endian: Option<Endian> = None;
+        if self.at_ident("le") || self.at_ident("be") {
+            let word = self.bump().text();
+            explicit_endian = Some(if word == "le" {
+                Endian::Little
+            } else {
+                Endian::Big
+            });
+            if self.peek().ident().is_none() {
+                let tok = self.peek().clone();
+                return Err(err(
+                    tok.line,
+                    format!(
+                        "expected a pointer storage type after '{word}', found '{}'",
+                        tok.text()
+                    ),
+                ));
+            }
+        }
+        let (name, name_line) = self.expect_ident("a pointer storage type after ':'")?;
+        let (ty, alias_endian) = self.classify_named(&name, name_line)?;
+        let prim = match ty {
+            TyInfo::Prim(p @ (Prim::UInt(_) | Prim::Int(_))) => p,
+            _ => {
+                return Err(err(
+                    name_line,
+                    format!("pointer storage type '{name}' must be an integer type (write e.g. ': u32')"),
+                ))
+            }
+        };
+        let endian = explicit_endian.or(alias_endian).unwrap_or(self.endian);
+        let display = if explicit_endian.is_some() && endian != self.endian {
+            format!("{name}{}", if endian == Endian::Little { "le" } else { "be" })
+        } else {
+            name
+        };
+        Ok((prim, endian, display))
+    }
+
+    /// Wrap a pointee prototype spec as a pointer field: the storage
+    /// spec carries the pointer's own condition/placement; the pointee
+    /// keeps only its type, dimensions and (later) enum labels.
+    fn make_pointer_spec(
+        &self,
+        mut pointee: FieldSpec,
+        ptr_type: Option<(Prim, Endian, String)>,
+        place: Option<crate::expr::Expr>,
+        line: usize,
+    ) -> FieldSpec {
+        let (prim, endian, display) =
+            ptr_type.unwrap_or((Prim::UInt(4), self.endian, "u32".to_string()));
+        let condition = pointee.condition.take();
+        pointee.place = None;
+        pointee.pointer = None;
+        let type_name = format!("{} * : {}", pointee.type_name, display);
+        let mut storage = field_spec(
+            pointee.name.clone(),
+            type_name,
+            Kind::Prim(prim, endian),
+            None,
+            condition,
+            line,
+        );
+        storage.place = place;
+        storage.pointer = Some(Box::new(pointee));
+        storage
     }
 
     fn parse_field_decl(
@@ -1748,12 +2098,7 @@ impl Parser {
                 format!("scoped type name '{type_name}::...' is not supported (namespaces are deferred)"),
             ));
         }
-        if self.at_sym("*") {
-            return Err(err(
-                type_line,
-                "pointers ('*') are not supported in this hexpat subset yet (deferred)",
-            ));
-        }
+        // A '*' here starts the pointer declarator handled below.
         if self.at_sym("<") {
             return Err(err(
                 type_line,
@@ -1766,7 +2111,7 @@ impl Parser {
                 "'le'/'be' cannot be applied to 'padding'; write padding[N];",
             ));
         }
-        let ty = classify_type(&type_name, type_line)?;
+        let (ty, alias_endian) = self.classify_named(&type_name, type_line)?;
         if explicit_endian.is_some() && matches!(ty, TyInfo::User(_)) {
             return Err(err(
                 type_line,
@@ -1775,7 +2120,7 @@ impl Parser {
                 ),
             ));
         }
-        let effective_endian = explicit_endian.unwrap_or(self.endian);
+        let effective_endian = explicit_endian.or(alias_endian).unwrap_or(self.endian);
         let base_type_name = match &ty {
             TyInfo::Prim(_) => {
                 if explicit_endian.is_some() && effective_endian != self.endian {
@@ -1795,6 +2140,17 @@ impl Parser {
 
         let mut specs = Vec::new();
         loop {
+            let mut is_pointer = false;
+            if self.eat_sym("*") {
+                is_pointer = true;
+                if self.at_sym("*") {
+                    let tok = self.peek().clone();
+                    return Err(err(
+                        tok.line,
+                        "pointer to pointer ('**') is not supported in this hexpat subset yet (deferred)",
+                    ));
+                }
+            }
             let name_tok = self.peek().clone();
             let (name, name_line) = match name_tok.ident() {
                 Some(n) => {
@@ -1814,32 +2170,42 @@ impl Parser {
             };
             self.check_name(&name, name_line, "field")?;
             if self.at_sym("*") {
-                return Err(err(
-                    name_line,
-                    "pointers ('*') are not supported in this hexpat subset yet (deferred)",
-                ));
-            }
-            let mut bit_slice: Option<usize> = None;
-            if self.at_sym(":") {
-                self.bump();
-                bit_slice = Some(self.parse_bit_width(name_line)?);
-                if self.at_sym("[") {
+                if is_pointer {
                     return Err(err(
                         name_line,
-                        "a bit slice ('name : bits') cannot also be an array; declare an array of a bitfield type instead",
+                        "pointer to pointer ('**') is not supported in this hexpat subset yet (deferred)",
                     ));
+                }
+                is_pointer = true;
+                self.bump();
+                if self.at_sym("*") {
+                    let tok = self.peek().clone();
+                    return Err(err(
+                        tok.line,
+                        "pointer to pointer ('**') is not supported in this hexpat subset yet (deferred)",
+                    ));
+                }
+            }
+            let mut ptr_type: Option<(Prim, Endian, String)> = None;
+            let mut bit_slice: Option<usize> = None;
+            if self.at_sym(":") {
+                if is_pointer {
+                    ptr_type = Some(self.parse_pointer_type()?);
+                } else {
+                    self.bump();
+                    bit_slice = Some(self.parse_bit_width(name_line)?);
+                    if self.at_sym("[") {
+                        return Err(err(
+                            name_line,
+                            "a bit slice ('name : bits') cannot also be an array; declare an array of a bitfield type instead",
+                        ));
+                    }
                 }
             }
             if self.at_sym("=") {
                 return Err(err(
                     name_line,
                     "field initializers and assignments are not supported in this hexpat subset yet (deferred)",
-                ));
-            }
-            if self.at_sym("@") {
-                return Err(err(
-                    name_line,
-                    "placement with '@' is not supported in this hexpat subset yet (deferred); declare fields sequentially",
                 ));
             }
             if cond_stack.is_empty() && !seen.insert(name.clone()) {
@@ -1850,15 +2216,25 @@ impl Parser {
             }
             let dims = self.parse_dims_impl()?;
             if self.at_sym(":") {
-                return Err(err(
-                    name_line,
-                    "a bit slice ('name : bits') cannot be combined with array dimensions written before it; write 'Type name : bits;' without '[...]'",
-                ));
+                if is_pointer && ptr_type.is_none() && bit_slice.is_none() {
+                    ptr_type = Some(self.parse_pointer_type()?);
+                } else if is_pointer {
+                    return Err(err(
+                        name_line,
+                        "pointer storage type is specified twice (write 'Type *name[dims] : PtrType @ offset;')",
+                    ));
+                } else {
+                    return Err(err(
+                        name_line,
+                        "a bit slice ('name : bits') cannot be combined with array dimensions written before it; write 'Type name : bits;' without '[...]'",
+                    ));
+                }
             }
-            if self.at_sym("@") {
+            let place = self.parse_placement()?;
+            if self.at_sym("[") {
                 return Err(err(
                     name_line,
-                    "placement with '@' is not supported in this hexpat subset yet (deferred); declare fields sequentially",
+                    "array dimensions must be written before '@' placement (write 'Type name[dims] @ offset;')",
                 ));
             }
             if self.at_sym("=") {
@@ -1868,6 +2244,12 @@ impl Parser {
                 ));
             }
             if let Some(bits) = bit_slice {
+                if place.is_some() {
+                    return Err(err(
+                        name_line,
+                        "placement ('@') of a bit slice field is not supported in this hexpat subset yet (deferred); declare a bitfield type and place it instead",
+                    ));
+                }
                 specs.push(self.make_bit_slice_spec(
                     &ty,
                     &base_type_name,
@@ -1878,8 +2260,8 @@ impl Parser {
                     cond_stack,
                     name_line,
                 )?);
-            } else {
-                specs.push(self.make_field_spec(
+            } else if is_pointer {
+                let pointee = self.make_field_spec(
                     &ty,
                     &base_type_name,
                     effective_endian,
@@ -1887,7 +2269,20 @@ impl Parser {
                     &dims,
                     cond_stack,
                     name_line,
-                )?);
+                )?;
+                specs.push(self.make_pointer_spec(pointee, ptr_type, place, name_line));
+            } else {
+                let mut spec = self.make_field_spec(
+                    &ty,
+                    &base_type_name,
+                    effective_endian,
+                    name,
+                    &dims,
+                    cond_stack,
+                    name_line,
+                )?;
+                spec.place = place;
+                specs.push(spec);
             }
             if self.eat_sym(",") {
                 continue;
@@ -2112,6 +2507,7 @@ impl Parser {
         if self.types.contains_key(&name) || self.enums.contains_key(&name) {
             return Err(err(line, format!("duplicate type name '{name}'")));
         }
+        self.claim_type_name(&name, line)?;
         if self.at_sym("<") {
             return Err(err(
                 line,
@@ -2243,32 +2639,53 @@ impl Parser {
             },
         );
         loop {
+            let mut is_pointer = false;
+            if self.eat_sym("*") {
+                is_pointer = true;
+                if self.at_sym("*") {
+                    let tok = self.peek().clone();
+                    return Err(err(
+                        tok.line,
+                        "pointer to pointer ('**') is not supported in this hexpat subset yet (deferred)",
+                    ));
+                }
+            }
             let name_tok = self.peek().clone();
             let (name, name_line) = self.expect_ident(&format!("a field name after the anonymous {kind}"))?;
             let _ = name_tok;
             self.check_name(&name, name_line, "field")?;
             if self.at_sym("*") {
-                return Err(err(
-                    name_line,
-                    "pointers ('*') are not supported in this hexpat subset yet (deferred)",
-                ));
+                if is_pointer {
+                    return Err(err(
+                        name_line,
+                        "pointer to pointer ('**') is not supported in this hexpat subset yet (deferred)",
+                    ));
+                }
+                is_pointer = true;
+                self.bump();
+                if self.at_sym("*") {
+                    let tok = self.peek().clone();
+                    return Err(err(
+                        tok.line,
+                        "pointer to pointer ('**') is not supported in this hexpat subset yet (deferred)",
+                    ));
+                }
             }
+            let mut ptr_type: Option<(Prim, Endian, String)> = None;
             if self.at_sym(":") {
-                return Err(err(
-                    name_line,
-                    format!("bit slices of an anonymous {kind} type are not supported; declare a named bitfield type instead"),
-                ));
+                if is_pointer {
+                    ptr_type = Some(self.parse_pointer_type()?);
+                } else {
+                    return Err(err(
+                        name_line,
+                        format!("bit slices of an anonymous {kind} type are not supported; declare a named bitfield type instead"),
+                    ));
+                }
             }
             if self.at_sym("=") {
                 return Err(err(
                     name_line,
                     "field initializers and assignments are not supported in this hexpat subset yet (deferred)",
-                ));
-            }
-            if self.at_sym("@") {
-                return Err(err(
-                    name_line,
-                    "placement with '@' is not supported in this hexpat subset yet (deferred); declare fields sequentially",
                 ));
             }
             if cond_stack.is_empty() && !seen.insert(name.clone()) {
@@ -2279,12 +2696,28 @@ impl Parser {
             }
             let dims = self.parse_dims_impl()?;
             if self.at_sym(":") {
+                if is_pointer && ptr_type.is_none() {
+                    ptr_type = Some(self.parse_pointer_type()?);
+                } else if is_pointer {
+                    return Err(err(
+                        name_line,
+                        "pointer storage type is specified twice (write 'Type *name[dims] : PtrType @ offset;')",
+                    ));
+                } else {
+                    return Err(err(
+                        name_line,
+                        format!("bit slices of an anonymous {kind} type are not supported; declare a named bitfield type instead"),
+                    ));
+                }
+            }
+            let place = self.parse_placement()?;
+            if self.at_sym("[") {
                 return Err(err(
                     name_line,
-                    format!("bit slices of an anonymous {kind} type are not supported; declare a named bitfield type instead"),
+                    "array dimensions must be written before '@' placement (write 'Type name[dims] @ offset;')",
                 ));
             }
-            out.push(self.make_field_spec(
+            let pointee = self.make_field_spec(
                 &TyInfo::User(synth.clone()),
                 &synth,
                 self.endian,
@@ -2292,7 +2725,14 @@ impl Parser {
                 &dims,
                 cond_stack,
                 name_line,
-            )?);
+            )?;
+            if is_pointer {
+                out.push(self.make_pointer_spec(pointee, ptr_type, place, name_line));
+            } else {
+                let mut spec = pointee;
+                spec.place = place;
+                out.push(spec);
+            }
             if self.eat_sym(",") {
                 continue;
             }
@@ -2309,6 +2749,7 @@ impl Parser {
         if self.types.contains_key(&name) || self.enums.contains_key(&name) {
             return Err(err(line, format!("duplicate type name '{name}'")));
         }
+        self.claim_type_name(&name, line)?;
         if self.at_sym("<") {
             return Err(err(
                 line,
@@ -2358,6 +2799,7 @@ impl Parser {
         if self.types.contains_key(&name) || self.enums.contains_key(&name) {
             return Err(err(line, format!("duplicate type name '{name}'")));
         }
+        self.claim_type_name(&name, line)?;
         if self.at_sym("<") {
             return Err(err(
                 line,
@@ -2445,7 +2887,8 @@ impl Parser {
                     self.bump(); // unsigned/signed
                     let mut written_type: Option<String> = None;
                     if second.is_some()
-                        && is_builtin_type_name(second.as_deref().unwrap_or(""))
+                        && (is_builtin_type_name(second.as_deref().unwrap_or(""))
+                            || self.aliases.contains_key(second.as_deref().unwrap_or("")))
                         && self.peek_at(1).ident().is_some()
                         && self.peek_at(2).is_sym(":")
                     {
@@ -2478,7 +2921,7 @@ impl Parser {
                 let bits = self.parse_bit_width(name_line)?;
                 let type_name = match &written_type {
                     Some(w) => {
-                        match classify_type(w, name_line)? {
+                        match self.classify_named(w, name_line)?.0 {
                             TyInfo::Prim(Prim::Int(size)) | TyInfo::Prim(Prim::UInt(size)) => {
                                 if bits > size * 8 {
                                     return Err(err(
@@ -2535,18 +2978,20 @@ impl Parser {
 
     /// Parse an optional `le`/`be` prefix plus the enum underlying type.
     fn parse_enum_base(&mut self) -> Result<(Prim, Endian), TemplateError> {
-        let mut endian = self.endian;
+        let mut explicit_endian: Option<Endian> = None;
         if self.at_ident("le") || self.at_ident("be") {
             let word = self.peek().text();
             self.bump();
-            endian = if word == "le" {
+            explicit_endian = Some(if word == "le" {
                 Endian::Little
             } else {
                 Endian::Big
-            };
+            });
         }
         let (base, line) = self.expect_ident("an enum underlying type")?;
-        match classify_type(&base, line)? {
+        let (base_ty, alias_endian) = self.classify_named(&base, line)?;
+        let endian = explicit_endian.or(alias_endian).unwrap_or(self.endian);
+        match base_ty {
             TyInfo::Prim(p @ (Prim::UInt(_) | Prim::Int(_))) => Ok((p, endian)),
             TyInfo::Prim(_) => Err(err(
                 line,
@@ -2568,6 +3013,7 @@ impl Parser {
         if self.types.contains_key(&name) || self.enums.contains_key(&name) {
             return Err(err(line, format!("duplicate type name '{name}'")));
         }
+        self.claim_type_name(&name, line)?;
         let (prim, endian) = if self.eat_sym(":") {
             self.parse_enum_base()?
         } else if self.bare_enum_base_ahead() {
@@ -2660,7 +3106,8 @@ impl Parser {
         {
             return true;
         }
-        is_builtin_type_name(first) && self.peek_at(1).is_sym("{")
+        (is_builtin_type_name(first) || self.aliases.contains_key(first))
+            && self.peek_at(1).is_sym("{")
     }
 
     /// Convert enum-typed fields to their underlying primitive (with
@@ -2673,6 +3120,16 @@ impl Parser {
                     spec.enum_labels = Some(def.labels.clone());
                 } else if !self.types.contains_key(&name) {
                     return Err(err(spec.line, format!("unknown type '{name}'")));
+                }
+            }
+            if let Some(pointee) = &mut spec.pointer {
+                if let Kind::User(name) = pointee.kind.clone() {
+                    if let Some(def) = self.enums.get(&name) {
+                        pointee.kind = Kind::Prim(def.prim, def.endian);
+                        pointee.enum_labels = Some(def.labels.clone());
+                    } else if !self.types.contains_key(&name) {
+                        return Err(err(spec.line, format!("unknown type '{name}'")));
+                    }
                 }
             }
         }
@@ -2704,6 +3161,8 @@ fn field_spec(
         contents: None,
         enum_labels: None,
         valid: None,
+        place: None,
+        pointer: None,
         line,
     }
 }
@@ -2821,7 +3280,7 @@ fn parse_hexpat_inner(
         parser.include_seen.insert(key.clone());
         parser.include_ancestors.push(key);
     }
-    parser.prescan();
+    parser.prescan()?;
     let mut root: Vec<FieldSpec> = Vec::new();
     parser.parse_statements(&mut root, &[], BlockEnd::Eof)?;
     parser.fixup_fields(&mut root)?;
@@ -3766,21 +4225,273 @@ Rec r;
     }
 
     #[test]
-    fn deferred_constructs_fail_with_clear_errors() {
-        let pointer = parse_hexpat("struct S { u8 *p; };
-S s;
-").unwrap_err();
-        assert!(pointer.message.contains("pointer"), "{}", pointer.message);
+    fn placement_seeks_forward_and_backward_and_continues_after() {
+        let src = "u8 first;\n u8 jumped @ 0x3;\n u8 next;\n u8 back @ 0x1;\n u8 tail;\n";
+        let data = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4];
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.fields.len(), 5);
+        let at = |i: usize| (tree.fields[i].offset, tree.fields[i].value.clone());
+        assert_eq!(at(0), (0, Some(TemplateValue::UInt(0xA0))));
+        assert_eq!(at(1), (3, Some(TemplateValue::UInt(0xA3))));
+        // Cursor continues after the placed field, not where it was.
+        assert_eq!(at(2), (4, Some(TemplateValue::UInt(0xA4))));
+        assert_eq!(at(3), (1, Some(TemplateValue::UInt(0xA1))));
+        assert_eq!(at(4), (2, Some(TemplateValue::UInt(0xA2))));
+    }
 
-        let placement = parse_hexpat("struct S { u8 x; };
-S s @ 0x0;
-").unwrap_err();
-        assert_eq!(placement.line, 2);
-        assert!(
-            placement.message.contains("placement"),
-            "{}",
-            placement.message
+    #[test]
+    fn placement_on_comma_declarators() {
+        let src = "u8 a @ 2, b @ 0;\n u8 after;\n";
+        let data = [0xB0, 0xB1, 0xA2, 0xA3];
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!((tree.fields[0].offset, tree.fields[0].value.clone()), (2, Some(TemplateValue::UInt(0xA2))));
+        assert_eq!((tree.fields[1].offset, tree.fields[1].value.clone()), (0, Some(TemplateValue::UInt(0xB0))));
+        // Cursor continues after b (offset 1).
+        assert_eq!((tree.fields[2].offset, tree.fields[2].value.clone()), (1, Some(TemplateValue::UInt(0xB1))));
+    }
+
+    #[test]
+    fn placement_expression_and_placement_inside_struct() {
+        let src = "u8 target;\n u16 value @ target;\n u8 after;\n";
+        let data = [6, 0, 0, 0, 0, 0, 0xEF, 0xBE, 0x5A];
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.fields[1].offset, 6);
+        assert_eq!(tree.fields[1].value, Some(TemplateValue::UInt(0xBEEF)));
+        assert_eq!(tree.fields[2].offset, 8);
+        assert_eq!(tree.fields[2].value, Some(TemplateValue::UInt(0x5A)));
+
+        // Calculated-pointer style: a struct member placed at the
+        // offset stored in an earlier member (stream-absolute here).
+        let src = "struct Entry { u8 tag; };\n struct Holder { u32 off; Entry entry @ off; u8 tail; };\n Holder holder;\n";
+        let data = [5, 0, 0, 0, 0x99, 0x77, 0x66, 0];
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let holder = &tree.fields[0];
+        let entry = field(holder, "entry");
+        assert_eq!(entry.offset, 5);
+        assert_eq!(field(entry, "tag").value, Some(TemplateValue::UInt(0x77)));
+        // Cursor continued after the placed member.
+        assert_eq!(field(holder, "tail").offset, 6);
+        assert_eq!(field(holder, "tail").value, Some(TemplateValue::UInt(0x66)));
+        assert_eq!(holder.len, 7);
+    }
+
+    #[test]
+    fn placement_on_struct_array_and_padding() {
+        let src = "struct Point { u8 x; u8 y; };\n Point p @ 2;\n u16 arr[2] @ 6;\n padding[2] @ 10;\n u8 after;\n";
+        let data = [0xE0, 0xE1, 0x11, 0x22, 0xE4, 0xE5, 0x44, 0x33, 0x66, 0x55, 0xC0, 0xC1, 0x5A];
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let p = &tree.fields[0];
+        assert_eq!((p.offset, p.len), (2, 2));
+        assert_eq!(field(p, "x").value, Some(TemplateValue::UInt(0x11)));
+        assert_eq!(field(p, "y").value, Some(TemplateValue::UInt(0x22)));
+        let arr = &tree.fields[1];
+        assert_eq!(arr.offset, 6);
+        assert_eq!(arr.children[0].value, Some(TemplateValue::UInt(0x3344)));
+        assert_eq!(arr.children[1].value, Some(TemplateValue::UInt(0x5566)));
+        let pad = &tree.fields[2];
+        assert_eq!(pad.name, "_pad_1");
+        assert_eq!((pad.offset, pad.len), (10, 2));
+        let after = &tree.fields[3];
+        assert_eq!(after.offset, 12);
+        assert_eq!(after.value, Some(TemplateValue::UInt(0x5A)));
+    }
+
+    #[test]
+    fn placement_out_of_bounds_is_a_field_error() {
+        let tree = parse_hexpat("u8 a;\n u32 b @ 0x40;\n u8 c;\n")
+            .unwrap()
+            .apply(&[1, 2, 3, 4]);
+        assert_eq!(tree.fields.len(), 2, "c must not be decoded");
+        let b = &tree.fields[1];
+        assert_eq!(b.name, "b");
+        assert_eq!(b.offset, 0x40);
+        assert_eq!(b.len, 0);
+        assert!(b.error.as_deref().is_some_and(|e| e.contains("out of bounds")), "{:?}", b.error);
+        assert_eq!(tree.errors.len(), 1);
+        assert!(tree.errors[0].contains("b"), "{:?}", tree.errors);
+
+        // Partially out of bounds uses the usual read error shape.
+        let tree = parse_hexpat("u16 x @ 3;\n").unwrap().apply(&[1, 2, 3, 4]);
+        assert_eq!(tree.fields.len(), 1);
+        assert_eq!(tree.fields[0].offset, 3);
+        assert_eq!(
+            tree.fields[0].error.as_deref(),
+            Some("out of bounds: need 2 bytes at 0x00000003, have 1")
         );
+    }
+
+    #[test]
+    fn pointer_placement_and_dereference_follow_stored_offset() {
+        // Real form: u32 storage at 0 holds the target offset 8.
+        let src = "u16 *ptr : u32 @ 0x0;\n u8 after;\n";
+        let data = [8, 0, 0, 0, 0xEE, 0xEE, 0xEE, 0xEE, 0xEF, 0xBE];
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let ptr = &tree.fields[0];
+        assert_eq!((ptr.offset, ptr.len), (0, 4));
+        assert_eq!(ptr.type_name, "u16 * : u32");
+        assert_eq!(ptr.value, Some(TemplateValue::UInt(8)));
+        assert!(ptr.error.is_none());
+        let deref = field(ptr, "*ptr");
+        assert_eq!((deref.offset, deref.len), (8, 2));
+        assert_eq!(deref.value, Some(TemplateValue::UInt(0xBEEF)));
+        // Cursor advanced past the storage, not past the target.
+        assert_eq!(tree.fields[1].offset, 4);
+        assert_eq!(tree.fields[1].value, Some(TemplateValue::UInt(0xEE)));
+
+        // Shorthand without ':' defaults to u32 storage, sequential.
+        let src = "u32 addr;\n u16 *p;\n u8 after;\n";
+        let data = [12, 0, 0, 0, 12, 0, 0, 0, 0xEE, 0, 0, 0, 0x34, 0x12];
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let p = &tree.fields[1];
+        assert_eq!((p.offset, p.len), (4, 4));
+        assert_eq!(p.value, Some(TemplateValue::UInt(12)));
+        let deref = field(p, "*p");
+        assert_eq!(deref.offset, 12);
+        assert_eq!(deref.value, Some(TemplateValue::UInt(0x1234)));
+        assert_eq!(tree.fields[2].offset, 8);
+    }
+
+    #[test]
+    fn pointer_to_struct_and_pointer_to_array() {
+        let src = "struct Val { u8 x; u8 y; };\n Val *v : u32 @ 0x0;\n u32 *arr[3] : u16 @ 0x8;\n";
+        let mut data = vec![0u8; 32];
+        data[0] = 16; // v storage (u32) -> Val at 16
+        data[8] = 20; // arr storage (u16) -> u32[3] at 20
+        data[16] = 0x41;
+        data[17] = 0x42;
+        data[20..24].copy_from_slice(&0x11223344u32.to_le_bytes());
+        data[24..28].copy_from_slice(&0x55667788u32.to_le_bytes());
+        data[28..32].copy_from_slice(&0x99AABBCCu32.to_le_bytes());
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let v = &tree.fields[0];
+        assert_eq!(v.value, Some(TemplateValue::UInt(16)));
+        let deref = field(v, "*v");
+        assert_eq!((deref.offset, deref.type_name.as_str()), (16, "Val"));
+        assert_eq!(field(deref, "x").value, Some(TemplateValue::UInt(0x41)));
+        assert_eq!(field(deref, "y").value, Some(TemplateValue::UInt(0x42)));
+        let arr = &tree.fields[1];
+        assert_eq!((arr.offset, arr.len), (8, 2));
+        assert_eq!(arr.type_name, "u32[3] * : u16");
+        assert_eq!(arr.value, Some(TemplateValue::UInt(20)));
+        let deref = field(arr, "*arr");
+        assert_eq!((deref.offset, deref.len), (20, 12));
+        assert_eq!(names(deref), vec!["arr[0]", "arr[1]", "arr[2]"] );
+        assert_eq!(deref.children[0].value, Some(TemplateValue::UInt(0x11223344)));
+        assert_eq!(deref.children[2].value, Some(TemplateValue::UInt(0x99AABBCC)));
+    }
+
+    #[test]
+    fn pointer_bad_target_errors_the_child_not_the_pointer() {
+        let tree = parse_hexpat("u16 *p : u32;\n").unwrap().apply(&[0xFF, 0, 0, 0]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let p = &tree.fields[0];
+        assert_eq!(p.value, Some(TemplateValue::UInt(255)));
+        assert!(p.error.is_none());
+        let deref = field(p, "*p");
+        assert_eq!(deref.offset, 255);
+        assert!(deref.error.as_deref().is_some_and(|e| e.contains("out of bounds")), "{:?}", deref.error);
+
+        // A negative signed storage value errors the child as well.
+        let tree = parse_hexpat("u16 *p : s16;\n").unwrap().apply(&[0xFF, 0xFF]);
+        let p = &tree.fields[0];
+        assert_eq!(p.value, Some(TemplateValue::Int(-1)));
+        let deref = field(p, "*p");
+        assert!(deref.error.as_deref().is_some_and(|e| e.contains("negative")), "{:?}", deref.error);
+    }
+
+    #[test]
+    fn dollar_is_the_current_offset() {
+        let src = "u32 hdr;\n u8 data[$];\n u8 one @ $;\n u8 two @ $ + 2;\n";
+        let data = [0x44, 0x33, 0x22, 0x11, 10, 11, 12, 13, 0xA8, 0xEE, 0xEE, 0xB1];
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        // After the 4-byte header, $ is 4: four payload bytes follow.
+        let payload = &tree.fields[1];
+        assert_eq!((payload.offset, payload.len), (4, 4));
+        assert_eq!(payload.children.len(), 4);
+        assert_eq!(payload.children[3].value, Some(TemplateValue::UInt(13)));
+        // Placing at $ keeps the cursor where decoding already is.
+        assert_eq!(tree.fields[2].offset, 8);
+        assert_eq!(tree.fields[2].value, Some(TemplateValue::UInt(0xA8)));
+        // $ in the seek expression sees the pre-seek cursor (9) + 2.
+        assert_eq!(tree.fields[3].offset, 11);
+        assert_eq!(tree.fields[3].value, Some(TemplateValue::UInt(0xB1)));
+
+        let err = parse_hexpat("u8 x[$[0]];\n").unwrap_err();
+        assert!(err.message.contains("$[n]"), "{}", err.message);
+    }
+
+    #[test]
+    fn using_alias_for_primitive_struct_and_enum() {
+        let src = "using MyU32 = u32;\n using Word = MyU32;\n using BE16 = be u16;\n struct Point { u8 x; u8 y; };\n using P2 = Point;\n enum Mode : u8 { Off = 0, On = 1 };\n using Kind = Mode;\n struct Rec { Word a; MyU32 b; BE16 c; P2 p; Kind k; };\n Rec r;\n";
+        let data = [0x78, 0x56, 0x34, 0x12, 0xEF, 0xBE, 0x00, 0x00, 0x12, 0x34, 0x41, 0x42, 0x01];
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let rec = &tree.fields[0];
+        assert_eq!(field(rec, "a").type_name, "Word");
+        assert_eq!(field(rec, "a").value, Some(TemplateValue::UInt(0x12345678)));
+        assert_eq!(field(rec, "b").type_name, "MyU32");
+        assert_eq!(field(rec, "b").value, Some(TemplateValue::UInt(0xBEEF)));
+        // The alias carries its forced endianness.
+        assert_eq!(field(rec, "c").value, Some(TemplateValue::UInt(0x1234)));
+        let p = field(rec, "p");
+        assert_eq!(p.type_name, "P2");
+        assert_eq!(field(p, "x").value, Some(TemplateValue::UInt(0x41)));
+        assert_eq!(field(p, "y").value, Some(TemplateValue::UInt(0x42)));
+        let k = field(rec, "k");
+        assert_eq!(k.type_name, "Kind");
+        assert_eq!(k.enum_label.as_deref(), Some("On"));
+    }
+
+    #[test]
+    fn using_forward_declaration_and_alias_reuse() {
+        let src = "using Later;\n struct S { Later x; };\n struct Later { u8 v; };\n using Addr = u32;\n using Sz = u8;\n enum E : Sz { A = 1 };\n u16 *p : Addr @ 0x0;\n S s @ 0x8;\n E e @ 0xd;\n u8 buf[sizeof(Addr)];\n";
+        let mut data = vec![0u8; 19];
+        data[0] = 8; // p storage -> S at 8
+        data[8] = 0x77;
+        data[13] = 1;
+        data[14..18].copy_from_slice(&[1, 2, 3, 4]);
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let p = &tree.fields[0];
+        assert_eq!(p.value, Some(TemplateValue::UInt(8)));
+        let deref = field(p, "*p");
+        assert_eq!(deref.offset, 8);
+        assert_eq!(deref.value, Some(TemplateValue::UInt(0x77)));
+        assert_eq!(tree.fields[1].offset, 8);
+        assert_eq!(field(field(&tree.fields[1], "x"), "v").value, Some(TemplateValue::UInt(0x77)));
+        assert_eq!(tree.fields[2].enum_label.as_deref(), Some("A"));
+        // sizeof(alias-to-u32) sizes the array with 4 elements.
+        let buf = &tree.fields[3];
+        assert_eq!((buf.offset, buf.len, buf.children.len()), (14, 4, 4));
+    }
+
+    #[test]
+    fn alias_cycle_pointer_to_pointer_and_placed_bit_slice_errors() {
+        let cycle = parse_hexpat("using A = B;\n using B = A;\n A x;\n").unwrap_err();
+        assert!(cycle.message.contains("alias cycle"), "{}", cycle.message);
+        let pp = parse_hexpat("u8 **p;\n").unwrap_err();
+        assert!(pp.message.contains("pointer to pointer"), "{}", pp.message);
+        let slice = parse_hexpat("struct S { u8 a : 3 @ 0; };\n S s;\n").unwrap_err();
+        assert!(slice.message.contains("bit slice"), "{}", slice.message);
+        let alias_ptr = parse_hexpat("using P = u16 * : u32;\n").unwrap_err();
+        assert!(alias_ptr.message.contains("pointer"), "{}", alias_ptr.message);
+    }
+
+    #[test]
+    fn deferred_constructs_fail_with_clear_errors() {
+        // Pointers and placement are supported now (dedicated tests
+        // above); the snippets they used to reject must parse.
+        assert!(parse_hexpat("struct S { u8 *p; };\nS s;\n").is_ok());
+        assert!(parse_hexpat("struct S { u8 x; };\nS s @ 0x0;\n").is_ok());
 
         // Unions are supported now; an empty one is invalid, not deferred.
         let union = parse_hexpat("union U { };

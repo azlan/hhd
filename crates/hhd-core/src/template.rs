@@ -215,6 +215,16 @@ pub(crate) struct FieldSpec {
     pub(crate) enum_labels: Option<HashMap<i128, String>>,
     /// `.ksy` `valid:` for integer, float and str fields.
     pub(crate) valid: Option<ValidCheck>,
+    /// .hexpat `@ expr` placement: seek to (current stream base + value)
+    /// before decoding this field; the scope cursor continues after the
+    /// decoded bytes. None for sequential fields.
+    pub(crate) place: Option<Expr>,
+    /// .hexpat pointer declarator (`Type *name : PtrType @ expr;`): a
+    /// prototype spec of the pointee. This field's kind is the integer
+    /// pointer-storage type; its decoded value is the stored target
+    /// offset, and evaluation appends one dereferenced child node
+    /// (`*name`) decoded at (stream base + stored value).
+    pub(crate) pointer: Option<Box<FieldSpec>>,
     pub(crate) line: usize,
 }
 
@@ -532,6 +542,8 @@ fn parse_field(
         contents: None,
         enum_labels: None,
         valid: None,
+        place: None,
+        pointer: None,
         line,
     })
 }
@@ -1543,6 +1555,22 @@ fn resolve_io_handle(src: &str, env: &mut Env) -> Result<(u64, Option<u64>), Str
     }
 }
 
+/// Resolve a .hexpat placement expression to an absolute offset in the
+/// current (sub)stream: stream base + value. Negative, non-integer and
+/// overflowing values are errors, never panics.
+fn resolve_place(place: &Expr, env: &mut Env) -> Result<u64, String> {
+    let rel = match env.eval(place)? {
+        ExprValue::Int(v) if v >= 0 => {
+            u64::try_from(v).map_err(|_| "placement offset is too large".to_string())?
+        }
+        ExprValue::Int(_) => return Err("placement offset is negative".to_string()),
+        _ => return Err("placement offset must be an integer".to_string()),
+    };
+    env.io_base()
+        .checked_add(rel)
+        .ok_or_else(|| "out of bounds: placement offset overflow".to_string())
+}
+
 fn eval_instance(
     spec: &FieldSpec,
     data: &[u8],
@@ -1664,7 +1692,51 @@ fn eval_scope(
                 }
             }
         }
-        if let Kind::Bits(n, endian, signed) = &spec.kind {
+        // .hexpat '@ expr' placement: seek before decoding; the cursor
+        // resumes after the decoded bytes. (ImHex calculated pointers
+        // inside a struct do not move the struct cursor; this engine's
+        // documented choice is the seek-and-continue cursor.)
+        if let Some(place) = &spec.place {
+            if bit > 0 {
+                cursor += (bit + 7) / 8;
+                bit = 0;
+            }
+            env.set_pos(cursor);
+            let bound = limit.min(data.len() as u64);
+            match resolve_place(place, env) {
+                Ok(target) if target <= bound => {
+                    cursor = target;
+                }
+                Ok(target) => {
+                    let message = format!(
+                        "out of bounds: placement at 0x{target:08X} is past the end of the stream (limit 0x{bound:08X})"
+                    );
+                    let mut failed = node(spec, target, 0, None, Vec::new());
+                    failed.error = Some(message.clone());
+                    out.push(failed);
+                    return (
+                        out,
+                        cursor.saturating_sub(start),
+                        Some((spec.name.clone(), message)),
+                    );
+                }
+                Err(message) => {
+                    let mut failed = node(spec, cursor, 0, None, Vec::new());
+                    failed.error = Some(message.clone());
+                    out.push(failed);
+                    return (
+                        out,
+                        cursor.saturating_sub(start),
+                        Some((spec.name.clone(), message)),
+                    );
+                }
+            }
+            env.set_pos(cursor);
+        }
+        if matches!(spec.kind, Kind::Bits(..)) && spec.place.is_none() {
+            let Kind::Bits(n, endian, signed) = &spec.kind else {
+                unreachable!("guarded by matches above")
+            };
             let need = (bit + *n as u64 + 7) / 8;
             if cursor.saturating_add(need) > limit || *n == 0 {
                 let message = oob_msg(need, cursor, limit);
@@ -1772,7 +1844,43 @@ fn eval_union_scope(
                 }
             }
         }
-        if let Kind::Bits(n, endian, signed) = &spec.kind {
+        // .hexpat placement inside a union member: seek for this member
+        // only; other members still decode at the union start.
+        let mut member_start = start;
+        if let Some(place) = &spec.place {
+            env.set_pos(start);
+            let bound = limit.min(data.len() as u64);
+            match resolve_place(place, env) {
+                Ok(target) if target <= bound => {
+                    member_start = target;
+                }
+                Ok(target) => {
+                    let message = format!(
+                        "out of bounds: placement at 0x{target:08X} is past the end of the stream (limit 0x{bound:08X})"
+                    );
+                    let mut failed = node(spec, target, 0, None, Vec::new());
+                    failed.error = Some(message.clone());
+                    out.push(failed);
+                    if first_failure.is_none() {
+                        first_failure = Some((spec.name.clone(), message));
+                    }
+                    continue;
+                }
+                Err(message) => {
+                    let mut failed = node(spec, start, 0, None, Vec::new());
+                    failed.error = Some(message.clone());
+                    out.push(failed);
+                    if first_failure.is_none() {
+                        first_failure = Some((spec.name.clone(), message));
+                    }
+                    continue;
+                }
+            }
+        }
+        if matches!(spec.kind, Kind::Bits(..)) && spec.place.is_none() {
+            let Kind::Bits(n, endian, signed) = &spec.kind else {
+                unreachable!("guarded by matches above")
+            };
             let need = (*n as u64).div_ceil(8);
             if start.saturating_add(need) > limit || *n == 0 {
                 let message = oob_msg(need, start, limit);
@@ -1802,8 +1910,8 @@ fn eval_union_scope(
             flush_deferred(env, data, types, stack, &mut out, false);
             continue;
         }
-        env.set_pos(start);
-        match eval_field(spec, start, data, limit, env, types, stack) {
+        env.set_pos(member_start);
+        match eval_field(spec, member_start, data, limit, env, types, stack) {
             Ok((mut decoded, next)) => {
                 bind_field(env, spec, &decoded);
                 apply_enum_labels(spec, &mut decoded);
@@ -1914,6 +2022,91 @@ fn byte_span(
     Ok((n, n as usize))
 }
 
+/// Decode a .hexpat pointer field: the integer storage at `offset`
+/// (already placement-adjusted by the caller) holds a stream-relative
+/// target offset; the pointee is decoded there as a `*`name` child.
+/// The returned next offset advances past the storage only. A failing
+/// dereference keeps the storage node and errors the child.
+fn eval_pointer_field(
+    spec: &FieldSpec,
+    pointee: &FieldSpec,
+    offset: u64,
+    data: &[u8],
+    limit: u64,
+    env: &mut Env,
+    types: &HashMap<String, TypeDef>,
+    stack: &mut EvalCtx,
+) -> Result<(FieldNode, u64), (FieldNode, String)> {
+    let total = limit.min(data.len() as u64);
+    let fail = |partial: FieldNode, msg: String| Err((partial, msg));
+    if pointee.pointer.is_some() {
+        return fail(
+            node(spec, offset, 0, None, Vec::new()),
+            "nested pointers are not supported".to_string(),
+        );
+    }
+    let prim = match &spec.kind {
+        Kind::Prim(p @ (Prim::UInt(_) | Prim::Int(_)), _) => *p,
+        _ => {
+            return fail(
+                node(spec, offset, 0, None, Vec::new()),
+                "pointer storage type must be an integer type".to_string(),
+            )
+        }
+    };
+    let size = prim.size() as u64;
+    if offset.saturating_add(size) > total {
+        return fail(
+            node(spec, offset, 0, None, Vec::new()),
+            oob_msg(size, offset, total),
+        );
+    }
+    let at = offset as usize;
+    let value = decode(&spec.kind, &spec.type_name, &data[at..at + size as usize]);
+    let mut decoded = node(spec, offset, size, Some(value.clone()), Vec::new());
+    let child_name = format!("*{}", spec.name);
+    let child_failed = |c: FieldNode, msg: String| {
+        let mut c = c;
+        c.name = child_name.clone();
+        if c.error.is_none() {
+            c.error = Some(msg);
+        }
+        c
+    };
+    let stored = match &value {
+        TemplateValue::UInt(v) => Ok(*v),
+        TemplateValue::Int(v) if *v >= 0 => Ok(*v as u64),
+        TemplateValue::Int(_) => Err("pointer target is negative".to_string()),
+        _ => Err("pointer storage did not decode to an integer".to_string()),
+    };
+    let child = match stored {
+        Err(message) => child_failed(node(pointee, 0, 0, None, Vec::new()), message),
+        Ok(rel) => match env.io_base().checked_add(rel) {
+            None => child_failed(
+                node(pointee, u64::MAX, 0, None, Vec::new()),
+                "out of bounds: pointer target overflow".to_string(),
+            ),
+            Some(target) if target > total => child_failed(
+                node(pointee, target, 0, None, Vec::new()),
+                format!(
+                    "out of bounds: pointer target 0x{target:08X}, have {total} bytes in the stream"
+                ),
+            ),
+            Some(target) => match eval_field(pointee, target, data, limit, env, types, stack) {
+                Ok((mut c, _next)) => {
+                    apply_enum_labels(pointee, &mut c);
+                    apply_valid(pointee, &mut c);
+                    c.name = child_name.clone();
+                    c
+                }
+                Err((c, msg)) => child_failed(c, msg),
+            },
+        },
+    };
+    decoded.children = vec![child];
+    Ok((decoded, offset + size))
+}
+
 fn eval_field(
     spec: &FieldSpec,
     offset: u64,
@@ -1931,6 +2124,9 @@ fn eval_field(
     }
     if spec.repeat_eos && matches!(spec.kind, Kind::Str { .. } | Kind::Bytes { .. }) {
         return eval_repeat_eos_span(spec, offset, data, limit, env, types, stack);
+    }
+    if let Some(pointee) = &spec.pointer {
+        return eval_pointer_field(spec, pointee, offset, data, limit, env, types, stack);
     }
     let total = limit.min(data.len() as u64);
     let fail = |partial: FieldNode, msg: String| Err((partial, msg));
