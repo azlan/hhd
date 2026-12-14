@@ -53,8 +53,9 @@ serves as proof the backend needs no GUI.
   Wipe/Shredder).
 
 - **Binary templates:** decode structured formats with the built-in
-  line-oriented DSL or Kaitai Struct `.ksy` files (hand-written YAML subset,
-  no extra dependencies): field tree with offsets, enums, switch types,
+  line-oriented DSL, Kaitai Struct `.ksy` files (hand-written YAML subset)
+  or ImHex `.hexpat` patterns (clean-room C-like subset), no extra
+  dependencies: field tree with offsets, enums, switch types,
   `contents` validation, `repeat: expr|eos|until` arrays, `valid` checks and
   scope-aware expressions (`_root`, `_parent`, `_index`, `_io.size`).
   Exposed through `hhd-cli template file.bin format.ksy`.

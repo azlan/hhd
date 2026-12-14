@@ -20,6 +20,7 @@ crates/hhd-core/   BACKEND, platform-agnostic, zero GUI deps
   template.rs      declarative binary-format templates (line-oriented DSL) -> field tree
   expr.rs          Kaitai expression subset (AST + scope-stack evaluation)
   ksy.rs           Kaitai Struct .ksy front-end (YAML subset -> template AST)
+  hexpat.rs        ImHex .hexpat front-end (clean-room C-like subset -> template AST)
   checksum.rs      CRCs (own tables), MD5/SHA via digest crates, statistics
   formats.rs       Intel HEX / S-Record import/export (sparse undefined gaps), C export
   encoding.rs      Windows-1252 plus full CP437/MacRoman/EBCDIC tables
