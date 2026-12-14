@@ -5,11 +5,14 @@
 //! tests below cover flattening and range clamping) and mirrors
 //! hhd-win32's template_pane.
 //!
-//! Display limitation (deliberate MVP divergence from hhd-win32):
-//! the custom toolkit has no tree widget, so rows render as a flat
-//! pre-order list indented by depth -- no expand/collapse.
+//! Display: rows render as a flat pre-order list indented by
+//! depth, with a collapsed set (row indices into rows) hiding
+//! descendants of collapsed parents -- the custom toolkit has no
+//! tree widget, so the frontend draws [+]/[-] markers itself and
+//! hit-tests them.
 
 use hhd_core::template::{parse_template, FieldNode, Template, TemplateTree, TemplateValue};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Longest row label; the rest of the info goes to the status line.
@@ -37,6 +40,9 @@ pub struct TemplateState {
     /// selection lookups stay O(1).
     pub rows: Vec<TemplateRow>,
     pub stale: bool,
+    /// Row indices (into rows) whose descendants are hidden.
+    /// Cleared by apply -- a fresh snapshot starts expanded.
+    pub collapsed: HashSet<usize>,
 }
 
 impl TemplateState {
@@ -46,6 +52,7 @@ impl TemplateState {
         self.tree = self.template.apply(data);
         self.rows = flatten_tree(&self.tree);
         self.stale = false;
+        self.collapsed.clear();
     }
 
     /// Name used in summaries ("png.ksy").
@@ -96,6 +103,7 @@ pub fn load_template_file(path: &Path, data: &[u8]) -> Result<TemplateState, Str
         },
         rows: Vec::new(),
         stale: false,
+        collapsed: HashSet::new(),
     };
     state.apply(data);
     Ok(state)
@@ -239,6 +247,178 @@ pub fn selection_range(row: &TemplateRow, doc_len: u64) -> (u64, u64) {
     let start = row.offset.min(doc_len);
     let len = row.len.min(doc_len.saturating_sub(start));
     (start, len)
+}
+
+/// [+]/[-] toggle marker for a row with children; leaves get
+/// none (the frontend reserves the same width as a spacer so
+/// labels at one depth stay aligned).
+pub fn marker_for(
+    row: &TemplateRow,
+    collapsed: &HashSet<usize>,
+    idx: usize,
+) -> Option<&'static str> {
+    if !row.has_children {
+        return None;
+    }
+    if collapsed.contains(&idx) {
+        Some("[+]")
+    } else {
+        Some("[-]")
+    }
+}
+
+/// Row indices still shown when the collapsed set hides their
+/// descendants. Pre-order invariant: descendants directly follow
+/// their parent, so a collapsed row hides the following rows
+/// deeper than it until a row at its depth or shallower appears.
+pub fn visible_row_indices(rows: &[TemplateRow], collapsed: &HashSet<usize>) -> Vec<usize> {
+    let mut visible = Vec::with_capacity(rows.len());
+    let mut hidden_depth: Option<usize> = None;
+    for (i, row) in rows.iter().enumerate() {
+        if let Some(d) = hidden_depth {
+            if row.depth > d {
+                continue;
+            }
+            hidden_depth = None;
+        }
+        visible.push(i);
+        if collapsed.contains(&i) {
+            hidden_depth = Some(row.depth);
+        }
+    }
+    visible
+}
+
+pub fn visible_count(rows: &[TemplateRow], collapsed: &HashSet<usize>) -> usize {
+    visible_row_indices(rows, collapsed).len()
+}
+
+/// Parent row index (nearest preceding row with a smaller depth),
+/// or None at the top level / out of range.
+pub fn parent_index(rows: &[TemplateRow], idx: usize) -> Option<usize> {
+    let depth = rows.get(idx)?.depth;
+    if depth == 0 {
+        return None;
+    }
+    rows[..idx].iter().rposition(|r| r.depth < depth)
+}
+
+/// True when no ancestor of idx is collapsed (a collapsed row
+/// itself stays visible; only its descendants hide).
+pub fn is_visible(rows: &[TemplateRow], collapsed: &HashSet<usize>, idx: usize) -> bool {
+    let mut cur = idx;
+    while let Some(p) = parent_index(rows, cur) {
+        if collapsed.contains(&p) {
+            return false;
+        }
+        cur = p;
+    }
+    true
+}
+
+/// idx if visible, else its nearest visible ancestor (where the
+/// selection goes when a collapse hides it). Out-of-range indices
+/// clamp to the last row first; empty rows yield 0.
+pub fn nearest_visible_ancestor(
+    rows: &[TemplateRow],
+    collapsed: &HashSet<usize>,
+    idx: usize,
+) -> usize {
+    if rows.is_empty() {
+        return 0;
+    }
+    let mut cur = idx.min(rows.len() - 1);
+    loop {
+        if is_visible(rows, collapsed, cur) {
+            return cur;
+        }
+        match parent_index(rows, cur) {
+            Some(p) => cur = p,
+            None => return cur,
+        }
+    }
+}
+
+/// Resolve a stored selection (an underlying row index) to a
+/// visible one: None stays None, out-of-range clamps to the last
+/// row, a hidden row moves to its nearest visible ancestor.
+pub fn resolve_selection(
+    rows: &[TemplateRow],
+    collapsed: &HashSet<usize>,
+    selected: Option<usize>,
+) -> Option<usize> {
+    if rows.is_empty() {
+        return None;
+    }
+    let idx = selected?;
+    Some(nearest_visible_ancestor(rows, collapsed, idx))
+}
+
+/// Flip a parent row's collapsed state; leaves and out-of-range
+/// indices are no-ops. Returns true when the set changed.
+pub fn toggle_collapsed(
+    rows: &[TemplateRow],
+    collapsed: &mut HashSet<usize>,
+    idx: usize,
+) -> bool {
+    let Some(row) = rows.get(idx) else {
+        return false;
+    };
+    if !row.has_children {
+        return false;
+    }
+    if collapsed.contains(&idx) {
+        collapsed.remove(&idx);
+    } else {
+        collapsed.insert(idx);
+    }
+    true
+}
+
+/// Left arrow in the tree: collapse an expanded parent (stay on
+/// it), otherwise move to the parent row. Returns the new
+/// selection (an underlying row index).
+pub fn handle_left_key(
+    rows: &[TemplateRow],
+    collapsed: &mut HashSet<usize>,
+    idx: usize,
+) -> usize {
+    if rows.is_empty() {
+        return 0;
+    }
+    let cur = idx.min(rows.len() - 1);
+    if rows[cur].has_children && !collapsed.contains(&cur) {
+        collapsed.insert(cur);
+        return cur;
+    }
+    parent_index(rows, cur).unwrap_or(cur)
+}
+
+/// Right arrow in the tree: expand a collapsed parent (stay on
+/// it), otherwise move into the first child. Returns the new
+/// selection (an underlying row index).
+pub fn handle_right_key(
+    rows: &[TemplateRow],
+    collapsed: &mut HashSet<usize>,
+    idx: usize,
+) -> usize {
+    if rows.is_empty() {
+        return 0;
+    }
+    let cur = idx.min(rows.len() - 1);
+    if !rows[cur].has_children {
+        return cur;
+    }
+    if collapsed.remove(&cur) {
+        return cur;
+    }
+    // Expanded parent: the next row is its first child (pre-order).
+    let next = cur + 1;
+    if next < rows.len() && rows[next].depth > rows[cur].depth {
+        next
+    } else {
+        cur
+    }
 }
 
 /// Path/status line above the list (also flags decode errors and a
@@ -409,6 +589,150 @@ mod tests {
         let err = load_template_file(&bad, &[]).unwrap_err();
         assert!(err.contains("line 2"), "{err}");
         let _ = std::fs::remove_file(&bad);
+    }
+
+
+    // Rows: 0:a(leaf) 1:p{2:c1{3:g1,4:g2},5:c2} 6:z(leaf)
+    fn sample_rows() -> Vec<TemplateRow> {
+        let mut c1 = node("c1", "sub", 20, 12);
+        c1.children.push(node("g1", "u1", 30, 1));
+        c1.children.push(node("g2", "u1", 31, 1));
+        let mut p = node("p", "sub", 8, 24);
+        p.children.push(c1);
+        p.children.push(node("c2", "u2", 32, 2));
+        let tree = TemplateTree {
+            fields: vec![node("a", "u4", 0, 4), p, node("z", "u4", 36, 4)],
+            consumed: 40,
+            errors: Vec::new(),
+        };
+        flatten_tree(&tree)
+    }
+
+    #[test]
+    fn visible_indices_hide_descendants_of_collapsed() {
+        let rows = sample_rows();
+        assert_eq!(rows.len(), 7);
+        let none: HashSet<usize> = HashSet::new();
+        assert_eq!(visible_row_indices(&rows, &none), vec![0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(visible_count(&rows, &none), 7);
+        // Collapse c1 (2): only its children hide.
+        let c = HashSet::from([2]);
+        assert_eq!(visible_row_indices(&rows, &c), vec![0, 1, 2, 5, 6]);
+        // Collapse p (1): whole subtree hides, following top row stays.
+        let c = HashSet::from([1]);
+        assert_eq!(visible_row_indices(&rows, &c), vec![0, 1, 6]);
+        // Nested collapse under a collapsed parent changes nothing.
+        let c = HashSet::from([1, 2]);
+        assert_eq!(visible_row_indices(&rows, &c), vec![0, 1, 6]);
+        // A leaf index in the set hides nothing.
+        let c = HashSet::from([0, 3]);
+        assert_eq!(visible_row_indices(&rows, &c), vec![0, 1, 2, 3, 4, 5, 6]);
+        assert!(visible_row_indices(&[], &HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn marker_and_toggle_only_apply_to_parents() {
+        let rows = sample_rows();
+        let mut c: HashSet<usize> = HashSet::new();
+        assert_eq!(marker_for(&rows[1], &c, 1), Some("[-]"));
+        assert_eq!(marker_for(&rows[0], &c, 0), None);
+        assert_eq!(marker_for(&rows[3], &c, 3), None);
+        // Leaf / out-of-range toggles are no-ops.
+        assert!(!toggle_collapsed(&rows, &mut c, 0));
+        assert!(!toggle_collapsed(&rows, &mut c, 99));
+        assert!(c.is_empty());
+        assert!(toggle_collapsed(&rows, &mut c, 1));
+        assert_eq!(marker_for(&rows[1], &c, 1), Some("[+]"));
+        assert!(toggle_collapsed(&rows, &mut c, 1));
+        assert!(c.is_empty());
+        assert_eq!(marker_for(&rows[1], &c, 1), Some("[-]"));
+    }
+
+    #[test]
+    fn hidden_selection_moves_to_nearest_visible_ancestor() {
+        let rows = sample_rows();
+        let c = HashSet::from([1]);
+        assert_eq!(nearest_visible_ancestor(&rows, &c, 1), 1);
+        assert_eq!(nearest_visible_ancestor(&rows, &c, 2), 1);
+        assert_eq!(nearest_visible_ancestor(&rows, &c, 4), 1);
+        assert_eq!(parent_index(&rows, 4), Some(2));
+        assert_eq!(parent_index(&rows, 1), None);
+        assert_eq!(parent_index(&rows, 99), None);
+        // Doubly hidden: grandchild of two collapsed parents -> top.
+        let c = HashSet::from([1, 2]);
+        assert_eq!(nearest_visible_ancestor(&rows, &c, 3), 1);
+        // Only the inner parent collapsed: grandchild -> inner parent.
+        let c = HashSet::from([2]);
+        assert_eq!(nearest_visible_ancestor(&rows, &c, 3), 2);
+        assert_eq!(nearest_visible_ancestor(&rows, &c, 5), 5);
+        assert_eq!(resolve_selection(&rows, &c, None), None);
+        assert_eq!(resolve_selection(&rows, &c, Some(4)), Some(2));
+        assert_eq!(resolve_selection(&rows, &c, Some(99)), Some(6));
+        assert_eq!(resolve_selection(&[], &c, Some(0)), None);
+        let c = HashSet::from([1]);
+        assert_eq!(resolve_selection(&rows, &c, Some(3)), Some(1));
+    }
+
+    #[test]
+    fn left_collapses_or_moves_to_parent() {
+        let rows = sample_rows();
+        // Expanded parent: Left collapses, selection stays.
+        let mut c: HashSet<usize> = HashSet::new();
+        assert_eq!(handle_left_key(&rows, &mut c, 1), 1);
+        assert_eq!(c, HashSet::from([1]));
+        // Collapsed top parent: Left has no parent, stays.
+        assert_eq!(handle_left_key(&rows, &mut c, 1), 1);
+        // Expanded inner parent: Left collapses it, stays.
+        let mut c: HashSet<usize> = HashSet::new();
+        assert_eq!(handle_left_key(&rows, &mut c, 2), 2);
+        assert_eq!(c, HashSet::from([2]));
+        // Collapsed inner parent: Left moves to parent p.
+        assert_eq!(handle_left_key(&rows, &mut c, 2), 1);
+        // Leaf: Left moves to parent.
+        let mut c: HashSet<usize> = HashSet::new();
+        assert_eq!(handle_left_key(&rows, &mut c, 3), 2);
+        assert_eq!(handle_left_key(&rows, &mut c, 5), 1);
+        // Top-level leaves: nowhere to go.
+        assert_eq!(handle_left_key(&rows, &mut c, 0), 0);
+        assert_eq!(handle_left_key(&rows, &mut c, 6), 6);
+        assert!(c.is_empty());
+        assert_eq!(handle_left_key(&[], &mut c, 0), 0);
+    }
+
+    #[test]
+    fn right_expands_or_moves_to_first_child() {
+        let rows = sample_rows();
+        // Collapsed parent: Right expands, selection stays.
+        let mut c = HashSet::from([1]);
+        assert_eq!(handle_right_key(&rows, &mut c, 1), 1);
+        assert!(c.is_empty());
+        // Expanded parent: Right moves into the first child.
+        assert_eq!(handle_right_key(&rows, &mut c, 1), 2);
+        assert_eq!(handle_right_key(&rows, &mut c, 2), 3);
+        // Collapsed inner parent: Right expands, stays.
+        let mut c = HashSet::from([2]);
+        assert_eq!(handle_right_key(&rows, &mut c, 2), 2);
+        assert!(c.is_empty());
+        // Leaf: Right stays.
+        let mut c: HashSet<usize> = HashSet::new();
+        assert_eq!(handle_right_key(&rows, &mut c, 3), 3);
+        assert_eq!(handle_right_key(&rows, &mut c, 6), 6);
+        assert_eq!(handle_right_key(&[], &mut c, 0), 0);
+    }
+
+    #[test]
+    fn apply_clears_collapsed_and_stale() {
+        let dir = std::env::temp_dir().join("hhd-wayland-template-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dsl = dir.join("collapse.tpl");
+        std::fs::write(&dsl, "seq:\n  - u1 a\n").unwrap();
+        let mut state = load_template_file(&dsl, &[7]).unwrap();
+        state.collapsed.insert(0);
+        state.stale = true;
+        state.apply(&[9]);
+        assert!(state.collapsed.is_empty());
+        assert!(!state.stale);
+        let _ = std::fs::remove_file(&dsl);
     }
 
     #[test]

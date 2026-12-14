@@ -1065,8 +1065,8 @@ struct Editor {
     readonly: bool,
     bookmarks: [Option<u64>; 10],
     /// Binary template loaded for this document (Results >
-    /// Template pane); snapshot flagged `stale` on edits
-    /// (template_pane::TemplateState, flat list -- no tree widget).
+    /// Template pane); snapshot flagged stale on edits. Its
+    /// collapsed set hides descendants in the template pane.
     template: Option<template_pane::TemplateState>,
     metrics: Metrics,
 }
@@ -5448,26 +5448,107 @@ impl App {
                             _ => {}
                         }
                     } else if self.search_dock_tab == 3 {
-                        let n = self.editor().template.as_ref().map_or(0, |s| s.rows.len());
-                        if n > 0 {
-                            let cur = self.template_selected_row.unwrap_or(0).min(n - 1);
+                        // Visible rows only: collapsed subtrees are
+                        // skipped. Left/Right collapse/expand or
+                        // move to parent/child; Enter/Space toggles
+                        // a parent (Enter on a leaf re-selects it).
+                        let resolved = {
+                            let ed = self.editor();
+                            ed.template.as_ref().and_then(|state| {
+                                if state.rows.is_empty() {
+                                    None
+                                } else {
+                                    let visible = template_pane::visible_row_indices(
+                                        &state.rows,
+                                        &state.collapsed,
+                                    );
+                                    let cur = template_pane::resolve_selection(
+                                        &state.rows,
+                                        &state.collapsed,
+                                        self.template_selected_row,
+                                    )
+                                    .unwrap_or(visible[0]);
+                                    Some((cur, visible))
+                                }
+                            })
+                        };
+                        if let Some((cur, visible)) = resolved {
+                            let pos =
+                                visible.iter().position(|&i| i == cur).unwrap_or(0);
+                            let last = visible.len() - 1;
                             match sym {
                                 s if s == KEY_Up => {
-                                    self.template_row_selected(cur.saturating_sub(1))
+                                    self.template_row_selected(
+                                        visible[pos.saturating_sub(1)],
+                                    )
                                 }
                                 s if s == KEY_Down => {
-                                    self.template_row_selected((cur + 1).min(n - 1))
+                                    self.template_row_selected(
+                                        visible[(pos + 1).min(last)],
+                                    )
                                 }
                                 s if s == KEY_Prior => {
-                                    self.template_row_selected(cur.saturating_sub(10))
+                                    self.template_row_selected(
+                                        visible[pos.saturating_sub(10)],
+                                    )
                                 }
                                 s if s == KEY_Next => {
-                                    self.template_row_selected((cur + 10).min(n - 1))
+                                    self.template_row_selected(
+                                        visible[(pos + 10).min(last)],
+                                    )
                                 }
-                                s if s == KEY_Home => self.template_row_selected(0),
-                                s if s == KEY_End => self.template_row_selected(n - 1),
-                                s if s == KEY_Return || s == KEY_KP_Enter => {
-                                    self.template_row_selected(cur)
+                                s if s == KEY_Home => {
+                                    self.template_row_selected(visible[0])
+                                }
+                                s if s == KEY_End => {
+                                    self.template_row_selected(visible[last])
+                                }
+                                s if s == KEY_Left => {
+                                    let next = self.tabs[self.active]
+                                        .template
+                                        .as_mut()
+                                        .map_or(cur, |state| {
+                                            template_pane::handle_left_key(
+                                                &state.rows,
+                                                &mut state.collapsed,
+                                                cur,
+                                            )
+                                        });
+                                    self.template_row_selected(next);
+                                }
+                                s if s == KEY_Right => {
+                                    let next = self.tabs[self.active]
+                                        .template
+                                        .as_mut()
+                                        .map_or(cur, |state| {
+                                            template_pane::handle_right_key(
+                                                &state.rows,
+                                                &mut state.collapsed,
+                                                cur,
+                                            )
+                                        });
+                                    self.template_row_selected(next);
+                                }
+                                s if s == KEY_Return
+                                    || s == KEY_KP_Enter
+                                    || s == KEY_space =>
+                                {
+                                    let toggled = self.tabs[self.active]
+                                        .template
+                                        .as_mut()
+                                        .map_or(false, |state| {
+                                            template_pane::toggle_collapsed(
+                                                &state.rows,
+                                                &mut state.collapsed,
+                                                cur,
+                                            )
+                                        });
+                                    if toggled
+                                        || sym == KEY_Return
+                                        || sym == KEY_KP_Enter
+                                    {
+                                        self.template_row_selected(cur);
+                                    }
                                 }
                                 _ => {}
                             }
@@ -7452,7 +7533,9 @@ impl App {
                     self.search_scroll = (self.search_scroll + steps as f64 * 30.0).clamp(0.0, self.search_results.len() as f64 * 20.0);
                     self.dirty = true;
                 } else if id == "search_dock" && self.search_dock_tab == 3 {
-                    let n = self.editor().template.as_ref().map_or(0, |s| s.rows.len());
+                    let n = self.editor().template.as_ref().map_or(0, |s| {
+                        template_pane::visible_count(&s.rows, &s.collapsed)
+                    });
                     self.template_scroll = (self.template_scroll + steps as f64 * 30.0)
                         .clamp(0.0, n as f64 * 20.0);
                     self.dirty = true;
@@ -7839,15 +7922,21 @@ impl App {
     /// range (len 0 -> caret), scroll it visible, and show its
     /// full details in the status line.
     fn template_row_selected(&mut self, idx: usize) {
-        let Some(row) = self.tabs[self.active]
+        // A hidden row (under a collapsed ancestor) selects its
+        // nearest visible ancestor instead.
+        let Some((resolved, row)) = self.tabs[self.active]
             .template
             .as_ref()
-            .and_then(|s| s.rows.get(idx))
-            .cloned()
+            .filter(|s| s.rows.get(idx).is_some())
+            .map(|s| {
+                let resolved =
+                    template_pane::nearest_visible_ancestor(&s.rows, &s.collapsed, idx);
+                (resolved, s.rows[resolved].clone())
+            })
         else {
             return;
         };
-        self.template_selected_row = Some(idx);
+        self.template_selected_row = Some(resolved);
         self.tool_focus = ToolFocus::Results;
         let (start, len) = template_pane::selection_range(&row, self.editor().len());
         if len == 0 {
@@ -8077,18 +8166,24 @@ impl App {
             }
         } else {
             // Template tab: path/status line, Open/Close buttons and
-            // a flat pre-order list (the custom toolkit has no tree
-            // widget, so rows are indented by depth with no
-            // expand/collapse -- documented MVP limitation).
-            let (path_line, has_template, rows) = {
+            // a flat pre-order list indented by depth; parents carry
+            // a [+]/[-] marker toggling a collapsed set that hides
+            // their descendants (see template_pane).
+            let (path_line, has_template, rows, collapsed) = {
                 let ed = self.editor();
                 match &ed.template {
                     Some(state) => (
                         template_pane::summary_line(Some(state)),
                         true,
                         state.rows.clone(),
+                        state.collapsed.clone(),
                     ),
-                    None => (template_pane::summary_line(None), false, Vec::new()),
+                    None => (
+                        template_pane::summary_line(None),
+                        false,
+                        Vec::new(),
+                        std::collections::HashSet::new(),
+                    ),
                 }
             };
             ui.text(
@@ -8128,23 +8223,36 @@ impl App {
             } else {
                 let row_h = 20.0;
                 let vis = ((rect.bottom() - y) / row_h).floor().max(1.0) as usize;
+                // Visible rows only: descendants of collapsed
+                // parents are hidden. The stored selection is an
+                // underlying row index; resolve it here in case a
+                // collapse or reload hid or invalidated it.
+                let visible =
+                    template_pane::visible_row_indices(&rows, &collapsed);
+                self.template_selected_row = template_pane::resolve_selection(
+                    &rows,
+                    &collapsed,
+                    self.template_selected_row,
+                );
                 let max_scroll =
-                    (rows.len().saturating_sub(vis) as f64 * row_h).max(0.0);
+                    (visible.len().saturating_sub(vis) as f64 * row_h).max(0.0);
                 self.template_scroll = self.template_scroll.clamp(0.0, max_scroll);
                 // Keep the (keyboard/click) selection visible.
-                if let Some(sel) = self
-                    .template_selected_row
-                    .filter(|&s| s < rows.len())
-                {
-                    let skip = (self.template_scroll / row_h) as usize;
-                    if sel < skip {
-                        self.template_scroll = sel as f64 * row_h;
-                    } else if sel >= skip + vis {
-                        self.template_scroll = (sel + 1 - vis) as f64 * row_h;
+                if let Some(sel) = self.template_selected_row {
+                    if let Some(pos) = visible.iter().position(|&i| i == sel) {
+                        let skip = (self.template_scroll / row_h) as usize;
+                        if pos < skip {
+                            self.template_scroll = pos as f64 * row_h;
+                        } else if pos >= skip + vis {
+                            self.template_scroll = (pos + 1 - vis) as f64 * row_h;
+                        }
                     }
                 }
                 let skip = (self.template_scroll / row_h) as usize;
-                for (vi, idx) in (skip..rows.len()).take(vis).enumerate() {
+                let marker_w = ui.measure("[-]", FontKind::Mono, 12.0);
+                for (vi, &idx) in
+                    visible.iter().skip(skip).take(vis).enumerate()
+                {
                     let ry = y + vi as f64 * row_h;
                     let r = Rect::new(rect.x + 2.0, ry - 2.0, rect.w - 4.0, row_h);
                     if self.template_selected_row == Some(idx) {
@@ -8152,15 +8260,53 @@ impl App {
                     }
                     let row = &rows[idx];
                     let indent = rect.x + 8.0 + row.depth as f64 * 18.0;
+                    // Marker first: it claims the press ahead of the
+                    // full-row clickable below, so a marker click
+                    // toggles (and selects) while clicks elsewhere
+                    // in the row keep the plain select behaviour.
+                    // Leaf rows reserve the same width as a spacer.
+                    if let Some(marker) =
+                        template_pane::marker_for(row, &collapsed, idx)
+                    {
+                        ui.text(
+                            indent,
+                            ry,
+                            marker,
+                            FontKind::Mono,
+                            12.0,
+                            ui.st.palette.text,
+                        );
+                        let marker_rect =
+                            Rect::new(indent, ry - 2.0, marker_w + 6.0, row_h);
+                        if ui.clickable(
+                            &format!("dock_template_toggle_{idx}"),
+                            marker_rect,
+                        ) {
+                            let toggled = self.tabs[self.active]
+                                .template
+                                .as_mut()
+                                .map_or(false, |state| {
+                                    template_pane::toggle_collapsed(
+                                        &state.rows,
+                                        &mut state.collapsed,
+                                        idx,
+                                    )
+                                });
+                            if toggled {
+                                self.template_row_selected(idx);
+                            }
+                        }
+                    }
+                    let label_x = indent + marker_w + 6.0;
                     ui.text(
-                        indent,
+                        label_x,
                         ry,
                         &fit_text(
                             ui,
                             &row.label,
                             FontKind::Mono,
                             12.0,
-                            (rect.right() - indent - 8.0).max(40.0),
+                            (rect.right() - label_x - 8.0).max(40.0),
                         ),
                         FontKind::Mono,
                         12.0,
