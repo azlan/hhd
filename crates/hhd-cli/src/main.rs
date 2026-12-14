@@ -6,7 +6,7 @@
 //!   hhd-cli find <file> <hex-pattern>        offsets of all matches
 //!   hhd-cli stats <file>                     byte histogram summary + entropy
 //!   hhd-cli dump <file> [bytes-per-row]      hex dump to stdout
-//!   hhd-cli template <file> <template-file>  decode a binary with a template (.ksy, .hexpat or DSL)
+//!   hhd-cli template <file> <template-file>  decode a binary with a template (.ksy, .hexpat or DSL); add --json for machine-readable output
 
 use hhd_core::checksum::{byte_frequencies, compute, compute_all, entropy, ChecksumAlgo};
 use hhd_core::document::HexDocument;
@@ -14,7 +14,7 @@ use hhd_core::hexpat::parse_hexpat_from_file;
 use hhd_core::inspector::{inspect, Endian};
 use hhd_core::ksy::parse_ksy_from_file;
 use hhd_core::search::{find_all_from, format_hex_dump, parse_hex_pattern};
-use hhd_core::template::{parse_template, FieldNode, Template, TemplateValue};
+use hhd_core::template::{parse_template, FieldNode, Template, TemplateTree, TemplateValue};
 
 fn algo_by_name(name: &str) -> Option<ChecksumAlgo> {
     let n = name.to_ascii_lowercase().replace('-', "").replace('_', "");
@@ -131,12 +131,111 @@ fn print_node(node: &FieldNode, depth: usize) {
     }
 }
 
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn json_value(value: &TemplateValue) -> String {
+    match value {
+        TemplateValue::UInt(v) => format!("{{\"kind\":\"uint\",\"value\":{v}}}"),
+        TemplateValue::Int(v) => format!("{{\"kind\":\"int\",\"value\":{v}}}"),
+        TemplateValue::Float(v) if v.is_finite() => {
+            format!("{{\"kind\":\"float\",\"value\":{v:?}}}")
+        }
+        TemplateValue::Float(_) => "{\"kind\":\"float\",\"value\":null}".to_string(),
+        TemplateValue::Bytes(bytes) => {
+            let hex = bytes
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("{{\"kind\":\"bytes\",\"len\":{},\"hex\":\"{hex}\"}}", bytes.len())
+        }
+        TemplateValue::Str(text) => {
+            format!("{{\"kind\":\"str\",\"value\":\"{}\"}}", json_escape(text))
+        }
+    }
+}
+
+fn write_node_json(out: &mut String, node: &FieldNode, depth: usize) {
+    let indent = "  ".repeat(depth);
+    out.push_str(&format!(
+        "{indent}{{\n{indent}  \"name\": \"{}\",\n{indent}  \"type\": \"{}\",\n{indent}  \"offset\": {},\n{indent}  \"len\": {},",
+        json_escape(&node.name),
+        json_escape(&node.type_name),
+        node.offset,
+        node.len
+    ));
+    if let Some(value) = &node.value {
+        out.push_str(&format!("\n{indent}  \"value\": {},", json_value(value)));
+    }
+    if let Some(label) = &node.enum_label {
+        out.push_str(&format!(
+            "\n{indent}  \"enum_label\": \"{}\",",
+            json_escape(label)
+        ));
+    }
+    if let Some(error) = &node.error {
+        out.push_str(&format!("\n{indent}  \"error\": \"{}\",", json_escape(error)));
+    }
+    if node.children.is_empty() {
+        out.push_str(&format!("\n{indent}  \"children\": []\n{indent}}}"));
+    } else {
+        out.push_str(&format!("\n{indent}  \"children\": [\n"));
+        for (i, child) in node.children.iter().enumerate() {
+            write_node_json(out, child, depth + 2);
+            if i + 1 < node.children.len() {
+                out.push(',');
+            }
+            out.push('\n');
+        }
+        out.push_str(&format!("{indent}  ]\n{indent}}}"));
+    }
+}
+
+fn tree_to_json(file: &str, template: &str, size: u64, tree: &TemplateTree) -> String {
+    let mut out = String::new();
+    out.push_str("{\n");
+    out.push_str(&format!("  \"file\": \"{}\",\n", json_escape(file)));
+    out.push_str(&format!("  \"size\": {size},\n"));
+    out.push_str(&format!("  \"template\": \"{}\",\n", json_escape(template)));
+    out.push_str(&format!("  \"consumed\": {},\n", tree.consumed));
+    out.push_str("  \"fields\": [\n");
+    for (i, field) in tree.fields.iter().enumerate() {
+        write_node_json(&mut out, field, 2);
+        if i + 1 < tree.fields.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("  ],\n");
+    let view = tree
+        .errors
+        .iter()
+        .map(|e| format!("    \"{}\"", json_escape(e)))
+        .collect::<Vec<_>>()
+        .join(",\n");
+    out.push_str(&format!("  \"errors\": [\n{view}\n  ]\n}}"));
+    out
+}
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("");
     let usage: fn() -> ! = || {
         eprintln!("usage: hhd-cli <info|checksum|find|stats|dump|template> <file> [args...]");
-        eprintln!("       hhd-cli template <file> <template.ksy|template.hexpat|template-file>");
+        eprintln!("       hhd-cli template <file> <template.ksy|template.hexpat|template-file> [--json]");
         eprintln!(
             "       A .ksy suffix selects the Kaitai Struct front-end, a .hexpat suffix the ImHex pattern front-end; otherwise the DSL is used."
         );
@@ -253,11 +352,18 @@ fn main() {
                 }
             };
             let tree = tpl.apply(&data);
-            println!("{} ({} bytes)", path, data.len());
-            for field in &tree.fields {
-                print_node(field, 1);
+            if args.iter().any(|a| a == "--json") {
+                println!(
+                    "{}",
+                    tree_to_json(&path, &template_path, data.len() as u64, &tree)
+                );
+            } else {
+                println!("{} ({} bytes)", path, data.len());
+                for field in &tree.fields {
+                    print_node(field, 1);
+                }
+                println!("consumed: {} of {} bytes", tree.consumed, data.len());
             }
-            println!("consumed: {} of {} bytes", tree.consumed, data.len());
             for e in &tree.errors {
                 eprintln!("tree error: {e}");
             }
@@ -292,4 +398,39 @@ mod tests {
             "0xDEADBEEF (3735928559)"
         );
     }
-}
+
+    #[test]
+    fn json_tree_escapes_and_nests() {
+        let child = FieldNode {
+            name: "x\"y".into(),
+            type_name: "str".into(),
+            offset: 1,
+            len: 3,
+            value: Some(TemplateValue::Str("a\nb".into())),
+            children: Vec::new(),
+            error: None,
+            enum_label: None,
+        };
+        let parent = FieldNode {
+            name: "hdr".into(),
+            type_name: "u8[3]".into(),
+            offset: 0,
+            len: 3,
+            value: None,
+            children: vec![child],
+            error: Some("boom".into()),
+            enum_label: Some("PNG".into()),
+        };
+        let tree = TemplateTree {
+            fields: vec![parent],
+            consumed: 3,
+            errors: vec!["hdr: boom".into()],
+        };
+        let json = tree_to_json("a.bin", "a.ksy", 3, &tree);
+        assert!(json.contains("\"name\": \"x\\\"y\""), "{json}");
+        assert!(json.contains("\"kind\":\"str\""), "{json}");
+        assert!(json.contains("a\\nb"), "{json}");
+        assert!(json.contains("\"enum_label\": \"PNG\""), "{json}");
+        assert!(json.contains("\"error\": \"boom\""), "{json}");
+        assert!(json.contains("\"consumed\": 3"), "{json}");
+    }}
