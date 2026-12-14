@@ -182,6 +182,9 @@ struct WSettings {
     checksum_crc_refin: bool,
     checksum_crc_refout: bool,
     checksum_crc_xorout: u32,
+    // Last template successfully applied (shared key with
+    // hhd-win32); restored silently at startup, no --template.
+    last_template: String,
 }
 
 impl Default for WSettings {
@@ -274,6 +277,7 @@ impl Default for WSettings {
             checksum_crc_refin: false,
             checksum_crc_refout: false,
             checksum_crc_xorout: 0,
+            last_template: String::new(),
         }
     }
 }
@@ -677,6 +681,9 @@ fn load_settings() -> WSettings {
     if let Some(b) = get("checksum_crc_refout").and_then(|x| x.as_bool()) {
         s.checksum_crc_refout = b;
     }
+    if let Some(t) = get("last_template").and_then(|x| x.as_str()) {
+        s.last_template = t.to_string();
+    }
     s
 }
 
@@ -791,6 +798,7 @@ fn save_settings(s: &WSettings) {
         "checksum_crc_refin": s.checksum_crc_refin,
         "checksum_crc_refout": s.checksum_crc_refout,
         "checksum_crc_xorout": s.checksum_crc_xorout,
+        "last_template": s.last_template,
     });
     let body = serde_json::to_string_pretty(&v).unwrap_or_default();
     let _ = std::fs::write(&path, format!("// HHD settings (JSONC: comments and trailing commas are OK)\n{body}"));
@@ -7944,11 +7952,13 @@ impl App {
                 format!(", {} error(s)", state.tree.errors.len())
             }
         );
+        self.settings.last_template = path.to_string_lossy().into_owned();
         self.tabs[self.active].template = Some(state);
         self.template_selected_row = None;
         self.template_scroll = 0.0;
         // Loading reveals the pane on its Template tab; the other
-        // pane tabs keep their own state untouched.
+        // pane tabs keep their own state untouched. The toggle
+        // persists settings, including last_template.
         self.toggle_results_pane(3, true);
         self.status_msg = Some(summary);
         self.dirty = true;
@@ -7957,7 +7967,10 @@ impl App {
     /// Analysis > Close template / the pane's Close button: drop
     /// the active tab's template (the pane stays open, empty).
     fn close_template(&mut self) {
-        if self.tabs[self.active].template.take().is_some() {
+        let had_template = self.tabs[self.active].template.take().is_some();
+        self.settings.last_template.clear();
+        save_settings(&self.settings);
+        if had_template {
             self.template_selected_row = None;
             self.template_scroll = 0.0;
             self.status_msg = Some("Template closed".to_string());
@@ -11754,7 +11767,7 @@ fn main() {
             }
         }
     }
-    let settings = load_settings();
+    let mut settings = load_settings();
     let mut tabs: Vec<Editor> = Vec::new();
     for p in files.iter() {
         match HexDocument::open_path(p) {
@@ -11771,21 +11784,63 @@ fn main() {
         tabs.push(Editor::new(HexDocument::new_empty()));
     }
     let active = tabs.len() - 1;
-    // CLI --template: decode it into the active tab up front so the GUI
-    // starts with the Template pane populated (also headless-testable).
+    // --template wins; otherwise restore the last applied template
+    // silently (stderr/status only, no dialog) into the active tab.
+    let cli_template_given = template_path.is_some();
+    let restored_template = if cli_template_given {
+        None
+    } else {
+        let p = PathBuf::from(&settings.last_template);
+        (!settings.last_template.is_empty() && p.is_file()).then_some(p)
+    };
+    let is_restored = !cli_template_given && restored_template.is_some();
+    let missing_last_template = !cli_template_given
+        && !settings.last_template.is_empty()
+        && !PathBuf::from(&settings.last_template).is_file();
+    let startup_tpl = template_path.or(restored_template);
+    // Decode the startup template into the active tab up front so
+    // the GUI starts with the Template pane populated.
     let mut startup_template = false;
-    if let Some(tpl) = template_path {
+    let mut startup_status_msg: Option<String> = missing_last_template
+        .then(|| format!("Last template not found: {}", settings.last_template));
+    if let Some(tpl) = startup_tpl {
         if let Some(tab) = tabs.last_mut() {
             let len = tab.doc.len();
-            match tab.doc.read_range(0, len) {
-                Ok(data) => match template_pane::load_template_file(&tpl, &data) {
-                    Ok(state) => {
-                        tab.template = Some(state);
-                        startup_template = true;
+            if is_restored && template_pane::needs_large_read_confirm(len) {
+                // Never materialise a large document for a silent
+                // restore; keep last_template for smaller documents.
+                let msg = format!(
+                    "Last template not auto-restored: document is {len} bytes (over 256 MiB)"
+                );
+                eprintln!("hhd: {msg}");
+                startup_status_msg = Some(msg);
+            } else {
+                match tab.doc.read_range(0, len) {
+                    Ok(data) => match template_pane::load_template_file(&tpl, &data) {
+                        Ok(state) => {
+                            tab.template = Some(state);
+                            startup_template = true;
+                            settings.last_template = tpl.to_string_lossy().into_owned();
+                        }
+                        Err(e) => {
+                            eprintln!("hhd: {e}");
+                            startup_status_msg = Some(if is_restored {
+                                format!("Last template not restored: {}", e.replace('\n', " "))
+                            } else {
+                                e
+                            });
+                        }
+                    },
+                    Err(e) => {
+                        let msg = format!("hhd: cannot read document for template: {e}");
+                        eprintln!("{msg}");
+                        startup_status_msg = Some(if is_restored {
+                            format!("Last template not restored: cannot read the document: {e}")
+                        } else {
+                            msg
+                        });
                     }
-                    Err(e) => eprintln!("hhd: {e}"),
-                },
-                Err(e) => eprintln!("hhd: cannot read document for template: {e}"),
+                }
             }
         }
     }
@@ -11948,7 +12003,7 @@ fn main() {
         stats_rx: None,
         compare: None,
         compare_panes: None,
-        status_msg: None,
+        status_msg: startup_status_msg,
         editor_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
         tab_rects: Vec::new(),
         inspector_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
