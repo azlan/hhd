@@ -600,7 +600,8 @@ impl Parser {
                     })
                 }
                 "_read_unsigned" | "_read_signed" | "_read_string" | "_pow" | "_min" | "_max"
-                | "_abs" | "_call_fn"
+                | "_abs" | "_call_fn" | "_find_sequence" | "_find_sequence_in_range"
+                | "_find_string" | "_find_string_in_range" | "_member_count"
                     if self.peek() == Some(&Tok::Sym("(".to_string())) =>
                 {
                     self.take(); // '('
@@ -810,13 +811,32 @@ impl AssignOp {
     }
 }
 
+/// Assignment target in a .hexpat statement: a plain variable ('x = ...'),
+/// a struct member ('a.b = ...', chains allowed) or an array element
+/// ('arr[i] = ...', combinable with members: 'arr[i].b = ...').
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AssignTarget {
+    Var(String),
+    Member { base: Box<AssignTarget>, name: String },
+    Element { base: Box<AssignTarget>, index: Expr },
+}
+
+impl AssignTarget {
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Self::Var(name) => name.clone(),
+            Self::Member { base, name } => format!("{}.{}", base.describe(), name),
+            Self::Element { base, .. } => format!("{}[]", base.describe()),
+        }
+    }
+}
+
 /// One compiled .hexpat fn body, executed by Env at a call site so
 /// assignments to caller-visible variables take effect.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct FnBody {
     pub(crate) params: Vec<FnParam>,
     pub(crate) stmts: Vec<FnStmt>,
-    pub(crate) ret: Option<Expr>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -833,11 +853,57 @@ pub(crate) enum FnStmt {
         init: Option<Expr>,
     },
     Assign {
-        name: String,
+        target: AssignTarget,
         op: AssignOp,
         expr: Expr,
     },
     Expr(Expr),
+    /// '{ ... }' block: declarations inside stay local to the block,
+    /// assignments still search outward (globals/locals mutate).
+    Block(Vec<FnStmt>),
+    If {
+        cond: Expr,
+        then: Vec<FnStmt>,
+        otherwise: Vec<FnStmt>,
+    },
+    While {
+        cond: Expr,
+        body: Vec<FnStmt>,
+    },
+    DoWhile {
+        cond: Expr,
+        body: Vec<FnStmt>,
+    },
+    For {
+        init: Option<Box<FnStmt>>,
+        cond: Option<Expr>,
+        step: Option<Box<FnStmt>>,
+        body: Vec<FnStmt>,
+    },
+    Return(Option<Expr>),
+    Break,
+    Continue,
+}
+
+/// Hard cap on iterations of any single loop execution in a .hexpat fn
+/// body, so a pattern conditioned on a never-changing value cannot spin
+/// forever evaluating one field.
+pub(crate) const MAX_FN_LOOP_ITERATIONS: u64 = 1_000_000;
+
+/// Control flow yielded by executing fn statements.
+#[derive(Debug, Clone, PartialEq)]
+enum FnFlow {
+    Normal,
+    Break,
+    Continue,
+    Return(Value),
+}
+
+fn loop_limit_error(fname: &str) -> String {
+    format!(
+        "loop iteration limit exceeded in function '{fname}': exceeded {} iterations (possible infinite loop)",
+        MAX_FN_LOOP_ITERATIONS
+    )
 }
 
 /// Scope stack for expression evaluation. Scopes live in an arena (ids stay
@@ -1416,6 +1482,142 @@ impl Env {
         Err(format!("unknown variable '{name}' in assignment"))
     }
 
+    /// Assign through a general target ('x', 'a.b', 'arr[i]', 'arr[i].b'):
+    /// plain variables keep assign_var's typed semantics; members and
+    /// elements read the current value at the target, apply the operator,
+    /// then write the updated base back through its own target. Struct
+    /// members also update the struct's arena scope (which member reads
+    /// consult first), so later 'a.b' reads see the new value.
+    pub(crate) fn assign_target(
+        &mut self,
+        target: &AssignTarget,
+        op: AssignOp,
+        value: Value,
+    ) -> Result<Value, String> {
+        match target {
+            AssignTarget::Var(name) => self.assign_var(name, op, value),
+            AssignTarget::Member { base, name } => {
+                let mut base_value = self.read_target(base)?;
+                let current = self.read_member(&base_value, name)?;
+                let computed = apply_assign_op(op, current, value, name)?;
+                self.write_member(&mut base_value, name, computed.clone())?;
+                self.assign_target(base, AssignOp::Set, base_value)?;
+                Ok(computed)
+            }
+            AssignTarget::Element { base, index } => {
+                let describe = target.describe();
+                let raw_index = self.eval(index)?;
+                let idx = as_int(raw_index, "[]")?;
+                if idx < 0 {
+                    return Err(format!("negative index in assignment to '{describe}'"));
+                }
+                let idx = idx as usize;
+                let mut base_value = self.read_target(base)?;
+                let current = read_element(&base_value, idx, &describe)?;
+                let computed = apply_assign_op(op, current, value, &describe)?;
+                write_element(&mut base_value, idx, computed.clone(), &describe)?;
+                self.assign_target(base, AssignOp::Set, base_value)?;
+                Ok(computed)
+            }
+        }
+    }
+
+    /// Current value at an assignment target's location, resolved with
+    /// assign_var's scope-stack search for the base name.
+    fn read_target(&mut self, target: &AssignTarget) -> Result<Value, String> {
+        match target {
+            AssignTarget::Var(name) => {
+                let stack = self.stack.clone();
+                for &id in stack.iter().rev() {
+                    if let Some(v) = self.variables[id].get(name).cloned() {
+                        return Ok(v);
+                    }
+                    if let Some(v) = self.scopes[id].get(name).cloned() {
+                        return Ok(v);
+                    }
+                    if self.lazy[id].contains_key(name) {
+                        return self.resolve_lazy(id, name, true);
+                    }
+                }
+                Err(format!("unknown identifier '{name}'"))
+            }
+            AssignTarget::Member { base, name } => {
+                let base_value = self.read_target(base)?;
+                self.read_member(&base_value, name)
+            }
+            AssignTarget::Element { base, index } => {
+                let raw_index = self.eval(index)?;
+                let idx = as_int(raw_index, "[]")?;
+                if idx < 0 {
+                    return Err("negative index".into());
+                }
+                let base_value = self.read_target(base)?;
+                read_element(&base_value, idx as usize, &target.describe())
+            }
+        }
+    }
+
+    /// Member read mirroring Node::Member evaluation (arena scope first,
+    /// then the snapshot), plus variables bound in the arena scope.
+    fn read_member(&mut self, base: &Value, field: &str) -> Result<Value, String> {
+        match base {
+            Value::Struct(s) => {
+                if let Some(sid) = s.scope_id {
+                    if let Some(v) = self.scopes[sid].get(field).cloned() {
+                        return Ok(v);
+                    }
+                    if let Some(v) = self.variables[sid].get(field).cloned() {
+                        return Ok(v);
+                    }
+                    if self.lazy[sid].contains_key(field) {
+                        return self.resolve_lazy(sid, field, true);
+                    }
+                }
+                s.fields
+                    .get(field)
+                    .cloned()
+                    .ok_or_else(|| format!("unknown member '{field}'"))
+            }
+            other => Err(format!(
+                "cannot access member '{field}' of {}",
+                short_kind(other)
+            )),
+        }
+    }
+
+    /// Store a member into a struct snapshot and, when the snapshot links
+    /// to an arena scope, into that scope (respecting a variable binding
+    /// and its declared type there).
+    fn write_member(&mut self, base: &mut Value, field: &str, value: Value) -> Result<(), String> {
+        match base {
+            Value::Struct(s) => {
+                if let Some(sid) = s.scope_id {
+                    if let Some(current) = self.variables[sid].get(field).cloned() {
+                        let ty = self.variable_types[sid]
+                            .get(field)
+                            .cloned()
+                            .unwrap_or(VarType::Any);
+                        let stored = match &ty {
+                            VarType::Any => auto_normalize(current, value.clone(), field)?,
+                            _ => normalize_var_value(&ty, value.clone(), field)
+                                .map_err(|e| format!("{e} (assignment to '{field}')"))?,
+                        };
+                        self.variables[sid].insert(field.to_string(), stored);
+                    } else {
+                        self.scopes[sid].insert(field.to_string(), value.clone());
+                        self.lazy[sid].remove(field);
+                    }
+                }
+                s.fields.insert(field.to_string(), value);
+                Ok(())
+            }
+            other => Err(format!(
+                "cannot assign member '{field}' of {}",
+                short_kind(other)
+            )),
+        }
+    }
+
     /// Register a compiled .hexpat fn body for '_call_fn(...)' calls.
     pub(crate) fn register_fn(&mut self, name: &str, body: std::rc::Rc<FnBody>) {
         self.fns.entry(name.to_string()).or_insert(body);
@@ -1449,32 +1651,151 @@ impl Env {
                     self.declare_var(&param.name, param.ty.clone(), Some(arg.clone()))?;
                 }
             }
-            for stmt in &body.stmts {
-                match stmt {
-                    FnStmt::Decl { name, ty, init } => {
-                        let value = match init {
-                            Some(expr) => Some(self.eval(expr)?),
-                            None => None,
-                        };
-                        self.declare_var(name, ty.clone(), value)?;
-                    }
-                    FnStmt::Assign { name, op, expr } => {
-                        let value = self.eval(expr)?;
-                        self.assign_var(name, *op, value)?;
-                    }
-                    FnStmt::Expr(expr) => {
-                        self.eval(expr)?;
-                    }
-                }
-            }
-            match &body.ret {
-                Some(expr) => self.eval(expr),
-                None => Ok(Value::Int(0)),
+            match self.exec_fn_stmts(&body.stmts, name)? {
+                FnFlow::Return(value) => Ok(value),
+                FnFlow::Normal => Ok(Value::Int(0)),
+                FnFlow::Break => Err(format!("'break' outside a loop in function '{name}'")),
+                FnFlow::Continue => Err(format!("'continue' outside a loop in function '{name}'")),
             }
         })();
         self.pop();
         self.fn_depth -= 1;
         outcome.map_err(|e| format!("in function '{name}': {e}"))
+    }
+
+    /// Execute a block of fn statements in the current scope. Loop bodies
+    /// and branches run in their own pushed scope (see exec_fn_scoped);
+    /// the body's own declarations live in the caller's pushed scope.
+    fn exec_fn_stmts(&mut self, stmts: &[FnStmt], fname: &str) -> Result<FnFlow, String> {
+        for stmt in stmts {
+            match stmt {
+                FnStmt::Decl { name, ty, init } => {
+                    let value = match init {
+                        Some(expr) => Some(self.eval(expr)?),
+                        None => None,
+                    };
+                    self.declare_var(name, ty.clone(), value)?;
+                }
+                FnStmt::Assign { target, op, expr } => {
+                    let value = self.eval(expr)?;
+                    self.assign_target(target, *op, value)?;
+                }
+                FnStmt::Expr(expr) => {
+                    self.eval(expr)?;
+                }
+                FnStmt::Block(inner) => {
+                    let flow = self.exec_fn_scoped(inner, fname)?;
+                    if flow != FnFlow::Normal {
+                        return Ok(flow);
+                    }
+                }
+                FnStmt::If { cond, then, otherwise } => {
+                    let branch = if truthy(&self.eval(cond)?) { then } else { otherwise };
+                    let flow = self.exec_fn_scoped(branch, fname)?;
+                    if flow != FnFlow::Normal {
+                        return Ok(flow);
+                    }
+                }
+                FnStmt::While { cond, body } => {
+                    let mut iterations: u64 = 0;
+                    loop {
+                        iterations += 1;
+                        if iterations > MAX_FN_LOOP_ITERATIONS {
+                            return Err(loop_limit_error(fname));
+                        }
+                        if !truthy(&self.eval(cond)?) {
+                            break;
+                        }
+                        match self.exec_fn_scoped(body, fname)? {
+                            FnFlow::Normal | FnFlow::Continue => {}
+                            FnFlow::Break => break,
+                            flow @ FnFlow::Return(_) => return Ok(flow),
+                        }
+                    }
+                }
+                FnStmt::DoWhile { cond, body } => {
+                    let mut iterations: u64 = 0;
+                    loop {
+                        iterations += 1;
+                        if iterations > MAX_FN_LOOP_ITERATIONS {
+                            return Err(loop_limit_error(fname));
+                        }
+                        match self.exec_fn_scoped(body, fname)? {
+                            FnFlow::Normal | FnFlow::Continue => {}
+                            FnFlow::Break => break,
+                            flow @ FnFlow::Return(_) => return Ok(flow),
+                        }
+                        if !truthy(&self.eval(cond)?) {
+                            break;
+                        }
+                    }
+                }
+                FnStmt::For { init, cond, step, body } => {
+                    // The init declaration lives in the loop scope, which
+                    // stays pushed for the whole loop; bodies get a fresh
+                    // scope per iteration inside it.
+                    self.push();
+                    let outcome = (|| -> Result<FnFlow, String> {
+                        if let Some(init) = init {
+                            match self.exec_fn_stmts(std::slice::from_ref(init.as_ref()), fname)? {
+                                FnFlow::Normal => {}
+                                flow => return Ok(flow),
+                            }
+                        }
+                        let mut iterations: u64 = 0;
+                        loop {
+                            iterations += 1;
+                            if iterations > MAX_FN_LOOP_ITERATIONS {
+                                return Err(loop_limit_error(fname));
+                            }
+                            if let Some(cond) = cond {
+                                if !truthy(&self.eval(cond)?) {
+                                    break;
+                                }
+                            }
+                            match self.exec_fn_scoped(body, fname)? {
+                                FnFlow::Normal | FnFlow::Continue => {}
+                                FnFlow::Break => break,
+                                flow @ FnFlow::Return(_) => return Ok(flow),
+                            }
+                            if let Some(step) = step {
+                                match self.exec_fn_stmts(std::slice::from_ref(step.as_ref()), fname)? {
+                                    FnFlow::Normal => {}
+                                    FnFlow::Break => break,
+                                    FnFlow::Continue => {}
+                                    flow @ FnFlow::Return(_) => return Ok(flow),
+                                }
+                            }
+                        }
+                        Ok(FnFlow::Normal)
+                    })();
+                    self.pop();
+                    match outcome? {
+                        FnFlow::Normal | FnFlow::Break => {}
+                        flow => return Ok(flow),
+                    }
+                }
+                FnStmt::Return(expr) => {
+                    let value = match expr {
+                        Some(expr) => self.eval(expr)?,
+                        None => Value::Int(0),
+                    };
+                    return Ok(FnFlow::Return(value));
+                }
+                FnStmt::Break => return Ok(FnFlow::Break),
+                FnStmt::Continue => return Ok(FnFlow::Continue),
+            }
+        }
+        Ok(FnFlow::Normal)
+    }
+
+    /// Execute statements in a fresh pushed scope (a block, a branch, or
+    /// one loop iteration), popping it on every path.
+    fn exec_fn_scoped(&mut self, stmts: &[FnStmt], fname: &str) -> Result<FnFlow, String> {
+        self.push();
+        let result = self.exec_fn_stmts(stmts, fname);
+        self.pop();
+        result
     }
     pub fn get(&mut self, name: &str) -> Result<Value, String> {
         let id = self.scope_id();
@@ -1637,6 +1958,51 @@ impl Env {
 }
 
 impl Env {
+    /// Search the document bytes for the occurrence-th (0-based) match of
+    /// 'sequence' with its start in the stream-relative range [from, to).
+    /// Offsets are relative to the innermost substream, like
+    /// '_read_unsigned'; the result is stream-relative, or -1 when the
+    /// sequence does not occur that many times in the range.
+    fn find_sequence(
+        &self,
+        name: &str,
+        occurrence: i128,
+        from: i128,
+        to: i128,
+        sequence: &[u8],
+    ) -> Result<Value, String> {
+        if sequence.is_empty() {
+            return Err(format!("{name} called with an empty byte sequence"));
+        }
+        if occurrence < 0 {
+            return Err(format!("{name} occurrence index {occurrence} is negative"));
+        }
+        if from < 0 || to < 0 {
+            return Err(format!(
+                "{name} search range out of range (from {from}, to {to})"
+            ));
+        }
+        let base = i128::try_from(self.io_base()).unwrap_or(i128::MAX);
+        let data_len = self.data.len() as i128;
+        let start = (base + from).min(data_len);
+        let end = (base + to).min(data_len);
+        let mut remaining = occurrence;
+        let mut at = start;
+        // Match starts must leave room for the whole sequence inside the
+        // clamped range end.
+        while at + sequence.len() as i128 <= end {
+            let from = at as usize;
+            if &self.data[from..from + sequence.len()] == sequence {
+                if remaining == 0 {
+                    return Ok(Value::Int(at - base));
+                }
+                remaining -= 1;
+            }
+            at += 1;
+        }
+        Ok(Value::Int(-1))
+    }
+
     fn eval_func_call(&mut self, name: &str, args: &[Node]) -> Result<Value, String> {
         let mut values = Vec::with_capacity(args.len());
         for arg in args {
@@ -1658,6 +2024,85 @@ impl Env {
                     _ => return Err("_call_fn requires a function name".to_string()),
                 };
                 self.call_fn(&fname, values[1..].to_vec())
+            }
+            "_find_sequence_in_range" | "_find_string_in_range" => {
+                let is_string = name == "_find_string_in_range";
+                let (occurrence, from, to, sequence) = if is_string {
+                    if values.len() != 4 {
+                        return Err(arity("4"));
+                    }
+                    let mut values = values.into_iter();
+                    (
+                        as_int(values.next().unwrap(), name)?,
+                        as_int(values.next().unwrap(), name)?,
+                        as_int(values.next().unwrap(), name)?,
+                        sequence_bytes(&values.next().unwrap(), name)?,
+                    )
+                } else {
+                    if values.len() < 4 {
+                        return Err(arity("at least 4 (occurrence, start, end, bytes...)"));
+                    }
+                    let mut rest = values.into_iter();
+                    let occurrence = as_int(rest.next().unwrap(), name)?;
+                    let from = as_int(rest.next().unwrap(), name)?;
+                    let to = as_int(rest.next().unwrap(), name)?;
+                    (occurrence, from, to, sequence_bytes_multi(&rest.collect::<Vec<_>>(), name)?)
+                };
+                self.find_sequence(name, occurrence, from, to, &sequence)
+            }
+            "_find_sequence" | "_find_string" => {
+                let is_string = name == "_find_string";
+                let (occurrence, sequence) = if is_string {
+                    if values.len() != 2 {
+                        return Err(arity("2"));
+                    }
+                    let mut values = values.into_iter();
+                    (
+                        as_int(values.next().unwrap(), name)?,
+                        sequence_bytes(&values.next().unwrap(), name)?,
+                    )
+                } else {
+                    if values.len() < 2 {
+                        return Err(arity("at least 2 (occurrence, bytes...)"));
+                    }
+                    let mut rest = values.into_iter();
+                    let occurrence = as_int(rest.next().unwrap(), name)?;
+                    (occurrence, sequence_bytes_multi(&rest.collect::<Vec<_>>(), name)?)
+                };
+                let size = i128::try_from(self.size()).unwrap_or(i128::MAX);
+                self.find_sequence(name, occurrence, 0, size, &sequence)
+            }
+            "_member_count" => {
+                if values.len() != 1 {
+                    return Err(arity("1"));
+                }
+                let count = match values.into_iter().next().unwrap() {
+                    Value::List(items) => items.len(),
+                    Value::Bytes(bytes) => bytes.len(),
+                    Value::Str(s) => s.chars().count(),
+                    Value::Struct(s) => {
+                        if let Some(sid) = s.scope_id {
+                            let mut keys: std::collections::HashSet<&String> =
+                                s.fields.keys().collect();
+                            if let Some(scope) = self.scopes.get(sid) {
+                                keys.extend(scope.keys());
+                            }
+                            if let Some(vars) = self.variables.get(sid) {
+                                keys.extend(vars.keys());
+                            }
+                            keys.len()
+                        } else {
+                            s.fields.len()
+                        }
+                    }
+                    other => {
+                        return Err(format!(
+                            "_member_count requires a list, bytes, string or struct, got {}",
+                            short_kind(&other)
+                        ))
+                    }
+                };
+                Ok(Value::Int(count as i128))
             }
             "_pow" => {
                 if values.len() != 2 {
@@ -1785,6 +2230,45 @@ impl Env {
     }
 }
 
+/// Byte sequence from one find_sequence argument: a string, raw bytes or
+/// a list of byte integers (the builtin variadic form passes one array).
+fn sequence_bytes(value: &Value, name: &str) -> Result<Vec<u8>, String> {
+    match value {
+        Value::Str(s) => Ok(s.as_bytes().to_vec()),
+        Value::Bytes(b) => Ok(b.clone()),
+        Value::List(items) => byte_values(items.iter(), name),
+        other => Err(format!(
+            "{name} requires a byte sequence, got {}",
+            short_kind(other)
+        )),
+    }
+}
+
+/// Byte sequence from the variadic find_sequence arguments: either one
+/// array/string argument, or one integer byte per argument.
+fn sequence_bytes_multi(values: &[Value], name: &str) -> Result<Vec<u8>, String> {
+    if values.len() == 1 {
+        return sequence_bytes(&values[0], name);
+    }
+    byte_values(values.iter(), name)
+}
+
+fn byte_values<'a>(values: impl Iterator<Item = &'a Value>, name: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    for value in values {
+        match value {
+            Value::Int(v) if (0..=255).contains(v) => out.push(*v as u8),
+            Value::Bool(b) => out.push(u8::from(*b)),
+            _ => {
+                return Err(format!(
+                    "{name} byte values must be integers in 0..=255, got {value}"
+                ))
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The small method subset used by real .ksy files: stringification and
 /// integer parsing. Encoding arguments are accepted but decoded as UTF-8.
 fn call_method(base: Value, method: &str, _args: &[Value]) -> Result<Value, String> {
@@ -1816,6 +2300,95 @@ fn call_method(base: Value, method: &str, _args: &[Value]) -> Result<Value, Stri
             other => Err(format!("length is not defined for {}", short_kind(&other))),
         },
         other => Err(format!("unknown method '{other}'")),
+    }
+}
+
+/// Element read for assignment targets: byte/list/string indexing,
+/// mirroring Node::Index evaluation.
+fn read_element(base: &Value, index: usize, describe: &str) -> Result<Value, String> {
+    match base {
+        Value::Bytes(bytes) => bytes
+            .get(index)
+            .map(|b| Value::Int(i128::from(*b)))
+            .ok_or_else(|| format!("index {index} out of range in assignment to '{describe}'")),
+        Value::List(items) => items.get(index).cloned().ok_or_else(|| {
+            format!("index {index} out of range in assignment to '{describe}'")
+        }),
+        Value::Str(s) => s
+            .chars()
+            .nth(index)
+            .map(|c| Value::Int(i128::from(c as u32)))
+            .ok_or_else(|| format!("index {index} out of range in assignment to '{describe}'")),
+        other => Err(format!(
+            "cannot assign element of '{describe}': {} is not indexable",
+            short_kind(other)
+        )),
+    }
+}
+
+/// Element write for assignment targets: byte lists/strings validate the
+/// new element kind (bytes must be 0..=255, strings take one character).
+fn write_element(base: &mut Value, index: usize, value: Value, describe: &str) -> Result<(), String> {
+    match base {
+        Value::Bytes(bytes) => {
+            let byte = match &value {
+                Value::Int(v) if (0..=255).contains(v) => *v as u8,
+                Value::Bool(b) => u8::from(*b),
+                _ => {
+                    return Err(format!(
+                        "cannot assign {value} to byte element {index} of '{describe}' (expected an integer in 0..=255)"
+                    ))
+                }
+            };
+            let slot = bytes
+                .get_mut(index)
+                .ok_or_else(|| format!("index {index} out of range in assignment to '{describe}'"))?;
+            *slot = byte;
+            Ok(())
+        }
+        Value::List(items) => {
+            let slot = items
+                .get_mut(index)
+                .ok_or_else(|| format!("index {index} out of range in assignment to '{describe}'"))?;
+            *slot = value;
+            Ok(())
+        }
+        Value::Str(s) => {
+            let ch = match &value {
+                Value::Int(v) => u32::try_from(*v)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .ok_or_else(|| format!("cannot assign {value} to character element of '{describe}'"))?,
+                Value::Bool(b) => char::from_digit(u32::from(*b), 10).unwrap(),
+                Value::Str(text) => {
+                    let mut chars = text.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(c), None) => c,
+                        _ => {
+                            return Err(format!(
+                                "cannot assign {value} to character element of '{describe}' (expected a single character)"
+                            ))
+                        }
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "cannot assign {value} to character element of '{describe}'"
+                    ))
+                }
+            };
+            let mut chars: Vec<char> = s.chars().collect();
+            let slot = chars
+                .get_mut(index)
+                .ok_or_else(|| format!("index {index} out of range in assignment to '{describe}'"))?;
+            *slot = ch;
+            *s = chars.into_iter().collect();
+            Ok(())
+        }
+        other => Err(format!(
+            "cannot assign element of '{describe}': {} is not indexable",
+            short_kind(other)
+        )),
     }
 }
 
@@ -1894,7 +2467,9 @@ fn normalize_var_value(ty: &VarType, value: Value, name: &str) -> Result<Value, 
             other => Err(mismatch(&other)),
         },
         VarType::Struct => match value {
-            Value::Struct(_) => Ok(value),
+            // Struct-typed parameters also receive repeated fields (an
+            // array of structs binds as a list, e.g. zip's extraFields).
+            Value::Struct(_) | Value::List(_) => Ok(value),
             other => Err(mismatch(&other)),
         },
     }

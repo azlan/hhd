@@ -51,7 +51,13 @@
 //!   'std::mem::size()' (data size), 'std::mem::eof()',
 //!   'std::mem::read_unsigned(offset, size[, endian])' /
 //!   'read_signed' / 'read_string' (peek at stream-relative offsets;
-//!   endian 0 = big, 1/little/native = little), 'std::math::pow' /
+//!   endian 0 = big, 1/little/native = little),
+//!   'std::mem::find_sequence_in_range(occurrence, from, to, ...bytes)' /
+//!   'find_sequence(occurrence, ...bytes)' (and the 'find_string' /
+//!   'find_string_in_range' string siblings): the occurrence-th match
+//!   in the stream-relative range, or -1 when absent,
+//!   'std::core::member_count(x)' (list/bytes/struct size),
+//!   'std::math::pow' /
 //!   'min' / 'max' / 'abs', 'std::string::to_string(x)',
 //!   'std::endian::little'/'big' (= 1/0) and
 //!   'std::mem::Endian::Little'/'Big'/'Native' (= 1/0/2, the std
@@ -111,8 +117,13 @@
 //!   own parameters/locals (globals), use compound assignments, or
 //!   call such fns are compiled to runtime bodies executed at the
 //!   call site, so global mutations take effect; other side-effect
-//!   statements are skipped. Control flow in a body is a clear error
-//!   naming the function, raised only when the function is called.
+//!   statements are skipped. Bodies with control flow - 'if'/'else'
+//!   (early 'return' included), 'while', 'do'-'while' and 'for' loops
+//!   in both the ImHex comma form '(init, cond, step)' and the C
+//!   semicolon form, plus 'break'/'continue' - always run as runtime
+//!   bodies on a capped executor (1,000,000 iterations per loop
+//!   execution, then a clear error). Definitions are collected before
+//!   parsing, so a call may precede its 'fn'.
 //! - 'match': `match (expr) { (pat): decls ... (_): decls }` with
 //!   `|` alternatives; arm fields carry `expr == pat` (plus the
 //!   negation of earlier arms). 'if (c) break;' in a statement list
@@ -130,6 +141,9 @@
 //!   variable instead of a decoded field - it produces no node, per
 //!   the ImHex docs, and later expressions in the same scope see its
 //!   current value. `name op= expr;` assignments ('=', '+=', '-=',
+//!   and the member/element forms `a.b op= expr;` / `arr[i] op= expr;`
+//!   (chains such as `arr[i].b op= expr;` included; struct/union
+//!   bodies and fn bodies, updating the target's decoded binding),
 //!   '*=', '/=', '%=', '&=', '|=', '^=', '<<=', '>>=') update the
 //!   innermost visible declaration (the live scope stack): an
 //!   unplaced top-level `Type name;` whose name is assigned anywhere
@@ -171,12 +185,11 @@
 //!
 //! Deliberately deferred (each produces a clear parse error naming the
 //! construct and its line unless noted): 'while'/'for' loop
-//! statements, 'fn' bodies with control flow, member assignments
-//! ('a.b = expr;'), array/pointer/bit-slice and anonymous-type
-//! instance initializers, locals inside bitfield bodies,
-//! the rest of the standard
-//! library beyond the subset above (e.g.
-//! 'std::mem::find_sequence_in_range'), string formatting
+//! statements in struct/top-level bodies (fn-body loops are
+//! supported), 'match' in fn bodies, array/pointer/bit-slice and
+//! anonymous-type instance initializers, locals inside bitfield
+//! bodies, '++'/'--' inside expressions, the rest of the standard
+//! library beyond the subset above, string formatting
 //! ('std::format' in evaluated positions; inside '[[...]]' it is
 //! simply skipped with the attribute), templates/generics beyond
 //! the built-in 'type::Size'/'type::Magic' spellings, struct
@@ -189,7 +202,8 @@
 //! and bit slices cannot be placed.
 
 use crate::expr::{
-    parse_expr, AssignOp, Env, FnBody, FnParam, FnStmt, Value as ExprValue, VarType,
+    parse_expr, AssignOp, AssignTarget, Env, FnBody, FnParam, FnStmt, Value as ExprValue,
+    VarType,
 };
 use crate::inspector::Endian;
 use crate::template::{Count, FieldSpec, Kind, Prim, StrEnc, Template, TemplateError, TypeDef};
@@ -1015,7 +1029,9 @@ fn classify_type(name: &str, line: usize) -> Result<TyInfo, TemplateError> {
         "type::time_t" | "type::EpochTime" | "std::time::EpochTime" => {
             return Ok(TyInfo::Prim(Prim::UInt(8)))
         }
-        "std::time::FileTime" | "type::FileTime" => return Ok(TyInfo::Prim(Prim::UInt(8))),
+        "std::time::FileTime" | "type::FileTime" | "type::FILETIME" | "std::time::FILETIME" => {
+            return Ok(TyInfo::Prim(Prim::UInt(8)))
+        }
         "type::byte" => return Ok(TyInfo::Prim(Prim::UInt(1))),
         "type::guid" | "type::Guid" | "type::GUID" => {
             return Ok(TyInfo::RawBytes(Count::Literal(16), None))
@@ -1227,6 +1243,7 @@ impl Parser {
     }
 
     fn prescan(&mut self) -> Result<(), TemplateError> {
+        self.prescan_fn_defs();
         // Assignment targets at statement starts (after ';' / '{' / '}'),
         // for recognizing top-level global variables.
         for i in 0..self.toks.len() {
@@ -1339,6 +1356,209 @@ impl Parser {
     /// Register a 'using' alias. Re-registering the same alias (the
     /// pre-scan plus the parsed statement) is fine; a forward
     /// declaration may be upgraded by its definition (or vice versa).
+    /// Register every 'fn' definition up front (token scan, tracking
+    /// namespace nesting), so calls may precede their definition - ImHex
+    /// collects definitions before evaluating (zip calls
+    /// get_file_data_size before its definition). Definitions are stored
+    /// exactly as parse_fn_def parses them later (first wins).
+    fn prescan_fn_defs(&mut self) {
+        fn skip_attrs(toks: &[Token], mut j: usize) -> usize {
+            while toks.get(j).is_some_and(|t| t.is_sym("[")) {
+                let mut depth = 0i32;
+                while j < toks.len() {
+                    if toks[j].is_sym("[") {
+                        depth += 1;
+                    } else if toks[j].is_sym("]") {
+                        depth -= 1;
+                        if depth == 0 {
+                            j += 1;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+            }
+            j
+        }
+        let mut ns_stack: Vec<String> = Vec::new();
+        let mut ns_depths: Vec<usize> = Vec::new();
+        let mut depth: i64 = 0;
+        let mut i = 0usize;
+        while i < self.toks.len() {
+            let tok = self.toks[i].clone();
+            if tok.ident() == Some("namespace") {
+                let mut segs: Vec<String> = Vec::new();
+                let mut j = i + 1;
+                while let Some(seg) = self.toks.get(j).and_then(|t| t.ident()) {
+                    segs.push(seg.to_string());
+                    j += 1;
+                    if self.toks.get(j).is_some_and(|t| t.is_sym("::")) {
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if !segs.is_empty() && self.toks.get(j).is_some_and(|t| t.is_sym("{")) {
+                    depth += 1;
+                    ns_stack.push(segs.join("::"));
+                    ns_depths.push(depth as usize);
+                    i = j + 1;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if tok.is_sym("{") {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            if tok.is_sym("}") {
+                depth -= 1;
+                while ns_depths.last().is_some_and(|&d| d as i64 == depth + 1) {
+                    ns_depths.pop();
+                    ns_stack.pop();
+                }
+                i += 1;
+                continue;
+            }
+            let is_fn = tok.ident() == Some("fn")
+                || (tok.ident() == Some("auto")
+                    && self.toks.get(i + 1).and_then(|t| t.ident()).is_some()
+                    && matches!(
+                        self.toks.get(i + 2).map(|t| &t.kind),
+                        Some(TokKind::Sym(s)) if s == "(" || s == "->"
+                    ));
+            if !is_fn {
+                i += 1;
+                continue;
+            }
+            // 'fn'/'auto' Name [-> Type] ( params ) { body }
+            let mut j = skip_attrs(&self.toks, i + 1);
+            let Some(name) = self.toks.get(j).and_then(|t| t.ident()).map(|s| s.to_string()) else {
+                i += 1;
+                continue;
+            };
+            j += 1;
+            let mut open = None;
+            let mut k = j;
+            while k < self.toks.len() && k < j + 64 {
+                if self.toks[k].is_sym("(") {
+                    open = Some(k);
+                    break;
+                }
+                if self.toks[k].is_sym("{") || self.toks[k].is_sym(";") {
+                    break;
+                }
+                k += 1;
+            }
+            let Some(open) = open else {
+                i += 1;
+                continue;
+            };
+            let mut pdepth = 0i32;
+            let mut close = None;
+            for m in open..self.toks.len() {
+                if self.toks[m].is_sym("(") {
+                    pdepth += 1;
+                } else if self.toks[m].is_sym(")") {
+                    pdepth -= 1;
+                    if pdepth == 0 {
+                        close = Some(m);
+                        break;
+                    }
+                }
+            }
+            let Some(close) = close else {
+                i += 1;
+                continue;
+            };
+            // Parameters, split exactly as parse_fn_def splits them.
+            let mut params: Vec<FnParamDef> = Vec::new();
+            {
+                let inner = &self.toks[open + 1..close];
+                let mut seg: Vec<Token> = Vec::new();
+                let mut angle = 0i32;
+                let mut segs: Vec<Vec<Token>> = Vec::new();
+                for t in inner {
+                    if angle == 0 && t.is_sym(",") {
+                        segs.push(std::mem::take(&mut seg));
+                        continue;
+                    }
+                    if t.is_sym("<") {
+                        angle += 1;
+                    } else if t.is_sym(">") {
+                        angle -= 1;
+                    } else if t.is_sym(">>") {
+                        angle -= 2;
+                    }
+                    seg.push(t.clone());
+                }
+                if !inner.is_empty() {
+                    segs.push(seg);
+                }
+                for seg in &segs {
+                    match seg.iter().rposition(|t| t.ident().is_some()) {
+                        Some(name_idx) => {
+                            let pname = seg[name_idx].ident().unwrap().to_string();
+                            let mut ty_name = String::new();
+                            for t in &seg[..name_idx] {
+                                if t.ident() == Some("ref") {
+                                    continue;
+                                }
+                                ty_name.push_str(&t.text());
+                            }
+                            params.push(FnParamDef { name: pname, ty_name });
+                        }
+                        None => params.push(FnParamDef {
+                            name: String::new(),
+                            ty_name: String::new(),
+                        }),
+                    }
+                }
+            }
+            let mut body_open = skip_attrs(&self.toks, close + 1);
+            if !self.toks.get(body_open).is_some_and(|t| t.is_sym("{")) {
+                i = close + 1;
+                continue;
+            }
+            body_open += 1;
+            let mut bdepth = 1i32;
+            let mut m = body_open;
+            let mut body_end = None;
+            while m < self.toks.len() {
+                if self.toks[m].is_sym("{") {
+                    bdepth += 1;
+                } else if self.toks[m].is_sym("}") {
+                    bdepth -= 1;
+                    if bdepth == 0 {
+                        body_end = Some(m);
+                        break;
+                    }
+                }
+                m += 1;
+            }
+            let Some(body_end) = body_end else {
+                i += 1;
+                continue;
+            };
+            let def = FnDef {
+                params,
+                body: self.toks[body_open..body_end].to_vec(),
+            };
+            let qualified = if ns_stack.is_empty() {
+                name.clone()
+            } else {
+                format!("{}::{name}", ns_stack.join("::"))
+            };
+            self.fns.entry(qualified.clone()).or_insert_with(|| def.clone());
+            if qualified != name {
+                self.fns.entry(name).or_insert(def);
+            }
+            i = body_end + 1;
+        }
+    }
+
     fn register_alias(
         &mut self,
         name: String,
@@ -2125,6 +2345,28 @@ impl Parser {
                                         i += 7;
                                         continue;
                                     }
+                                    (Some("mem"), "find_sequence" | "find_sequence_in_range" | "find_string" | "find_string_in_range")
+                                        if sym_at(i + 5, "(") =>
+                                    {
+                                        let close = find_close_paren(toks, i + 5).ok_or_else(|| {
+                                            err(tok.line, format!("unterminated call to std::mem::{last}"))
+                                        })?;
+                                        let inner = self.tokens_to_src(&toks[i + 6..close], local_enum)?;
+                                        out.push_str(&format!("_{last}({inner}) "));
+                                        i = close + 1;
+                                        continue;
+                                    }
+                                    (Some("core"), "member_count")
+                                        if sym_at(i + 5, "(") =>
+                                    {
+                                        let close = find_close_paren(toks, i + 5).ok_or_else(|| {
+                                            err(tok.line, "unterminated call to std::core::member_count")
+                                        })?;
+                                        let inner = self.tokens_to_src(&toks[i + 6..close], local_enum)?;
+                                        out.push_str(&format!("_member_count({inner}) "));
+                                        i = close + 1;
+                                        continue;
+                                    }
                                     (Some("mem"), "read_unsigned" | "read_signed" | "read_string")
                                         if sym_at(i + 5, "(") =>
                                     {
@@ -2252,7 +2494,7 @@ impl Parser {
                                     return Err(err(
                                         tok.line,
                                         format!(
-                                            "scoped name '{}' is not supported (only Enum::Member, std::mem::size_of(...), std::mem::size(), std::endian::little|big, std::mem::Endian::* and the std::mem/read/math subset are supported)",
+                                            "scoped name '{}' is not supported (only Enum::Member, std::mem::size_of(...), std::mem::size(), std::endian::little|big, std::mem::Endian::*, std::mem::find_sequence/find_string(_in_range), std::core::member_count and the std::mem/read/math subset are supported)",
                                             segs.join("::")
                                         ),
                                     ));
@@ -2630,18 +2872,13 @@ impl Parser {
                     return Err(err(tok.line, format!("'{name}' declarations are not supported in this hexpat subset yet (deferred)")))
                 }
                 _ => {
-                    let next_is_assign = matches!(&self.peek_at(1).kind, TokKind::Sym(s) if assign_op_of(s).is_some());
-                    let member_assign = self.peek_at(1).is_sym(".")
-                        && self.peek_at(2).ident().is_some()
-                        && matches!(&self.peek_at(3).kind, TokKind::Sym(s) if assign_op_of(s).is_some());
-                    if next_is_assign {
-                        // 'name op= expr;': mutable pattern variable
-                        // assignment (local, global or field); unknown
-                        // targets fail at evaluation with a line-numbered
-                        // error.
+                    if self.looks_like_assignment() {
+                        // 'name op= expr;', 'a.b op= expr;' or
+                        // 'arr[i] op= expr;': mutable pattern variable /
+                        // struct member / array element assignment;
+                        // unknown targets fail at evaluation with a
+                        // line-numbered error.
                         self.parse_assignment_stmt(out, cond_stack)?;
-                    } else if member_assign {
-                        return Err(err(tok.line, "member assignments ('a.b = expr;') are not supported in this hexpat subset yet (deferred)"));
                     } else if self.looks_like_call_statement() {
                         // 'std::error("...");' and friends are parsed and
                         // ignored; a call to a side-effectful user fn is
@@ -2728,41 +2965,144 @@ impl Parser {
         out: &mut Vec<FieldSpec>,
         cond_stack: &[String],
     ) -> Result<(), TemplateError> {
-        let (name, line) = self.expect_ident("a variable name")?;
-        let op_tok = self.bump();
-        let op = match &op_tok.kind {
-            TokKind::Sym(s) => assign_op_of(s),
-            _ => None,
-        }
-        .ok_or_else(|| {
+        let line = self.peek().line;
+        let seg = self.collect_until(&[";"])?;
+        self.expect_sym(";", "after the assignment statement")?;
+        let (idx, op) = find_assign_op(&seg).ok_or_else(|| {
             err(
-                op_tok.line,
+                line,
+                "expected an assignment operator in the assignment statement",
+            )
+        })?;
+        let lhs = &seg[..idx];
+        if lhs.is_empty() {
+            return Err(err(line, "assignment is missing its target"));
+        }
+        let target = self.target_from_tokens(lhs, line)?.ok_or_else(|| {
+            err(
+                line,
                 format!(
-                    "expected an assignment operator after '{name}', found '{}'",
-                    op_tok.text()
+                    "malformed assignment target '{}'",
+                    lhs.iter().map(|t| t.text()).collect::<String>()
                 ),
             )
         })?;
-        let toks = self.collect_until(&[";"])?;
-        if toks.is_empty() {
+        let display = match &target {
+            AssignTarget::Var(name) => name.clone(),
+            _ => lhs.iter().map(|t| t.text()).collect::<String>(),
+        };
+        if seg.len() < idx + 2 {
             return Err(err(
                 line,
-                format!("assignment to '{name}' is missing a value"),
+                format!("assignment to '{display}' is missing a value"),
             ));
         }
-        self.expect_sym(";", "after the assignment statement")?;
-        let src = self.tokens_to_src(&toks, None)?;
+        let src = self.tokens_to_src(&seg[idx + 1..], None)?;
         let expr = self.parse_expr_src(&src, line, "assignment value")?;
         let condition = self.build_condition(cond_stack, line)?;
         out.push(field_spec(
-            name.clone(),
-            name,
-            Kind::VarAssign { op, expr },
+            display.clone(),
+            display,
+            Kind::VarAssign { target, op, expr },
             None,
             condition,
             line,
         ));
         Ok(())
+    }
+
+    /// Whether the cursor starts with an assignment target chain
+    /// ('name', 'a.b.c', 'arr[i].b') followed by an assignment operator.
+    fn looks_like_assignment(&self) -> bool {
+        if self.peek().ident().is_none() {
+            return false;
+        }
+        let mut i = 1usize;
+        loop {
+            if self.peek_at(i).is_sym(".") && self.peek_at(i + 1).ident().is_some() {
+                i += 2;
+            } else if self.peek_at(i).is_sym("[") {
+                let mut depth = 0i32;
+                let mut close = None;
+                let mut j = i;
+                while let Some(tok) = Some(self.peek_at(j)).filter(|t| !matches!(t.kind, TokKind::Eof)) {
+                    if tok.is_sym("[") {
+                        depth += 1;
+                    } else if tok.is_sym("]") {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(j);
+                            break;
+                        }
+                    }
+                    j += 1;
+                    if j > 1000 {
+                        break;
+                    }
+                }
+                match close {
+                    Some(close) => i = close + 1,
+                    None => return false,
+                }
+            } else {
+                break;
+            }
+        }
+        matches!(&self.peek_at(i).kind, TokKind::Sym(s) if assign_op_of(s).is_some())
+    }
+
+    /// Parse an assignment target from statement tokens: a plain name, a
+    /// member chain ('a.b.c') and/or element chain ('arr[i].b'), consuming
+    /// every token. Returns None for declaration shapes ('Type name').
+    fn target_from_tokens(
+        &self,
+        toks: &[Token],
+        line: usize,
+    ) -> Result<Option<AssignTarget>, TemplateError> {
+        let Some(first) = toks.first().and_then(|t| t.ident()) else {
+            return Ok(None);
+        };
+        let mut target = AssignTarget::Var(first.to_string());
+        let mut i = 1usize;
+        while i < toks.len() {
+            if toks[i].is_sym(".") && toks.get(i + 1).and_then(|t| t.ident()).is_some() {
+                target = AssignTarget::Member {
+                    base: Box::new(target),
+                    name: toks[i + 1].ident().unwrap().to_string(),
+                };
+                i += 2;
+            } else if toks[i].is_sym("[") {
+                let mut depth = 0i32;
+                let mut close = None;
+                for j in i..toks.len() {
+                    if toks[j].is_sym("[") {
+                        depth += 1;
+                    } else if toks[j].is_sym("]") {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(j);
+                            break;
+                        }
+                    }
+                }
+                let Some(close) = close else {
+                    return Ok(None);
+                };
+                if close == i + 1 {
+                    return Ok(None);
+                }
+                let src = self.tokens_to_src(&toks[i + 1..close], None)?;
+                let index = self.parse_expr_src(&src, line, "assignment index")?;
+                target = AssignTarget::Element {
+                    base: Box::new(target),
+                    index,
+                };
+                i = close + 1;
+            } else {
+                return Ok(None);
+            }
+        }
+        Ok(Some(target))
     }
 
     /// A call statement ('setGlobal(value);'): emitted as a runtime fn
@@ -2923,6 +3263,17 @@ impl Parser {
         if type_name.is_empty() || type_name == "auto" {
             return Ok(VarType::Any);
         }
+        // 96/128-bit *variables* (zip's find_eocd offsets) hold plain
+        // engine integers here; 128-bit *fields* stay deferred in
+        // classify_named, since the engine's integer fields top out at
+        // 8 bytes.
+        if matches!(
+            type_name,
+            "u96" | "s96" | "u128" | "s128" | "leu96" | "les96" | "leu128" | "les128" | "beu96"
+                | "bes96" | "beu128" | "bes128"
+        ) {
+            return Ok(VarType::Any);
+        }
         let (ty, _) = self.classify_named(type_name, line)?;
         Ok(self.var_type_of_ty(&ty))
     }
@@ -2955,6 +3306,15 @@ impl Parser {
         if !seen.insert(display.to_string()) {
             return false;
         }
+        // Control flow and ++/-- cannot go through substitution inlining:
+        // route the whole body through the runtime executor.
+        if def.body.iter().any(|t| {
+            matches!(t.ident(), Some("if" | "while" | "for" | "do" | "match"))
+                || t.is_sym("++")
+                || t.is_sym("--")
+        }) {
+            return true;
+        }
         let mut locals: HashSet<String> = def
             .params
             .iter()
@@ -2983,6 +3343,11 @@ impl Parser {
                         }
                     }
                 } else if idx >= 2 {
+                    if lhs_is_path(&seg[..idx]) {
+                        // Member/element assignment ('a.b = ...',
+                        // 'arr[i] += ...'): substitution would lose it.
+                        return true;
+                    }
                     if let Some(name) = seg[..idx].iter().rev().find_map(|t| t.ident()) {
                         locals.insert(name.to_string());
                     }
@@ -3000,12 +3365,13 @@ impl Parser {
         false
     }
 
-    /// Compile a side-effectful fn body into a runtime FnBody and register
-    /// it under its call-site name. Bodies are straight-line only (locals,
-    /// assignments, call statements, one final return), mirroring the
-    /// substitution inliner's limits; anything else is a clear error at
-    /// the call site. Compiling an already-compiling body (recursion) is
-    /// a no-op: the outer compilation registers it when done.
+    /// Compile a side-effectful (or control-flow) fn body into a runtime
+    /// FnBody and register it under its call-site name. Statements are
+    /// parsed recursively (declarations, assignments incl. member/element
+    /// forms, calls, blocks, if/else, while/do/for loops, return/break/
+    /// continue); 'match' in a body is a clear deferred error at the call
+    /// site. Compiling an already-compiling body (recursion) is a no-op:
+    /// the outer compilation registers it when done.
     fn compile_fn_body(
         &self,
         display: &str,
@@ -3037,11 +3403,8 @@ impl Parser {
         def: &FnDef,
         line: usize,
     ) -> Result<FnBody, TemplateError> {
-        let segments = split_fn_segments(&def.body);
         let previous_subst = self.fn_subst.borrow_mut().take();
         let mut params: Vec<FnParam> = Vec::new();
-        let mut stmts: Vec<FnStmt> = Vec::new();
-        let mut ret: Option<crate::expr::Expr> = None;
         let mut outcome: Result<(), TemplateError> = Ok(());
         for p in &def.params {
             match self.var_type_of_name(&p.ty_name, line) {
@@ -3055,195 +3418,415 @@ impl Parser {
                 }
             }
         }
+        let mut stmts: Vec<FnStmt> = Vec::new();
         if outcome.is_ok() {
-            for seg in &segments {
-                if seg.is_empty() {
-                    continue;
-                }
-                if ret.is_some() {
-                    outcome = Err(err(line, format!("function '{display}' has statements after its 'return' (only straight-line locals, assignments and a final return are supported)")));
-                    break;
-                }
-                let first = seg.first().and_then(|t| t.ident()).unwrap_or("");
-                match first {
-                    "return" => {
-                        let rhs = &seg[1..];
-                        if rhs.is_empty() {
-                            ret = Some(match self.parse_expr_src("0", line, "function return") {
-                                Ok(e) => e,
-                                Err(e) => {
-                                    outcome = Err(e);
-                                    break;
-                                }
-                            });
-                            continue;
-                        }
-                        match self.tokens_to_src(rhs, None) {
-                            Ok(src) => match self.parse_expr_src(&src, line, "function return") {
-                                Ok(e) => ret = Some(e),
-                                Err(e) => {
-                                    outcome = Err(e);
-                                    break;
-                                }
-                            },
-                            Err(e) => {
-                                outcome = Err(e);
-                                break;
-                            }
-                        }
-                    }
-                    "if" | "else" | "while" | "for" | "do" | "match" => {
-                        outcome = Err(err(line, format!("function '{display}' uses '{first}' in its body, which is not supported in this hexpat subset yet (deferred); only straight-line locals, assignments and a final 'return' can be compiled")));
-                        break;
-                    }
-                    _ => {
-                        if let Some((idx, op)) = find_assign_op(seg) {
-                            if idx == 1 && seg[0].ident().is_some() {
-                                let target = seg[0].ident().unwrap().to_string();
-                                if seg.len() < 3 {
-                                    outcome = Err(err(
-                                        line,
-                                        format!("malformed assignment in function '{display}'"),
-                                    ));
-                                    break;
-                                }
-                                match self.tokens_to_src(&seg[2..], None) {
-                                    Ok(src) => {
-                                        match self.parse_expr_src(&src, line, "assignment") {
-                                            Ok(e) => stmts.push(FnStmt::Assign {
-                                                name: target,
-                                                op,
-                                                expr: e,
-                                            }),
-                                            Err(e) => {
-                                                outcome = Err(e);
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        outcome = Err(e);
-                                        break;
-                                    }
-                                }
-                            } else if idx >= 2 {
-                                if op != AssignOp::Set {
-                                    outcome = Err(err(line, format!("compound assignment in a declaration in function '{display}' is not supported")));
-                                    break;
-                                }
-                                let name_idx = match seg[..idx]
-                                    .iter()
-                                    .rposition(|t| t.ident().is_some())
-                                {
-                                    Some(n) => n,
-                                    None => {
-                                        outcome = Err(err(line, format!("malformed local declaration in function '{display}'")));
-                                        break;
-                                    }
-                                };
-                                let name = seg[name_idx].ident().unwrap().to_string();
-                                let mut ty_name = String::new();
-                                for t in &seg[..name_idx] {
-                                    if t.ident() == Some("ref") {
-                                        continue;
-                                    }
-                                    ty_name.push_str(&t.text());
-                                }
-                                if seg.len() < idx + 2 {
-                                    outcome = Err(err(
-                                        line,
-                                        format!(
-                                            "malformed local declaration in function '{display}'"
-                                        ),
-                                    ));
-                                    break;
-                                }
-                                match self.var_type_of_name(&ty_name, line) {
-                                    Ok(ty) => match self.tokens_to_src(&seg[idx + 1..], None) {
-                                        Ok(src) => match self.parse_expr_src(
-                                            &src,
-                                            line,
-                                            "local initializer",
-                                        ) {
-                                            Ok(e) => stmts.push(FnStmt::Decl {
-                                                name,
-                                                ty,
-                                                init: Some(e),
-                                            }),
-                                            Err(e) => {
-                                                outcome = Err(e);
-                                                break;
-                                            }
-                                        },
-                                        Err(e) => {
-                                            outcome = Err(e);
-                                            break;
-                                        }
-                                    },
-                                    Err(e) => {
-                                        outcome = Err(e);
-                                        break;
-                                    }
-                                }
-                            } else {
-                                outcome = Err(err(
-                                    line,
-                                    format!("malformed assignment in function '{display}'"),
-                                ));
-                                break;
-                            }
-                        } else if let Some(qual) = leading_call_qual(seg) {
-                            match self.tokens_to_src(seg, None) {
-                                Ok(src) => {
-                                    if let Ok(e) =
-                                        self.parse_expr_src(&src, line, "fn call statement")
-                                    {
-                                        stmts.push(FnStmt::Expr(e));
-                                    }
-                                }
-                                Err(e) => {
-                                    // Unknown side-effect calls in a body
-                                    // stay skipped, as in the inliner.
-                                    if self.fns.contains_key(&qual) {
-                                        outcome = Err(e);
-                                        break;
-                                    }
-                                }
-                            }
-                        } else if seg.len() >= 2
-                            && seg.iter().all(|t| t.ident().is_some() || t.is_sym("::"))
-                        {
-                            // 'Type name;' declaration without initializer.
-                            if let Some(name_idx) = seg.iter().rposition(|t| t.ident().is_some()) {
-                                let name = seg[name_idx].ident().unwrap().to_string();
-                                let mut ty_name = String::new();
-                                for t in &seg[..name_idx] {
-                                    if t.ident() == Some("ref") {
-                                        continue;
-                                    }
-                                    ty_name.push_str(&t.text());
-                                }
-                                match self.var_type_of_name(&ty_name, line) {
-                                    Ok(ty) => stmts.push(FnStmt::Decl {
-                                        name,
-                                        ty,
-                                        init: None,
-                                    }),
-                                    Err(e) => {
-                                        outcome = Err(e);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        // Other segments contribute nothing.
-                    }
-                }
+            let mut pos = 0usize;
+            match self.parse_fn_stmt_list(&def.body, &mut pos, display, line, false) {
+                Ok(parsed) => stmts = parsed,
+                Err(e) => outcome = Err(e),
             }
         }
         *self.fn_subst.borrow_mut() = previous_subst;
         outcome?;
-        Ok(FnBody { params, stmts, ret })
+        Ok(FnBody { params, stmts })
+    }
+
+    /// Parse a whole fn body (or a '{ ... }' block when in_block) into
+    /// runtime statements, at statement-list level of the token slice.
+    fn parse_fn_stmt_list(
+        &self,
+        toks: &[Token],
+        pos: &mut usize,
+        display: &str,
+        line: usize,
+        in_block: bool,
+    ) -> Result<Vec<FnStmt>, TemplateError> {
+        let mut out: Vec<FnStmt> = Vec::new();
+        while *pos < toks.len() {
+            if in_block && toks[*pos].is_sym("}") {
+                break;
+            }
+            if toks[*pos].is_sym(";") {
+                *pos += 1;
+                continue;
+            }
+            let mut stmts = self.parse_fn_one_stmt(toks, pos, display, line)?;
+            out.append(&mut stmts);
+        }
+        Ok(out)
+    }
+
+    /// A branch/loop body: a '{ ... }' block's statements, or one statement.
+    fn parse_fn_body_or_one(
+        &self,
+        toks: &[Token],
+        pos: &mut usize,
+        display: &str,
+        line: usize,
+    ) -> Result<Vec<FnStmt>, TemplateError> {
+        if toks.get(*pos).is_some_and(|t| t.is_sym("{")) {
+            *pos += 1;
+            let inner = self.parse_fn_stmt_list(toks, pos, display, line, true)?;
+            self.fn_expect_sym(toks, pos, "}", display, line)?;
+            Ok(inner)
+        } else {
+            self.parse_fn_one_stmt(toks, pos, display, line)
+        }
+    }
+
+    fn fn_expect_sym(
+        &self,
+        toks: &[Token],
+        pos: &mut usize,
+        sym: &str,
+        display: &str,
+        line: usize,
+    ) -> Result<(), TemplateError> {
+        if toks.get(*pos).is_some_and(|t| t.is_sym(sym)) {
+            *pos += 1;
+            Ok(())
+        } else {
+            let found = toks
+                .get(*pos)
+                .map(|t| t.text())
+                .unwrap_or_else(|| "end of body".to_string());
+            Err(err(
+                line,
+                format!("expected '{sym}' in function '{display}', found '{found}'"),
+            ))
+        }
+    }
+
+    /// '( expr )' at the cursor: the parenthesized tokens as an expression.
+    fn parse_fn_paren_expr(
+        &self,
+        toks: &[Token],
+        pos: &mut usize,
+        display: &str,
+        line: usize,
+        what: &str,
+    ) -> Result<crate::expr::Expr, TemplateError> {
+        if !toks.get(*pos).is_some_and(|t| t.is_sym("(")) {
+            return Err(err(
+                line,
+                format!("expected '(' before the {what} in function '{display}'"),
+            ));
+        }
+        let open = *pos;
+        let mut depth = 0i32;
+        let mut close = None;
+        for j in open..toks.len() {
+            if toks[j].is_sym("(") {
+                depth += 1;
+            } else if toks[j].is_sym(")") {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(j);
+                    break;
+                }
+            }
+        }
+        let Some(close) = close else {
+            return Err(err(
+                line,
+                format!("unterminated {what} in function '{display}'"),
+            ));
+        };
+        *pos = close + 1;
+        self.fn_expr_from_tokens(&toks[open + 1..close], line, what)
+    }
+
+    fn fn_expr_from_tokens(
+        &self,
+        toks: &[Token],
+        line: usize,
+        what: &str,
+    ) -> Result<crate::expr::Expr, TemplateError> {
+        let src = self.tokens_to_src(toks, None)?;
+        self.parse_expr_src(&src, line, what)
+    }
+
+    /// One statement starting at the cursor (control flow, block, or a
+    /// simple ';'-terminated statement).
+    fn parse_fn_one_stmt(
+        &self,
+        toks: &[Token],
+        pos: &mut usize,
+        display: &str,
+        line: usize,
+    ) -> Result<Vec<FnStmt>, TemplateError> {
+        let tok = toks[*pos].clone();
+        match tok.ident() {
+            Some("if") => {
+                *pos += 1;
+                let cond = self.parse_fn_paren_expr(toks, pos, display, line, "if condition")?;
+                let then = self.parse_fn_body_or_one(toks, pos, display, line)?;
+                let mut otherwise: Vec<FnStmt> = Vec::new();
+                if toks.get(*pos).and_then(|t| t.ident()) == Some("else") {
+                    *pos += 1;
+                    otherwise = self.parse_fn_body_or_one(toks, pos, display, line)?;
+                }
+                Ok(vec![FnStmt::If { cond, then, otherwise }])
+            }
+            Some("while") => {
+                *pos += 1;
+                let cond = self.parse_fn_paren_expr(toks, pos, display, line, "while condition")?;
+                let body = self.parse_fn_body_or_one(toks, pos, display, line)?;
+                Ok(vec![FnStmt::While { cond, body }])
+            }
+            Some("do") => {
+                *pos += 1;
+                let body = self.parse_fn_body_or_one(toks, pos, display, line)?;
+                if toks.get(*pos).and_then(|t| t.ident()) != Some("while") {
+                    return Err(err(
+                        line,
+                        format!("expected 'while' after the 'do' body in function '{display}'"),
+                    ));
+                }
+                *pos += 1;
+                let cond =
+                    self.parse_fn_paren_expr(toks, pos, display, line, "do-while condition")?;
+                let _ = self.scan_fn_segment(toks, pos);
+                Ok(vec![FnStmt::DoWhile { cond, body }])
+            }
+            Some("for") => {
+                *pos += 1;
+                if !toks.get(*pos).is_some_and(|t| t.is_sym("(")) {
+                    return Err(err(
+                        line,
+                        format!("expected '(' after 'for' in function '{display}'"),
+                    ));
+                }
+                let open = *pos;
+                let mut depth = 0i32;
+                let mut close = None;
+                for j in open..toks.len() {
+                    if toks[j].is_sym("(") {
+                        depth += 1;
+                    } else if toks[j].is_sym(")") {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(j);
+                            break;
+                        }
+                    }
+                }
+                let Some(close) = close else {
+                    return Err(err(
+                        line,
+                        format!("unterminated 'for' header in function '{display}'"),
+                    ));
+                };
+                *pos = close + 1;
+                // Both the C form '(init; cond; step)' and the ImHex form
+                // '(init, cond, step)' split into three top-level parts.
+                let mut parts = split_top_level(&toks[open + 1..close], &[",", ";"]);
+                if parts.len() == 4 && parts[3].is_empty() {
+                    parts.pop();
+                }
+                if parts.len() != 3 {
+                    return Err(err(
+                        line,
+                        format!(
+                            "'for' loop in function '{display}' needs init, condition and step parts"
+                        ),
+                    ));
+                }
+                let init = self.fn_segment_stmt(&parts[0], display, line)?.map(Box::new);
+                let cond = if parts[1].is_empty() {
+                    None
+                } else {
+                    Some(self.fn_expr_from_tokens(&parts[1], line, "for condition")?)
+                };
+                let step = self.fn_segment_stmt(&parts[2], display, line)?.map(Box::new);
+                let body = self.parse_fn_body_or_one(toks, pos, display, line)?;
+                Ok(vec![FnStmt::For { init, cond, step, body }])
+            }
+            Some("match") => Err(err(
+                line,
+                format!(
+                    "function '{display}' uses 'match' in its body, which is not supported in this hexpat subset yet (deferred)"
+                ),
+            )),
+            Some("return") => {
+                *pos += 1;
+                let seg = self.scan_fn_segment(toks, pos).to_vec();
+                let expr = if seg.is_empty() {
+                    None
+                } else {
+                    Some(self.fn_expr_from_tokens(&seg, line, "function return")?)
+                };
+                Ok(vec![FnStmt::Return(expr)])
+            }
+            Some("break") => {
+                *pos += 1;
+                let _ = self.scan_fn_segment(toks, pos);
+                Ok(vec![FnStmt::Break])
+            }
+            Some("continue") => {
+                *pos += 1;
+                let _ = self.scan_fn_segment(toks, pos);
+                Ok(vec![FnStmt::Continue])
+            }
+            _ if tok.is_sym("{") => {
+                *pos += 1;
+                let inner = self.parse_fn_stmt_list(toks, pos, display, line, true)?;
+                self.fn_expect_sym(toks, pos, "}", display, line)?;
+                Ok(vec![FnStmt::Block(inner)])
+            }
+            _ => {
+                let seg = self.scan_fn_segment(toks, pos).to_vec();
+                match self.fn_segment_stmt(&seg, display, line)? {
+                    Some(stmt) => Ok(vec![stmt]),
+                    None => Ok(Vec::new()),
+                }
+            }
+        }
+    }
+
+    /// Consume one ';'-terminated simple statement (also stopping before
+    /// a block-closing '}' or at the end of the body) and return its tokens.
+    fn scan_fn_segment<'a>(&self, toks: &'a [Token], pos: &mut usize) -> &'a [Token] {
+        let start = *pos;
+        let (mut p, mut b, mut br) = (0i32, 0i32, 0i32);
+        let mut j = *pos;
+        while j < toks.len() {
+            let t = &toks[j];
+            if p == 0 && b == 0 && br == 0 {
+                if t.is_sym(";") {
+                    *pos = j + 1;
+                    return &toks[start..j];
+                }
+                if t.is_sym("}") {
+                    break;
+                }
+            }
+            match &t.kind {
+                TokKind::Sym(s) if s == "(" => p += 1,
+                TokKind::Sym(s) if s == ")" => p = (p - 1).max(0),
+                TokKind::Sym(s) if s == "[" => b += 1,
+                TokKind::Sym(s) if s == "]" => b = (b - 1).max(0),
+                TokKind::Sym(s) if s == "{" => br += 1,
+                TokKind::Sym(s) if s == "}" => br = (br - 1).max(0),
+                _ => {}
+            }
+            j += 1;
+        }
+        *pos = j;
+        &toks[start..j]
+    }
+
+    /// One simple fn statement (no trailing ';'): a declaration, a plain,
+    /// member or element assignment (compound forms included), an
+    /// increment/decrement, or a call statement. Segments the runtime
+    /// cannot represent (field declarations with placement/dimensions)
+    /// contribute nothing, as before.
+    fn fn_segment_stmt(
+        &self,
+        seg: &[Token],
+        display: &str,
+        line: usize,
+    ) -> Result<Option<FnStmt>, TemplateError> {
+        if seg.is_empty() {
+            return Ok(None);
+        }
+        match seg.first().and_then(|t| t.ident()) {
+            Some("return") => {
+                let expr = if seg.len() < 2 {
+                    None
+                } else {
+                    Some(self.fn_expr_from_tokens(&seg[1..], line, "function return")?)
+                };
+                return Ok(Some(FnStmt::Return(expr)));
+            }
+            Some("break") => return Ok(Some(FnStmt::Break)),
+            Some("continue") => return Ok(Some(FnStmt::Continue)),
+            _ => {}
+        }
+        // 'x++', '++x', 'a.b--', 'arr[i]++' and friends.
+        let one = match self.parse_expr_src("1", line, "increment") {
+            Ok(e) => e,
+            Err(e) => return Err(e),
+        };
+        if seg.len() == 2 && seg[1].ident().is_some() && (seg[0].is_sym("++") || seg[0].is_sym("--")) {
+            let op = if seg[0].is_sym("++") { AssignOp::Add } else { AssignOp::Sub };
+            return Ok(Some(FnStmt::Assign {
+                target: AssignTarget::Var(seg[1].ident().unwrap().to_string()),
+                op,
+                expr: one,
+            }));
+        }
+        if let Some(last) = seg.last() {
+            if last.is_sym("++") || last.is_sym("--") {
+                if let Some(target) = self.target_from_tokens(&seg[..seg.len() - 1], line)? {
+                    let op = if last.is_sym("++") { AssignOp::Add } else { AssignOp::Sub };
+                    return Ok(Some(FnStmt::Assign { target, op, expr: one }));
+                }
+            }
+        }
+        if let Some((idx, op)) = find_assign_op(seg) {
+            let lhs = &seg[..idx];
+            if let Some(target) = self.target_from_tokens(lhs, line)? {
+                if seg.len() < idx + 2 {
+                    return Err(err(
+                        line,
+                        format!("malformed assignment in function '{display}'"),
+                    ));
+                }
+                let expr = self.fn_expr_from_tokens(&seg[idx + 1..], line, "assignment")?;
+                return Ok(Some(FnStmt::Assign { target, op, expr }));
+            }
+            // 'Type name = expr;': a local declaration.
+            if op != AssignOp::Set {
+                return Err(err(
+                    line,
+                    format!("compound assignment in a declaration in function '{display}' is not supported"),
+                ));
+            }
+            let name_idx = match lhs.iter().rposition(|t| t.ident().is_some()) {
+                Some(n) => n,
+                None => {
+                    return Err(err(
+                        line,
+                        format!("malformed local declaration in function '{display}'"),
+                    ))
+                }
+            };
+            let name = lhs[name_idx].ident().unwrap().to_string();
+            let ty_name = fn_decl_ty_name(&lhs[..name_idx]);
+            if seg.len() < idx + 2 {
+                return Err(err(
+                    line,
+                    format!("malformed local declaration in function '{display}'"),
+                ));
+            }
+            let ty = self.var_type_of_name(&ty_name, line)?;
+            let init = self.fn_expr_from_tokens(&seg[idx + 1..], line, "local initializer")?;
+            return Ok(Some(FnStmt::Decl { name, ty, init: Some(init) }));
+        }
+        if let Some(qual) = leading_call_qual(seg) {
+            return match self.tokens_to_src(seg, None) {
+                Ok(src) => match self.parse_expr_src(&src, line, "fn call statement") {
+                    Ok(e) => Ok(Some(FnStmt::Expr(e))),
+                    Err(e) if self.fns.contains_key(&qual) => Err(e),
+                    Err(_) => Ok(None),
+                },
+                Err(e) if self.fns.contains_key(&qual) => Err(e),
+                Err(_) => Ok(None),
+            };
+        }
+        // 'Type name;' declaration without initializer.
+        if seg.len() >= 2
+            && seg.iter().all(|t| t.ident().is_some() || t.is_sym("::"))
+        {
+            if let Some(name_idx) = seg.iter().rposition(|t| t.ident().is_some()) {
+                let name = seg[name_idx].ident().unwrap().to_string();
+                let ty_name = fn_decl_ty_name(&seg[..name_idx]);
+                let ty = self.var_type_of_name(&ty_name, line)?;
+                return Ok(Some(FnStmt::Decl { name, ty, init: None }));
+            }
+        }
+        Ok(None)
     }
     fn parse_fn_def(&mut self) -> Result<(), TemplateError> {
         self.bump(); // 'fn' / 'auto'
@@ -3362,7 +3945,9 @@ impl Parser {
 
     /// Inline a `fn` call: straight-line `Type name = expr;` locals plus a
     /// final `return expr;` are substituted into the return expression.
-    /// Control flow in the body is a clear parse error at the call site.
+    /// Bodies with control flow never reach here (fn_is_side_effectful
+    /// routes them to the runtime executor); the inliner still rejects
+    /// them defensively.
     fn expand_fn_call(
         &self,
         display: &str,
@@ -5508,6 +6093,79 @@ fn find_assign_op(seg: &[Token]) -> Option<(usize, AssignOp)> {
     None
 }
 
+/// Split tokens at top-level occurrences of any of 'seps' (depth 0).
+fn split_top_level(toks: &[Token], seps: &[&str]) -> Vec<Vec<Token>> {
+    let mut parts: Vec<Vec<Token>> = Vec::new();
+    let mut cur: Vec<Token> = Vec::new();
+    let (mut p, mut b, mut br) = (0i32, 0i32, 0i32);
+    for t in toks {
+        match &t.kind {
+            TokKind::Sym(s) if s == "(" => p += 1,
+            TokKind::Sym(s) if s == ")" => p = (p - 1).max(0),
+            TokKind::Sym(s) if s == "[" => b += 1,
+            TokKind::Sym(s) if s == "]" => b = (b - 1).max(0),
+            TokKind::Sym(s) if s == "{" => br += 1,
+            TokKind::Sym(s) if s == "}" => br = (br - 1).max(0),
+            TokKind::Sym(s) if p == 0 && b == 0 && br == 0 && seps.contains(&s.as_str()) => {
+                parts.push(std::mem::take(&mut cur));
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(t.clone());
+    }
+    parts.push(cur);
+    parts
+}
+
+/// Whether tokens are exactly an assignment path ('name', 'a.b.c',
+/// 'arr[i].b'): token-only check used for side-effect detection.
+fn lhs_is_path(toks: &[Token]) -> bool {
+    if toks.first().and_then(|t| t.ident()).is_none() {
+        return false;
+    }
+    let mut i = 1usize;
+    while i < toks.len() {
+        if toks[i].is_sym(".") && toks.get(i + 1).and_then(|t| t.ident()).is_some() {
+            i += 2;
+        } else if toks[i].is_sym("[") {
+            let mut depth = 0i32;
+            let mut close = None;
+            for j in i..toks.len() {
+                if toks[j].is_sym("[") {
+                    depth += 1;
+                } else if toks[j].is_sym("]") {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(j);
+                        break;
+                    }
+                }
+            }
+            match close {
+                Some(close) => i = close + 1,
+                None => return false,
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Declared type name from the tokens before a declarator name, dropping
+/// 'ref'/'const'/'static'/'mutable' qualifiers.
+fn fn_decl_ty_name(toks: &[Token]) -> String {
+    let mut ty_name = String::new();
+    for t in toks {
+        if matches!(t.ident(), Some("ref" | "const" | "static" | "mutable")) {
+            continue;
+        }
+        ty_name.push_str(&t.text());
+    }
+    ty_name
+}
+
 /// If a segment is exactly a call 'a::b::c(args)', its qualified callee.
 fn leading_call_qual(seg: &[Token]) -> Option<String> {
     let mut segs: Vec<String> = vec![seg.first()?.ident()?.to_string()];
@@ -7084,7 +7742,7 @@ S s;
     }
 
     #[test]
-    fn fn_inlining_locals_namespaces_and_control_flow_error() {
+    fn fn_inlining_locals_namespaces_and_control_flow() {
         let src = r##"
 struct H { u8 count; };
 fn PairSize(H h) { u32 n = h.count * 2; return n + 1; }
@@ -7101,10 +7759,15 @@ S s;
         assert_eq!(field(s, "more").children.len(), 3);
         assert_eq!(field(s, "more").children[2].value, Some(TemplateValue::UInt(22)));
 
-        let bad = "fn Bad(u8 v) { if (v) return 1; return 0; }\nstruct S { u8 d[Bad(1)]; };\nS s;\n";
-        let err = parse_hexpat(bad).unwrap_err();
-        assert!(err.message.contains("Bad"), "{}", err.message);
-        assert!(err.message.contains("if"), "{}", err.message);
+        // Control flow now executes through the runtime fn body: the
+        // early return wins for argument 1, the final return for 0.
+        let src2 = "fn Bad(u8 v) { if (v) return 1; return 0; }\nstruct S { u8 d[Bad(1)]; u8 e[Bad(0)]; };\nS s;\n";
+        let tree2 = parse_hexpat(src2).unwrap().apply(&[42u8]);
+        assert!(tree2.errors.is_empty(), "{:?}", tree2.errors);
+        let s2 = &tree2.fields[0];
+        assert_eq!(field(s2, "d").children.len(), 1);
+        assert_eq!(field(s2, "e").children.len(), 0);
+        assert_eq!(tree2.consumed, 1);
     }
 
     #[test]
@@ -7396,6 +8059,218 @@ S s;
         assert_eq!(field(s, "b").children.len(), 6);
         assert_eq!(field(s, "c").children.len(), 2);
         assert_eq!(field(s, "d").children.len(), 11);
+    }
+
+    #[test]
+    fn fn_if_else_early_return() {
+        // if/else-if/else with early returns (the has_extra_field shape):
+        // the branch taken decides the array size.
+        let src = r##"
+fn pick(u8 v) {
+  if (v == 0) return 3;
+  else if (v == 1) { return 4; }
+  else { return 5; }
+}
+struct S { u8 kind; u8 data[pick(kind)]; };
+S s;
+"##;
+        let tpl = parse_hexpat(src).unwrap();
+        for (kind, want) in [(0u8, 3usize), (1, 4), (9, 5)] {
+            let mut data = vec![kind];
+            data.extend(std::iter::repeat(0xABu8).take(want));
+            let tree = tpl.apply(&data);
+            assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+            assert_eq!(field(&tree.fields[0], "data").children.len(), want);
+        }
+        // A block-scoped branch still sees and mutates outer locals.
+        let src2 = r##"
+fn bump(u8 v) {
+  u32 n = v;
+  if (n > 2) { n += 10; } else { n += 1; }
+  if (n > 12) return n;
+  return 0;
+}
+struct S { u8 d0[bump(3)]; u8 d1[bump(1)]; };
+S s;
+"##;
+        let data = [0xEEu8; 15];
+        let tree = parse_hexpat(src2).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(field(&tree.fields[0], "d0").children.len(), 13);
+        assert_eq!(field(&tree.fields[0], "d1").children.len(), 0);
+    }
+
+    #[test]
+    fn fn_while_and_for_loops_with_cap() {
+        // while with postfix ++ and +=, both for-loop spellings
+        // (ImHex comma form and C semicolon form), and do-while.
+        let src = r##"
+fn sumWhile(u8 n) { u32 s = 0; u32 i = 0; while (i < n) { s += i; i++; } return s; }
+fn sumFor(u8 n) { u32 s = 0; for (u32 i = 0, i < n, i += 1) { s += i; } return s; }
+fn sumForC(u8 n) { u32 s = 0; for (u32 i = 0; i < n; i++) { s += i; } return s; }
+fn countDo(u8 n) { u32 s = 0; u32 i = 0; do { s += 2; i += 1; } while (i < n); return s; }
+struct S { u8 a[sumWhile(4)]; u8 b[sumFor(3)]; u8 c[sumForC(3)]; u8 d[countDo(2)]; };
+S s;
+"##;
+        let tree = parse_hexpat(src).unwrap().apply(&[0xEEu8; 64]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let s = &tree.fields[0];
+        assert_eq!(field(s, "a").children.len(), 6);
+        assert_eq!(field(s, "b").children.len(), 3);
+        assert_eq!(field(s, "c").children.len(), 3);
+        assert_eq!(field(s, "d").children.len(), 4);
+        // break/continue inside a loop body.
+        let src2 = r##"
+fn f(u8 n) {
+  u32 s = 0;
+  for (u32 i = 0, i < 10, i += 1) {
+    if (i == 3) continue;
+    if (i == 6) break;
+    s += 1;
+  }
+  return s + n;
+}
+struct S { u8 d[f(1)]; };
+S s;
+"##;
+        let tree2 = parse_hexpat(src2).unwrap().apply(&[0xEEu8; 8]);
+        assert!(tree2.errors.is_empty(), "{:?}", tree2.errors);
+        assert_eq!(field(&tree2.fields[0], "d").children.len(), 6);
+        // An endless loop fails with the iteration-cap error, not a hang.
+        let src3 = "fn spin(u8 v) { while (1) { } return v; }\nstruct S { u8 d[spin(1)]; };\nS s;\n";
+        let tree3 = parse_hexpat(src3).unwrap().apply(&[1u8, 2]);
+        let joined = tree3.errors.join("\n");
+        assert!(joined.contains("loop iteration limit exceeded"), "{joined}");
+        assert!(joined.contains("1000000"), "{joined}");
+        assert!(joined.contains("spin"), "{joined}");
+    }
+
+    #[test]
+    fn member_assignment_updates_struct_fields() {
+        // 'a.b = expr;' and compound forms update the decoded struct's
+        // member bindings, so later expressions see the new values.
+        let src = r##"
+struct Inner { u8 v; u8 w; };
+struct Outer { Inner inner; };
+struct S {
+  Inner inner;
+  Inner alt;
+  inner.v = 7;
+  inner.w += 2;
+  alt.v += 1;
+  u8 a[inner.v];
+  u8 b[inner.w];
+  u8 c[alt.v];
+};
+S s;
+"##;
+        // inner {1,2}, alt {3,4} -> inner.v=7, inner.w=4, alt.v=4.
+        let mut data = vec![1u8, 2, 3, 4];
+        data.extend(std::iter::repeat(0xCCu8).take(15));
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.consumed, 19);
+        let s = &tree.fields[0];
+        assert_eq!(field(s, "a").children.len(), 7);
+        assert_eq!(field(s, "b").children.len(), 4);
+        assert_eq!(field(s, "c").children.len(), 4);
+        // Nested member chains assignment.
+        let src2 = "struct Inner { u8 v; };\nstruct Outer { Inner inner; };\nstruct S { Outer o; o.inner.v = 5; u8 d[o.inner.v]; };\nS s;\n";
+        let tree2 = parse_hexpat(src2).unwrap().apply(&[9u8, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE]);
+        assert!(tree2.errors.is_empty(), "{:?}", tree2.errors);
+        assert_eq!(field(&tree2.fields[0], "d").children.len(), 5);
+        // Member assignment inside a runtime fn (struct parameter).
+        let src3 = r##"
+struct Inner { u8 v; };
+fn bump(Inner x) { x.v += 1; return x.v; }
+struct S { Inner inner; u8 d[bump(inner)]; };
+S s;
+"##;
+        let tree3 = parse_hexpat(src3).unwrap().apply(&[2u8, 0xEE, 0xEE, 0xEE]);
+        assert!(tree3.errors.is_empty(), "{:?}", tree3.errors);
+        assert_eq!(field(&tree3.fields[0], "d").children.len(), 3);
+        // Unknown member assignment is a line-numbered evaluation error.
+        let src4 = "struct Inner { u8 v; };\nstruct S { Inner inner; inner.nope = 1; u8 d; };\nS s;\n";
+        let tree4 = parse_hexpat(src4).unwrap().apply(&[1u8, 2]);
+        let joined = tree4.errors.join("\n");
+        assert!(joined.contains("unknown member 'nope'"), "{joined}");
+    }
+
+    #[test]
+    fn element_assignment_updates_arrays() {
+        // 'arr[i] = expr;' / compound forms on a repeated field and on
+        // struct-array elements ('items[i].n += ...').
+        let src = r##"
+struct Item { u8 n; };
+struct S {
+  u8 counts[3];
+  counts[1] = 5;
+  counts[0] += 2;
+  Item items[2];
+  items[1].n += 10;
+  u8 a[counts[1]];
+  u8 b[counts[0]];
+  u8 c[items[1].n];
+};
+S s;
+"##;
+        // counts {1,2,3} -> {3,5,3}; items n {1,2} -> items[1].n = 12.
+        let mut data = vec![1u8, 2, 3, 1, 2];
+        data.extend(std::iter::repeat(0xDDu8).take(20));
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let s = &tree.fields[0];
+        assert_eq!(field(s, "a").children.len(), 5);
+        assert_eq!(field(s, "b").children.len(), 3);
+        assert_eq!(field(s, "c").children.len(), 12);
+        assert_eq!(tree.consumed, 25);
+        // While-arrays bind as lists too, so their elements assign/index.
+        let srcw = "struct S { u8 counts[while (std::mem::read_unsigned($, 1) != 0xFF)]; counts[0] = 5; u8 term; u8 d[counts[0]]; };\nS s;\n";
+        let treew = parse_hexpat(srcw).unwrap().apply(&[10u8, 20, 0xFF, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE]);
+        assert!(treew.errors.is_empty(), "{:?}", treew.errors);
+        assert_eq!(field(&treew.fields[0], "d").children.len(), 5);
+        // Out-of-range element assignment is a clear evaluation error.
+        let src2 = "struct S { u8 counts[2]; counts[9] = 1; u8 d; };\nS s;\n";
+        let tree2 = parse_hexpat(src2).unwrap().apply(&[1u8, 2, 3]);
+        let joined = tree2.errors.join("\n");
+        assert!(joined.contains("out of range"), "{joined}");
+        assert!(joined.contains("counts"), "{joined}");
+    }
+
+    #[test]
+    fn find_sequence_in_range_and_siblings() {
+        // find_sequence_in_range(occurrence, from, to, bytes...): the
+        // occurrence-th match in [from, to), -1 when absent that often.
+        // find_sequence / find_string search the whole stream.
+        let src = r##"
+struct S {
+  u8 a[std::mem::find_sequence_in_range(0, 0, std::mem::size(), 0xAA, 0xBB)];
+  u8 b[std::mem::find_sequence_in_range(1, 0, std::mem::size(), 0xAA, 0xBB)];
+  u8 c[std::mem::find_sequence(0, 0x58, 0x59) == 6 ? 1 : 9];
+  u8 d[std::mem::find_string_in_range(0, 0, std::mem::size(), "XY") == -1 ? 9 : 2];
+  u8 e[std::mem::find_string(0, "ZZ") == -1 ? 3 : 9];
+  u8 f[std::mem::find_sequence_in_range(5, 0, std::mem::size(), 0xAA, 0xBB) == -1 ? 1 : 9];
+};
+S s;
+"##;
+        // AA BB at offsets 1 and 4; "XY" at 6; "ZZ" absent.
+        let mut data = vec![9u8, 0xAA, 0xBB, 7, 0xAA, 0xBB, b'X', b'Y'];
+        data.extend(std::iter::repeat(0xEEu8).take(10));
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.consumed, 12);
+        let s = &tree.fields[0];
+        assert_eq!(field(s, "a").children.len(), 1);
+        assert_eq!(field(s, "b").children.len(), 4);
+        assert_eq!(field(s, "c").children.len(), 1);
+        assert_eq!(field(s, "d").children.len(), 2);
+        assert_eq!(field(s, "e").children.len(), 3);
+        assert_eq!(field(s, "f").children.len(), 1);
+        // Range-limited search with the match outside the range misses.
+        let src2 = "struct S { u8 a[std::mem::find_sequence_in_range(0, 2, 4, 0xAA, 0xBB) == -1 ? 2 : 9]; };\nS s;\n";
+        let tree2 = parse_hexpat(src2).unwrap().apply(&data);
+        assert!(tree2.errors.is_empty(), "{:?}", tree2.errors);
+        assert_eq!(field(&tree2.fields[0], "a").children.len(), 2);
     }
 
     #[test]

@@ -4,8 +4,8 @@
 //! resulting field tree if they choose to.
 
 use crate::expr::{
-    is_truthy, parse_expr, AssignOp, Env, Expr, FnBody, IoSnapshot, StructVal, Value as ExprValue,
-    VarType,
+    is_truthy, parse_expr, AssignOp, AssignTarget, Env, Expr, FnBody, IoSnapshot, StructVal,
+    Value as ExprValue, VarType,
 };
 use crate::inspector::Endian;
 use std::collections::HashMap;
@@ -128,8 +128,10 @@ pub(crate) enum Kind {
         ty: VarType,
         init: Option<Expr>,
     },
-    /// .hexpat assignment statement ('name op= expr;'; Set for plain '=').
+    /// .hexpat assignment statement ('name op= expr;', 'a.b op= expr;',
+    /// 'arr[i] op= expr;'; Set for plain '=').
     VarAssign {
+        target: AssignTarget,
         op: AssignOp,
         expr: Expr,
     },
@@ -1153,7 +1155,8 @@ fn bind_field(env: &mut Env, spec: &FieldSpec, decoded: &FieldNode) {
     let repeated = spec.count.is_some()
         || spec.repeat_count.is_some()
         || spec.repeat_eos
-        || spec.repeat_until.is_some();
+        || spec.repeat_until.is_some()
+        || spec.repeat_while.is_some();
     if repeated {
         // Bind as a list so instances can index elements
         // (`section_headers[idx].ofs_body`); scalars give their values,
@@ -1699,9 +1702,9 @@ fn eval_var_action(spec: &FieldSpec, env: &mut Env) -> Result<(), String> {
             env.declare_var(&spec.name, ty.clone(), value)?;
             Ok(())
         }
-        Kind::VarAssign { op, expr } => {
+        Kind::VarAssign { target, op, expr } => {
             let value = env.eval(expr)?;
-            env.assign_var(&spec.name, *op, value)?;
+            env.assign_target(target, *op, value)?;
             Ok(())
         }
         Kind::FnCall(expr) => {
