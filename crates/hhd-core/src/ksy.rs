@@ -7,25 +7,27 @@
 //! shared. No new dependencies are required.
 //!
 //! Supported MVP: `meta.id`, `meta.endian` (scalar or `{ default: ... }`),
-//! `meta.encoding`; `seq` entries with `id`, `type` (`u1..u8`, `s1..s8`,
-//! `f4`/`f8`, `str`, `bytes` or a user type), `size`, `terminator`, `encoding`,
-//! `repeat: expr ...`, `repeat: eos` and `if`; nested `types` with the same
-//! entry keys. Expressions use the subset in [`crate::expr`].
+//! `meta.encoding`; root and per-type `enums`; `seq` entries with `id`,
+//! `type` (`u1..u8`, `s1..s8`, `f4`/`f8`, `str`, `bytes` or a user type),
+//! `type: { switch-on: ..., cases: ... }`, `size`, `terminator`, `encoding`,
+//! `contents` (int/string byte prefixes), `enum`, `repeat: expr ...`,
+//! `repeat: eos` and `if`; nested `types` with the same entry keys. Text is
+//! decoded for ASCII, UTF-8, Latin-1 and UTF-16LE/BE; other encodings fall
+//! back to lossy UTF-8 with the name kept on the node. Expressions use the
+//! subset in [`crate::expr`].
 //!
-//! Deferred deliberately: `enum`/`instances`/`contents`/`process`/`valid`,
-//! `repeat: until`, `repeat: expr` on `str`/`bytes` and `size:` on primitives
-//! (both rejected with a line-numbered error rather than silently
-//! reinterpreted), `select`/`switch` types, endianness switches, bit-sized
-//! integer fields, non-UTF-8 text conversion (raw bytes are kept),
-//! anchors/tags and block
-//! scalar contents (a `doc: |` body is skipped). All unknown keys are ignored
-//! rather than rejected, so real-world `.ksy` files with extra metadata still
-//! decode their `seq`.
+//! Deferred deliberately: `instances`/`process`/`valid`, `repeat: until`,
+//! `repeat: expr` on `str`/`bytes` and `size:` on primitives (both rejected
+//! with a line-numbered error rather than silently reinterpreted),
+//! `select` types, endianness switches, bit-sized integer fields,
+//! anchors/tags and block scalar contents (a `doc: |` body is skipped). All
+//! unknown keys are ignored rather than rejected, so real-world `.ksy` files
+//! with extra metadata still decode their `seq`.
 
 use crate::expr::{parse_expr, Expr};
 use crate::inspector::Endian;
 use crate::template::{
-    Count, FieldSpec, Kind, Prim, StrEnc, Template, TemplateError,
+    CaseKey, Count, FieldSpec, Kind, Prim, StrEnc, SwitchArm, Template, TemplateError,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -127,7 +129,24 @@ fn strip_comment(s: &str) -> &str {
     s
 }
 
-fn split_kv(text: &str, line: usize) -> Result<(&str, &str), TemplateError> {
+/// Strip quotes from a map key (`'IHDR': ...` yields `IHDR`).
+fn unquote_key(raw: &str, line: usize) -> Result<String, TemplateError> {
+    if let Some(inner) = raw.strip_prefix('"') {
+        let inner = inner
+            .strip_suffix('"')
+            .ok_or_else(|| err(line, "unterminated double-quoted key"))?;
+        unquote_double(inner, line)
+    } else if let Some(inner) = raw.strip_prefix('\'') {
+        let inner = inner
+            .strip_suffix('\'')
+            .ok_or_else(|| err(line, "unterminated single-quoted key"))?;
+        Ok(inner.replace("''", "'"))
+    } else {
+        Ok(raw.to_string())
+    }
+}
+
+fn split_kv(text: &str, line: usize) -> Result<(String, &str), TemplateError> {
     let mut single = false;
     let mut double = false;
     let mut escaped = false;
@@ -150,7 +169,7 @@ fn split_kv(text: &str, line: usize) -> Result<(&str, &str), TemplateError> {
                 '"' => double = true,
                 ':' => {
                     let value = text[i + 1..].trim();
-                    return Ok((text[..i].trim(), value));
+                    return Ok((unquote_key(text[..i].trim(), line)?, value));
                 }
                 _ => {}
             }
@@ -187,12 +206,65 @@ fn unquote_double(inner: &str, line: usize) -> Result<String, TemplateError> {
     Ok(out)
 }
 
+/// Split the body of an inline list on top-level commas (quotes respected).
+fn split_flow_items(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut single = false;
+    let mut double = false;
+    let mut escaped = false;
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        if double {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                double = false;
+            }
+        } else if single {
+            if c == '\'' {
+                single = false;
+            }
+        } else {
+            match c {
+                '\'' => single = true,
+                '"' => double = true,
+                ',' => {
+                    out.push(text[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    out.push(text[start..].trim());
+    out
+}
+
 fn parse_scalar(text: &str, line: usize) -> Result<YNode, TemplateError> {
     let t = text.trim();
     if t.is_empty() || t == "null" || t == "~" {
         return Ok(YNode {
             line,
             kind: YKind::Null,
+        });
+    }
+    if t.starts_with('[') {
+        // Inline list: [0x89, 'PNG', 0x0D]
+        let inner = t[1..]
+            .strip_suffix(']')
+            .ok_or_else(|| err(line, "unterminated inline list"))?
+            .trim();
+        let mut items = Vec::new();
+        if !inner.is_empty() {
+            for part in split_flow_items(inner) {
+                items.push(parse_scalar(part, line)?);
+            }
+        }
+        return Ok(YNode {
+            line,
+            kind: YKind::List(items),
         });
     }
     if t.starts_with('|') || t.starts_with('>') {
@@ -259,7 +331,7 @@ fn parse_map(
         } else {
             parse_scalar(value_text, entry_line)?
         };
-        entries.push((key.to_string(), value));
+        entries.push((key, value));
     }
     Ok(YNode {
         line,
@@ -396,11 +468,15 @@ fn parse_encoding(node: &YNode) -> Result<StrEnc, TemplateError> {
         "ISO88591" | "LATIN1" | "WINDOWS1252" | "CP1252" => Ok(StrEnc::Latin1),
         "UTF16LE" => Ok(StrEnc::Utf16Le),
         "UTF16BE" => Ok(StrEnc::Utf16Be),
-        _ => Err(err(node.line, format!("unsupported encoding '{s}'"))),
+        // Unknown names are decoded as lossy UTF-8; the node keeps the name.
+        _ => Ok(StrEnc::Other(s.to_string())),
     }
 }
 
 fn parse_prim(ty: &str) -> Option<Prim> {
+    if ty.is_empty() {
+        return None;
+    }
     let (letter, rest) = ty.split_at(1);
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     if digits.is_empty() || !rest[digits.len()..].is_empty() {
@@ -484,10 +560,103 @@ struct Defaults {
     encoding: StrEnc,
 }
 
+/// Value-to-label maps of one enum; keys are the numeric values.
+type EnumMap = HashMap<i128, String>;
+
+fn parse_int_literal(raw: &str) -> Option<i128> {
+    let t = raw.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        return i128::from_str_radix(hex, 16).ok();
+    }
+    t.parse::<i128>().ok()
+}
+
+fn parse_enums(node: &YNode) -> Result<HashMap<String, EnumMap>, TemplateError> {
+    let map = node
+        .as_map()
+        .ok_or_else(|| err(node.line, "enums must be a map"))?;
+    let mut out = HashMap::new();
+    for (name, def) in map {
+        let entries = def
+            .as_map()
+            .ok_or_else(|| err(def.line, "enum must be a map of value: label"))?;
+        let mut values = EnumMap::new();
+        for (key, label) in entries {
+            let value = parse_int_literal(key)
+                .ok_or_else(|| err(label.line, format!("invalid enum value '{key}'")))?;
+            let text = label
+                .scalar()
+                .ok_or_else(|| err(label.line, "enum label must be a string"))?;
+            values.insert(value, text.to_string());
+        }
+        out.insert(name.clone(), values);
+    }
+    Ok(out)
+}
+
+/// Encode text with the field encoding for contents: string items.
+fn encode_text(text: &str, encoding: &StrEnc) -> Vec<u8> {
+    match encoding {
+        StrEnc::Utf8 | StrEnc::Other(_) => text.as_bytes().to_vec(),
+        StrEnc::Ascii => text
+            .chars()
+            .map(|c| if c.is_ascii() { c as u8 } else { b'?' })
+            .collect(),
+        StrEnc::Latin1 => text
+            .chars()
+            .map(|c| if (c as u32) <= 0xFF { c as u8 } else { b'?' })
+            .collect(),
+        StrEnc::Utf16Le | StrEnc::Utf16Be => {
+            let mut out = Vec::new();
+            for unit in text.encode_utf16() {
+                match encoding {
+                    StrEnc::Utf16Be => out.extend_from_slice(&unit.to_be_bytes()),
+                    _ => out.extend_from_slice(&unit.to_le_bytes()),
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Compile contents: (a scalar or inline/nested list of ints and strings)
+/// into the expected raw byte prefix.
+fn parse_contents(node: &YNode, encoding: &StrEnc) -> Result<Vec<u8>, TemplateError> {
+    fn add(node: &YNode, encoding: &StrEnc, out: &mut Vec<u8>) -> Result<(), TemplateError> {
+        let s = node
+            .scalar()
+            .ok_or_else(|| err(node.line, "contents item must be an integer or string"))?;
+        let t = s.trim();
+        if let Some(value) = parse_int_literal(t) {
+            if !(0..=255).contains(&value) {
+                return Err(err(
+                    node.line,
+                    format!("contents byte '{t}' is out of range"),
+                ));
+            }
+            out.push(value as u8);
+        } else {
+            out.extend_from_slice(&encode_text(s, encoding));
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    match &node.kind {
+        YKind::List(items) => {
+            for item in items {
+                add(item, encoding, &mut out)?;
+            }
+        }
+        _ => add(node, encoding, &mut out)?,
+    }
+    Ok(out)
+}
+
 fn compile_types(
     node: &YNode,
     defaults: &Defaults,
     names: &HashSet<String>,
+    root_enums: &HashMap<String, EnumMap>,
     depth: usize,
     out: &mut HashMap<String, Vec<FieldSpec>>,
 ) -> Result<(), TemplateError> {
@@ -498,14 +667,17 @@ fn compile_types(
         .as_map()
         .ok_or_else(|| err(node.line, "types must be a map"))?;
     for (name, def) in map {
-        let seq = def.get("seq");
-        let fields = match seq {
-            Some(s) => compile_seq(s, defaults, names, depth)?,
+        let local_enums = match def.get("enums") {
+            Some(node) => parse_enums(node)?,
+            None => HashMap::new(),
+        };
+        let fields = match def.get("seq") {
+            Some(seq) => compile_seq(seq, defaults, names, &local_enums, root_enums, depth)?,
             None => Vec::new(),
         };
         out.insert(name.clone(), fields);
         if let Some(nested) = def.get("types") {
-            compile_types(nested, defaults, names, depth + 1, out)?;
+            compile_types(nested, defaults, names, root_enums, depth + 1, out)?;
         }
     }
     Ok(())
@@ -515,6 +687,8 @@ fn compile_seq(
     node: &YNode,
     defaults: &Defaults,
     names: &HashSet<String>,
+    local_enums: &HashMap<String, EnumMap>,
+    root_enums: &HashMap<String, EnumMap>,
     depth: usize,
 ) -> Result<Vec<FieldSpec>, TemplateError> {
     let items = node
@@ -523,7 +697,7 @@ fn compile_seq(
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for item in items {
-        let spec = compile_field(item, defaults, names, depth)?;
+        let spec = compile_field(item, defaults, names, local_enums, root_enums, depth)?;
         if !seen.insert(spec.name.clone()) {
             return Err(err(spec.line, format!("duplicate field name '{}'", spec.name)));
         }
@@ -536,6 +710,8 @@ fn compile_field(
     item: &YNode,
     defaults: &Defaults,
     names: &HashSet<String>,
+    local_enums: &HashMap<String, EnumMap>,
+    root_enums: &HashMap<String, EnumMap>,
     _depth: usize,
 ) -> Result<FieldSpec, TemplateError> {
     let line = item.line;
@@ -553,11 +729,16 @@ fn compile_field(
     }
 
     let type_node = item.get("type");
-    let ty = type_node
-        .and_then(|n| n.scalar())
-        .unwrap_or("u1")
-        .trim()
-        .to_string();
+    let is_switch = type_node.is_some_and(|n| n.get("switch-on").is_some());
+    let ty = if is_switch {
+        String::new()
+    } else {
+        type_node
+            .and_then(|n| n.scalar())
+            .unwrap_or("u1")
+            .trim()
+            .to_string()
+    };
     let type_line = type_node.map_or(line, |n| n.line);
     // Nested type references use `parent::child`; the flat registry uses the
     // last segment, so both spellings resolve to the same simple name.
@@ -567,7 +748,7 @@ fn compile_field(
     let prim = parse_prim(base);
     let is_str = matches!(base, "str" | "strz");
     let is_bytes = base == "bytes";
-    if prim.is_none() && !is_str && !is_bytes && !names.contains(&simple_type) {
+    if !is_switch && prim.is_none() && !is_str && !is_bytes && !names.contains(&simple_type) {
         return Err(err(type_line, format!("unknown type '{ty}'")));
     }
 
@@ -602,9 +783,52 @@ fn compile_field(
         None => None,
     };
 
+    let switch = if is_switch {
+        let on_node = type_node
+            .and_then(|n| n.get("switch-on"))
+            .expect("is_switch checked above");
+        let on = expression(on_node, "switch-on expression")?;
+        let cases_node = type_node
+            .and_then(|n| n.get("cases"))
+            .ok_or_else(|| err(type_line, "switch type requires 'cases'"))?;
+        let cases = cases_node
+            .as_map()
+            .ok_or_else(|| err(cases_node.line, "cases must be a map"))?;
+        let mut arms = Vec::new();
+        for (key, val) in cases {
+            let target = val
+                .scalar()
+                .ok_or_else(|| err(val.line, "switch case must name a user type"))?;
+            let simple = target.rsplit("::").next().unwrap_or(target);
+            if !names.contains(simple) {
+                return Err(err(val.line, format!("unknown type '{target}'")));
+            }
+            let key = if key == "_" {
+                None
+            } else if let Some(value) = parse_int_literal(key) {
+                Some(CaseKey::Int(value))
+            } else {
+                Some(CaseKey::Str(key.clone()))
+            };
+            arms.push(SwitchArm {
+                key,
+                type_name: simple.to_string(),
+            });
+        }
+        if arms.is_empty() {
+            return Err(err(
+                cases_node.line,
+                "switch type requires at least one case",
+            ));
+        }
+        Some(Kind::Switch { on, arms })
+    } else {
+        None
+    };
+
     let terminator = match item.get("terminator") {
-        Some(node) => Some(parse_terminator(node)?),
-        None => None,
+        Some(node) if !is_switch => Some(parse_terminator(node)?),
+        _ => None,
     };
     let size_node = item.get("size");
     if prim.is_some() {
@@ -616,8 +840,8 @@ fn compile_field(
         }
     }
     let size_count = match size_node {
-        Some(node) => Some(Count::Expr(expression(node, "size expression")?)),
-        None => None,
+        Some(node) if !is_switch => Some(Count::Expr(expression(node, "size expression")?)),
+        _ => None,
     };
     if (is_str || is_bytes) && size_count.is_none() && terminator.is_none() && !repeat_eos {
         return Err(err(
@@ -628,10 +852,30 @@ fn compile_field(
 
     let encoding = match item.get("encoding") {
         Some(node) => parse_encoding(node)?,
-        None => defaults.encoding,
+        None => defaults.encoding.clone(),
     };
 
-    let (kind, count) = if let Some(p) = prim {
+    let contents = match item.get("contents") {
+        Some(node) if !is_switch => Some(parse_contents(node, &encoding)?),
+        _ => None,
+    };
+    let enum_labels = match (prim, item.get("enum")) {
+        (Some(_), Some(node)) => {
+            let enum_name = node
+                .scalar()
+                .ok_or_else(|| err(node.line, "enum must be a name"))?;
+            let labels = local_enums
+                .get(enum_name)
+                .or_else(|| root_enums.get(enum_name))
+                .ok_or_else(|| err(node.line, format!("unknown enum '{enum_name}'")))?;
+            Some(labels.clone())
+        }
+        _ => None,
+    };
+
+    let (kind, count) = if let Some(kind) = switch {
+        (kind, repeat_count)
+    } else if let Some(p) = prim {
         (Kind::Prim(p, field_endian), repeat_count)
     } else if is_str {
         (
@@ -654,7 +898,9 @@ fn compile_field(
         (Kind::User(simple_type.clone()), repeat_count)
     };
 
-    let type_name = if prim.is_some() {
+    let type_name = if is_switch {
+        "switch".to_string()
+    } else if prim.is_some() {
         match &kind {
             Kind::Prim(_, e) if *e == defaults.endian => base.to_string(),
             Kind::Prim(_, Endian::Little) => format!("{base}le"),
@@ -672,6 +918,8 @@ fn compile_field(
         count,
         repeat_eos,
         condition,
+        contents,
+        enum_labels,
         line,
     })
 }
@@ -698,19 +946,24 @@ pub fn parse_ksy(src: &str) -> Result<Template, TemplateError> {
         None => StrEnc::Utf8,
     };
     let defaults = Defaults { endian, encoding };
+    let root_enums = match root.get("enums") {
+        Some(node) => parse_enums(node)?,
+        None => HashMap::new(),
+    };
 
     let types_node = root.get("types");
     let mut names = HashSet::new();
     if let Some(node) = types_node {
         collect_type_names(node, &mut names)?;
     }
+    let root_local_enums = HashMap::new();
     let fields = match root.get("seq") {
-        Some(node) => compile_seq(node, &defaults, &names, 0)?,
+        Some(node) => compile_seq(node, &defaults, &names, &root_local_enums, &root_enums, 0)?,
         None => Vec::new(),
     };
     let mut types = HashMap::new();
     if let Some(node) = types_node {
-        compile_types(node, &defaults, &names, 0, &mut types)?;
+        compile_types(node, &defaults, &names, &root_enums, 0, &mut types)?;
     }
     Ok(Template::from_parts(id, endian, fields, types))
 }
@@ -784,7 +1037,7 @@ mod tests {
         let field = |name: &str| tree.fields.iter().find(|f| f.name == name).unwrap();
         assert_eq!(
             field("signature").value,
-            Some(TemplateValue::Bytes(b"BM".to_vec()))
+            Some(TemplateValue::Str("BM".to_string()))
         );
         assert_eq!(field("signature").type_name, "str");
         assert_eq!(field("file_size").value, Some(TemplateValue::UInt(54)));
@@ -816,7 +1069,7 @@ mod tests {
         assert_eq!(tree.fields.len(), 3);
         assert_eq!(
             tree.fields[0].value,
-            Some(TemplateValue::Bytes(b"PNGD".to_vec()))
+            Some(TemplateValue::Str("PNGD".to_string()))
         );
         assert_eq!(tree.fields[1].value, Some(TemplateValue::UInt(1)));
         let chunks = &tree.fields[2];
@@ -827,7 +1080,7 @@ mod tests {
         let first = &chunks.children[0];
         assert_eq!(first.len, 12);
         let f = |n: &str| first.children.iter().find(|c| c.name == n).unwrap();
-        assert_eq!(f("tag").value, Some(TemplateValue::Bytes(b"IHDR".to_vec())));
+        assert_eq!(f("tag").value, Some(TemplateValue::Str("IHDR".to_string())));
         assert_eq!(f("len").value, Some(TemplateValue::UInt(2)));
         assert_eq!(
             f("data").value,
@@ -843,7 +1096,7 @@ mod tests {
         assert_eq!(second.children.len(), 4);
         assert!(!second.children.iter().any(|c| c.name == "present"));
         let g = |n: &str| second.children.iter().find(|c| c.name == n).unwrap();
-        assert_eq!(g("tag").value, Some(TemplateValue::Bytes(b"IEND".to_vec())));
+        assert_eq!(g("tag").value, Some(TemplateValue::Str("IEND".to_string())));
         assert_eq!(g("len").value, Some(TemplateValue::UInt(0)));
         assert_eq!(g("data").value, Some(TemplateValue::Bytes(vec![])));
         assert_eq!(g("extra").value, Some(TemplateValue::Bytes(vec![0x88])));
@@ -858,7 +1111,7 @@ mod tests {
         assert_eq!(tree.consumed, data.len() as u64);
         assert_eq!(
             tree.fields[0].value,
-            Some(TemplateValue::Bytes(b"hi".to_vec()))
+            Some(TemplateValue::Str("hi".to_string()))
         );
         assert_eq!(tree.fields[0].len, 3);
         assert_eq!(
@@ -904,5 +1157,247 @@ mod tests {
         let err = parse_ksy(src).unwrap_err();
         assert_eq!(err.line, 4);
         assert_eq!(err.message, "size is not supported on primitive type 'u1'");
+    }
+
+    #[test]
+    fn str_decoding_by_encoding() {
+        let ksy = "meta:\n  id: enc\nseq:\n  - id: ascii\n    type: str\n    size: 5\n    encoding: ASCII\n  - id: utf8\n    type: str\n    size: 6\n    encoding: UTF-8\n  - id: latin1\n    type: str\n    size: 4\n    encoding: ISO-8859-1\n  - id: utf16\n    type: str\n    size: 4\n    encoding: UTF-16LE\n  - id: odd\n    type: str\n    size: 3\n    encoding: UTF-16BE\n  - id: unknown\n    type: str\n    size: 3\n    encoding: Shift_JIS\n";
+        let mut data = Vec::new();
+        data.extend_from_slice(b"hello");
+        data.extend_from_slice("h\u{e9}llo".as_bytes());
+        data.extend_from_slice(b"caf\xE9");
+        data.extend_from_slice(b"h\0i\0");
+        data.extend_from_slice(&[0x00, b'A', 0x42]);
+        data.extend_from_slice(b"abc");
+        let tree = parse_ksy(ksy).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let field = |name: &str| tree.fields.iter().find(|f| f.name == name).unwrap();
+        assert_eq!(
+            field("ascii").value,
+            Some(TemplateValue::Str("hello".to_string()))
+        );
+        assert_eq!(
+            field("utf8").value,
+            Some(TemplateValue::Str("h\u{e9}llo".to_string()))
+        );
+        assert_eq!(
+            field("latin1").value,
+            Some(TemplateValue::Str("caf\u{e9}".to_string()))
+        );
+        assert_eq!(
+            field("utf16").value,
+            Some(TemplateValue::Str("hi".to_string()))
+        );
+        assert_eq!(
+            field("odd").value,
+            Some(TemplateValue::Str("A\u{FFFD}".to_string()))
+        );
+        assert_eq!(
+            field("unknown").value,
+            Some(TemplateValue::Str("abc".to_string()))
+        );
+        // Unknown encodings are lossy UTF-8 but keep the name visible.
+        assert_eq!(field("unknown").type_name, "str (Shift_JIS)");
+    }
+
+    #[test]
+    fn enum_labels_root_and_type_local() {
+        let ksy = "meta:\n  endian: be\nenums:\n  kind:\n    1: header\n    0x49484452: ihdr\n  mode:\n    5: five\nseq:\n  - id: a\n    type: u1\n    enum: kind\n  - id: b\n    type: u1\n    enum: kind\n  - id: magic\n    type: u4\n    enum: kind\n  - id: local\n    type: inner\ntypes:\n  inner:\n    enums:\n      kind:\n        2: body\n    seq:\n      - id: x\n        type: u1\n        enum: kind\n      - id: y\n        type: u1\n        enum: kind\n      - id: z\n        type: u1\n        enum: mode\n";
+        let data = [1, 2, 0x49, 0x48, 0x44, 0x52, 2, 7, 5];
+        let tree = parse_ksy(ksy).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let field = |name: &str| tree.fields.iter().find(|f| f.name == name).unwrap();
+        assert_eq!(field("a").enum_label.as_deref(), Some("header"));
+        // 2 is not in the root enum, so no label.
+        assert_eq!(field("b").enum_label, None);
+        assert_eq!(field("magic").enum_label.as_deref(), Some("ihdr"));
+        let inner = field("local");
+        assert_eq!(inner.children[0].enum_label.as_deref(), Some("body"));
+        assert_eq!(inner.children[1].enum_label, None);
+        // Root enums remain visible from a type that has its own enums.
+        assert_eq!(inner.children[2].enum_label.as_deref(), Some("five"));
+    }
+
+    #[test]
+    fn switch_on_int_field_with_default_and_no_match() {
+        let ksy = "meta:\n  endian: be\nseq:\n  - id: kind\n    type: u1\n  - id: body\n    type:\n      switch-on: kind\n      cases:\n        1: one\n        0x02: two\n        _: zero\ntypes:\n  one:\n    seq:\n      - id: value\n        type: u1\n  two:\n    seq:\n      - id: value\n        type: u2\n  zero:\n    seq:\n      - id: value\n        type: u1\n";
+        let tpl = parse_ksy(ksy).unwrap();
+
+        let one = tpl.apply(&[1, 0xAA]);
+        assert!(one.errors.is_empty());
+        let body = &one.fields[1];
+        assert_eq!(body.type_name, "one");
+        assert_eq!(body.len, 1);
+        assert_eq!(body.children[0].value, Some(TemplateValue::UInt(0xAA)));
+
+        let two = tpl.apply(&[2, 0x12, 0x34]);
+        assert!(two.errors.is_empty());
+        let body = &two.fields[1];
+        assert_eq!(body.type_name, "two");
+        assert_eq!(body.len, 2);
+        assert_eq!(body.children[0].value, Some(TemplateValue::UInt(0x1234)));
+
+        let other = tpl.apply(&[3, 0xBB]);
+        assert!(other.errors.is_empty());
+        assert_eq!(other.fields[1].type_name, "zero");
+        assert_eq!(other.fields[1].len, 1);
+
+        let nomatch = "seq:\n  - id: kind\n    type: u1\n  - id: body\n    type:\n      switch-on: kind\n      cases:\n        1: one\ntypes:\n  one:\n    seq:\n      - id: value\n        type: u1\n";
+        let tree = parse_ksy(nomatch).unwrap().apply(&[9, 0xAA]);
+        let body = &tree.fields[1];
+        assert_eq!(body.len, 0);
+        assert_eq!(body.value, None);
+        assert_eq!(body.error.as_deref(), Some("no case matched for 9"));
+        assert!(tree
+            .errors
+            .iter()
+            .any(|e| e.contains("no case matched for 9")));
+    }
+
+    #[test]
+    fn switch_on_string_field_reads_exact_case_name() {
+        let ksy = "meta:\n  endian: be\nseq:\n  - id: tag\n    type: str\n    size: 4\n  - id: body\n    type:\n      switch-on: tag\n      cases:\n        'IHDR': ihdr\n        _: other\ntypes:\n  ihdr:\n    seq:\n      - id: width\n        type: u2\n  other:\n    seq:\n      - id: raw\n        type: u1\n";
+        let tpl = parse_ksy(ksy).unwrap();
+
+        let hit = tpl.apply(b"IHDR\x01\x02");
+        assert!(hit.errors.is_empty());
+        assert_eq!(
+            hit.fields[0].value,
+            Some(TemplateValue::Str("IHDR".to_string()))
+        );
+        let body = &hit.fields[1];
+        assert_eq!(body.type_name, "ihdr");
+        assert_eq!(body.children[0].value, Some(TemplateValue::UInt(0x0102)));
+
+        let miss = tpl.apply(b"IHDX\x99");
+        assert!(miss.errors.is_empty());
+        assert_eq!(miss.fields[1].type_name, "other");
+        assert_eq!(
+            miss.fields[1].children[0].value,
+            Some(TemplateValue::UInt(0x99))
+        );
+    }
+
+    #[test]
+    fn switch_repeat_expr_and_eos() {
+        let repeat_expr = "seq:\n  - id: n\n    type: u1\n  - id: items\n    type:\n      switch-on: n\n      cases:\n        2: pair\n        _: single\n    repeat: expr 2\ntypes:\n  pair:\n    seq:\n      - id: v\n        type: u1\n  single:\n    seq:\n      - id: v\n        type: u1\n";
+        let tree = parse_ksy(repeat_expr).unwrap().apply(&[2, 0x11, 0x22]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let items = &tree.fields[1];
+        assert_eq!(items.len, 2);
+        assert_eq!(items.children.len(), 2);
+        assert_eq!(items.children[0].type_name, "pair");
+        assert_eq!(items.children[1].type_name, "pair");
+        assert_eq!(
+            items.children[0].children[0].value,
+            Some(TemplateValue::UInt(0x11))
+        );
+        assert_eq!(
+            items.children[1].children[0].value,
+            Some(TemplateValue::UInt(0x22))
+        );
+
+        let repeat_eos = "seq:\n  - id: items\n    type:\n      switch-on: 1\n      cases:\n        1: one\n    repeat: eos\ntypes:\n  one:\n    seq:\n      - id: v\n        type: u1\n";
+        let tree = parse_ksy(repeat_eos).unwrap().apply(&[1, 2, 3]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.consumed, 3);
+        assert_eq!(tree.fields[0].children.len(), 3);
+        assert_eq!(
+            tree.fields[0].children[2].children[0].value,
+            Some(TemplateValue::UInt(3))
+        );
+    }
+
+    #[test]
+    fn contents_pass_and_mismatch() {
+        let ksy = "seq:\n  - id: sig\n    type: bytes\n    size: 2\n    contents: 'BM'\n  - id: png\n    type: bytes\n    size: 5\n    contents: [0x89, 'PNG', 0x0D]\n";
+        let tpl = parse_ksy(ksy).unwrap();
+        let ok = tpl.apply(b"BM\x89PNG\r");
+        assert!(ok.errors.is_empty(), "{:?}", ok.errors);
+        assert!(ok.fields.iter().all(|f| f.error.is_none()));
+
+        let bad = tpl.apply(b"BN\x89PNG\r");
+        let sig = &bad.fields[0];
+        // The decoded node is kept, only its error is set.
+        assert_eq!(sig.value, Some(TemplateValue::Bytes(b"BN".to_vec())));
+        assert_eq!(
+            sig.error.as_deref(),
+            Some("contents mismatch: expected 42 4D, got 42 4E")
+        );
+    }
+
+    #[test]
+    fn png_with_chunk_switch_end_to_end() {
+        let ksy = "meta:\n  id: png\n  endian: be\nenums:\n  color_type:\n    0: greyscale\n    2: truecolor\n    6: rgba\nseq:\n  - id: signature\n    type: bytes\n    size: 8\n    contents: [0x89, 'PNG', 0x0D, 0x0A, 0x1A, 0x0A]\n  - id: chunks\n    type: chunk\n    repeat: eos\ntypes:\n  chunk:\n    seq:\n      - id: len\n        type: u4\n      - id: chunk_type\n        type: str\n        size: 4\n      - id: body\n        type:\n          switch-on: chunk_type\n          cases:\n            'IHDR': ihdr_body\n            'IEND': iend_body\n            _: generic_body\n  ihdr_body:\n    seq:\n      - id: width\n        type: u4\n      - id: height\n        type: u4\n      - id: bit_depth\n        type: u1\n      - id: color_type\n        type: u1\n        enum: color_type\n      - id: rest\n        type: bytes\n        size: _parent.len - 10\n  iend_body:\n    seq: []\n  generic_body:\n    seq:\n      - id: data\n        type: bytes\n        size: _parent.len\n";
+        let mut data = Vec::new();
+        data.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        data.extend_from_slice(&13u32.to_be_bytes());
+        data.extend_from_slice(b"IHDR");
+        data.extend_from_slice(&400u32.to_be_bytes());
+        data.extend_from_slice(&300u32.to_be_bytes());
+        data.extend_from_slice(&[8, 2, 0, 0, 0]);
+        data.extend_from_slice(&0u32.to_be_bytes());
+        data.extend_from_slice(b"IEND");
+        assert_eq!(data.len(), 37);
+
+        let tree = parse_ksy(ksy).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.consumed, 37);
+        assert_eq!(tree.fields.len(), 2);
+
+        let sig = &tree.fields[0];
+        assert_eq!(sig.name, "signature");
+        assert_eq!(sig.len, 8);
+        assert!(sig.error.is_none());
+        assert_eq!(sig.value, Some(TemplateValue::Bytes(data[..8].to_vec())));
+
+        let chunks = &tree.fields[1];
+        assert_eq!(chunks.offset, 8);
+        assert_eq!(chunks.len, 29);
+        assert_eq!(chunks.children.len(), 2);
+
+        let ihdr = &chunks.children[0];
+        assert_eq!(ihdr.offset, 8);
+        assert_eq!(ihdr.len, 21);
+        assert_eq!(ihdr.children.len(), 3);
+        assert_eq!(ihdr.children[0].name, "len");
+        assert_eq!(ihdr.children[0].value, Some(TemplateValue::UInt(13)));
+        assert_eq!(ihdr.children[1].name, "chunk_type");
+        assert_eq!(
+            ihdr.children[1].value,
+            Some(TemplateValue::Str("IHDR".to_string()))
+        );
+        let body = &ihdr.children[2];
+        assert_eq!(body.name, "body");
+        assert_eq!(body.type_name, "ihdr_body");
+        assert_eq!(body.offset, 16);
+        assert_eq!(body.len, 13);
+        assert_eq!(body.children.len(), 5);
+        assert_eq!(body.children[0].name, "width");
+        assert_eq!(body.children[0].value, Some(TemplateValue::UInt(400)));
+        assert_eq!(body.children[1].name, "height");
+        assert_eq!(body.children[1].value, Some(TemplateValue::UInt(300)));
+        assert_eq!(body.children[2].value, Some(TemplateValue::UInt(8)));
+        assert_eq!(body.children[3].name, "color_type");
+        assert_eq!(body.children[3].value, Some(TemplateValue::UInt(2)));
+        assert_eq!(body.children[3].enum_label.as_deref(), Some("truecolor"));
+        assert_eq!(body.children[4].name, "rest");
+        assert_eq!(
+            body.children[4].value,
+            Some(TemplateValue::Bytes(vec![0, 0, 0]))
+        );
+
+        let iend = &chunks.children[1];
+        assert_eq!(iend.offset, 29);
+        assert_eq!(iend.len, 8);
+        assert_eq!(iend.children.len(), 3);
+        assert_eq!(
+            iend.children[1].value,
+            Some(TemplateValue::Str("IEND".to_string()))
+        );
+        let end_body = &iend.children[2];
+        assert_eq!(end_body.type_name, "iend_body");
+        assert_eq!(end_body.len, 0);
+        assert!(end_body.children.is_empty());
     }
 }

@@ -12,10 +12,12 @@ use std::collections::HashMap;
 use std::fmt;
 
 /// A value produced by an expression.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
     Int(i128),
     Bool(bool),
+    /// Text decoded from a str field; comparable with == / != only.
+    Str(String),
 }
 
 impl fmt::Display for Value {
@@ -23,6 +25,7 @@ impl fmt::Display for Value {
         match self {
             Self::Int(v) => write!(f, "{v}"),
             Self::Bool(v) => write!(f, "{}", if *v { "true" } else { "false" }),
+            Self::Str(v) => write!(f, "\"{v}\""),
         }
     }
 }
@@ -97,6 +100,7 @@ impl BinOp {
 enum Node {
     Int(i128),
     Bool(bool),
+    Str(String),
     Ident(String),
     Scope(Scope),
     Scoped(Scope, String),
@@ -131,8 +135,50 @@ impl Expr {
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
     Int(i128),
+    Str(String),
     Word(String),
     Sym(String),
+}
+
+/// Lex one quoted string (single or double quotes, backslash escapes).
+fn lex_string(src: &str, start: usize, quote: char) -> Result<(String, usize), String> {
+    let mut out = String::new();
+    let mut chars = src[start..].char_indices();
+    while let Some((off, c)) = chars.next() {
+        if c == quote {
+            return Ok((out, start + off + c.len_utf8()));
+        }
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let Some((_, esc)) = chars.next() else {
+            return Err("trailing backslash in string literal".into());
+        };
+        match esc {
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            '0' => out.push('\0'),
+            '\\' => out.push('\\'),
+            '"' => out.push('"'),
+            '\'' => out.push('\''),
+            'x' => {
+                let mut hex = String::new();
+                for _ in 0..2 {
+                    let Some((_, h)) = chars.next() else {
+                        return Err("invalid hex escape in string literal".into());
+                    };
+                    hex.push(h);
+                }
+                let byte = u8::from_str_radix(&hex, 16)
+                    .map_err(|_| format!("invalid hex escape '\\x{hex}' in string literal"))?;
+                out.push(byte as char);
+            }
+            other => return Err(format!("unsupported escape '\\{other}' in string literal")),
+        }
+    }
+    Err("unterminated string literal".into())
 }
 
 fn lex(src: &str) -> Result<Vec<Tok>, String> {
@@ -168,6 +214,10 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                         .map_err(|_| "integer literal is too large".to_string())?,
                 ));
             }
+        } else if c == b'"' || c == b'\'' {
+            let (value, next) = lex_string(src, i + 1, c as char)?;
+            out.push(Tok::Str(value));
+            i = next;
         } else if c.is_ascii_alphabetic() || c == b'_' {
             let start = i;
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
@@ -284,6 +334,7 @@ impl Parser {
     fn parse_prefix(&mut self) -> Result<Node, String> {
         match self.take() {
             Some(Tok::Int(v)) => Ok(Node::Int(v)),
+            Some(Tok::Str(s)) => Ok(Node::Str(s)),
             Some(Tok::Word(w)) => match w.as_str() {
                 "true" => Ok(Node::Bool(true)),
                 "false" => Ok(Node::Bool(false)),
@@ -334,6 +385,7 @@ impl Parser {
 fn describe(tok: Option<&Tok>) -> String {
     match tok {
         Some(Tok::Int(v)) => format!("'{v}'"),
+        Some(Tok::Str(s)) => format!("\"{s}\""),
         Some(Tok::Word(w)) => format!("'{w}'"),
         Some(Tok::Sym(s)) => format!("'{s}'"),
         None => "end of expression".to_string(),
@@ -410,7 +462,7 @@ impl Env {
         self.scopes
             .last()
             .and_then(|scope| scope.get(name))
-            .copied()
+            .cloned()
             .ok_or_else(|| format!("unknown identifier '{name}'"))
     }
 
@@ -423,6 +475,7 @@ impl Env {
         match node {
             Node::Int(v) => Ok(Value::Int(*v)),
             Node::Bool(v) => Ok(Value::Bool(*v)),
+            Node::Str(s) => Ok(Value::Str(s.clone())),
             Node::Ident(name) => self.get(name),
             Node::Scope(scope) => Err(format!(
                 "bare '{}' is not a value",
@@ -444,9 +497,10 @@ impl Env {
                     }
                     Scope::Io => unreachable!(),
                 };
-                self.scopes[idx].get(field).copied().ok_or_else(|| {
-                    format!("unknown identifier '{}.{field}'", scope.keyword())
-                })
+                self.scopes[idx]
+                    .get(field)
+                    .cloned()
+                    .ok_or_else(|| format!("unknown identifier '{}.{field}'", scope.keyword()))
             }
             Node::Neg(inner) => {
                 let v = as_int(self.eval_node(inner)?, "-")?;
@@ -454,20 +508,20 @@ impl Env {
                     .map(Value::Int)
                     .ok_or_else(|| "integer overflow in unary '-'".to_string())
             }
-            Node::Not(inner) => Ok(Value::Bool(!truthy(self.eval_node(inner)?))),
+            Node::Not(inner) => Ok(Value::Bool(!truthy(&self.eval_node(inner)?))),
             Node::Binary { op, lhs, rhs } => {
                 let left = self.eval_node(lhs)?;
-                if *op == BinOp::And && !truthy(left) {
+                if *op == BinOp::And && !truthy(&left) {
                     return Ok(Value::Bool(false));
                 }
-                if *op == BinOp::Or && truthy(left) {
+                if *op == BinOp::Or && truthy(&left) {
                     return Ok(Value::Bool(true));
                 }
                 let right = self.eval_node(rhs)?;
                 eval_binary(*op, left, right)
             }
             Node::Ternary { cond, yes, no } => {
-                if truthy(self.eval_node(cond)?) {
+                if truthy(&self.eval_node(cond)?) {
                     self.eval_node(yes)
                 } else {
                     self.eval_node(no)
@@ -481,37 +535,37 @@ fn as_int(value: Value, op: &str) -> Result<i128, String> {
     match value {
         Value::Int(v) => Ok(v),
         Value::Bool(_) => Err(format!("operator '{op}' requires integers")),
+        Value::Str(_) => Err(format!("operator '{op}' cannot be applied to a string")),
     }
 }
 
-fn truthy(value: Value) -> bool {
+fn truthy(value: &Value) -> bool {
     match value {
-        Value::Int(v) => v != 0,
-        Value::Bool(v) => v,
+        Value::Int(v) => *v != 0,
+        Value::Bool(v) => *v,
+        Value::Str(s) => !s.is_empty(),
     }
 }
 
 /// Truthiness used by `and`/`or`/`not`, ternaries and `.ksy` `if:` fields.
 pub fn is_truthy(value: Value) -> bool {
-    truthy(value)
-}
-
-fn as_comparable(value: Value) -> i128 {
-    match value {
-        Value::Int(v) => v,
-        Value::Bool(v) => i128::from(v),
-    }
+    truthy(&value)
 }
 
 fn eval_binary(op: BinOp, left: Value, right: Value) -> Result<Value, String> {
     match op {
-        BinOp::And => Ok(Value::Bool(truthy(left) && truthy(right))),
-        BinOp::Or => Ok(Value::Bool(truthy(left) || truthy(right))),
+        BinOp::And => Ok(Value::Bool(truthy(&left) && truthy(&right))),
+        BinOp::Or => Ok(Value::Bool(truthy(&left) || truthy(&right))),
         BinOp::Eq | BinOp::Ne => {
             let equal = match (left, right) {
+                (Value::Str(a), Value::Str(b)) => a == b,
+                // Cross-type equality is simply false rather than an error.
+                (Value::Str(_), _) | (_, Value::Str(_)) => false,
                 (Value::Int(a), Value::Int(b)) => a == b,
                 (Value::Bool(a), Value::Bool(b)) => a == b,
-                (a, b) => as_comparable(a) == as_comparable(b),
+                (Value::Int(a), Value::Bool(b)) | (Value::Bool(b), Value::Int(a)) => {
+                    a == i128::from(b)
+                }
             };
             Ok(Value::Bool(if op == BinOp::Eq { equal } else { !equal }))
         }
@@ -645,5 +699,42 @@ mod tests {
         );
         assert!(parse_expr("_io.nope").is_err());
         assert!(parse_expr("_root").unwrap().eval(&Env::new(0)).is_err());
+    }
+
+    #[test]
+    fn string_equality_and_errors() {
+        let mut env = Env::new(0);
+        env.set("tag", Value::Str("IHDR".into()));
+        assert_eq!(
+            parse_expr("tag == \"IHDR\"").unwrap().eval(&env).unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            parse_expr("tag != \"IEND\"").unwrap().eval(&env).unwrap(),
+            Value::Bool(true)
+        );
+        // Strings never compare equal to numbers.
+        assert_eq!(
+            parse_expr("tag == 1").unwrap().eval(&env).unwrap(),
+            Value::Bool(false)
+        );
+        // Non-equality operators are rejected with a message naming them.
+        let err = parse_expr("tag + 1").unwrap().eval(&env).unwrap_err();
+        assert!(
+            err.contains("operator '+' cannot be applied to a string"),
+            "{err}"
+        );
+        let err = parse_expr("tag < \"IHDR\"")
+            .unwrap()
+            .eval(&env)
+            .unwrap_err();
+        assert!(
+            err.contains("operator '<' cannot be applied to a string"),
+            "{err}"
+        );
+        assert_eq!(
+            parse_expr("tag").unwrap().eval(&env).unwrap(),
+            Value::Str("IHDR".into())
+        );
     }
 }

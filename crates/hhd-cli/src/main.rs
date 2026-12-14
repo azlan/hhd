@@ -11,9 +11,9 @@
 use hhd_core::checksum::{byte_frequencies, compute, compute_all, entropy, ChecksumAlgo};
 use hhd_core::document::HexDocument;
 use hhd_core::inspector::{inspect, Endian};
+use hhd_core::parse_ksy;
 use hhd_core::search::{find_all_from, format_hex_dump, parse_hex_pattern};
 use hhd_core::template::{parse_template, FieldNode, Template, TemplateValue};
-use hhd_core::parse_ksy;
 
 fn algo_by_name(name: &str) -> Option<ChecksumAlgo> {
     let n = name.to_ascii_lowercase().replace('-', "").replace('_', "");
@@ -71,16 +71,28 @@ fn format_value(value: &TemplateValue, type_name: &str) -> String {
             if bytes.len() > 32 {
                 hex.push_str(" ...");
             }
-            if matches!(type_name, "str" | "strz") {
-                if let Ok(text) = std::str::from_utf8(bytes) {
-                    if text.chars().all(|c| !c.is_control()) {
-                        return format!("\"{text}\" [{hex}]");
-                    }
-                }
-            }
             hex
         }
+        TemplateValue::Str(text) => format!("\"{}\"", escape_text(text)),
     }
+}
+
+/// Quote text for the CLI, escaping non-printables as \n/\r/\t/\0/\xNN.
+fn escape_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c if c.is_control() => out.push_str(&format!("\\x{:02X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn print_node(node: &FieldNode, depth: usize) {
@@ -98,6 +110,9 @@ fn print_node(node: &FieldNode, depth: usize) {
             line.push_str(&format_value(value, &node.type_name));
         }
     }
+    if let Some(label) = &node.enum_label {
+        line.push_str(&format!(" [{label}]"));
+    }
     if let Some(error) = &node.error {
         line.push_str(" <error> ");
         line.push_str(error);
@@ -114,7 +129,9 @@ fn main() {
     let usage: fn() -> ! = || {
         eprintln!("usage: hhd-cli <info|checksum|find|stats|dump|template> <file> [args...]");
         eprintln!("       hhd-cli template <file> <template.ksy|template-file>");
-        eprintln!("       A .ksy suffix selects the Kaitai Struct front-end; otherwise the DSL is used.");
+        eprintln!(
+            "       A .ksy suffix selects the Kaitai Struct front-end; otherwise the DSL is used."
+        );
         std::process::exit(2);
     };
     let path = match args.get(2) {
@@ -164,10 +181,22 @@ fn main() {
             let f = byte_frequencies(&doc, 0, doc.len()).unwrap();
             for (b, c) in f.iter().enumerate() {
                 if *c > 0 {
-                    println!("{:02X} '{}' {}", b, hhd_core::encoding::display_char(b as u8, hhd_core::encoding::TextCharset::WindowsAnsi), c);
+                    println!(
+                        "{:02X} '{}' {}",
+                        b,
+                        hhd_core::encoding::display_char(
+                            b as u8,
+                            hhd_core::encoding::TextCharset::WindowsAnsi
+                        ),
+                        c
+                    );
                 }
             }
-            println!("entropy: {:.4} bits/byte ({} bytes)", entropy(&f), doc.len());
+            println!(
+                "entropy: {:.4} bits/byte ({} bytes)",
+                entropy(&f),
+                doc.len()
+            );
         }
         "dump" => {
             let bpr: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(16);
@@ -217,5 +246,23 @@ fn main() {
             }
         }
         _ => usage(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn str_and_bytes_render_differently() {
+        assert_eq!(
+            format_value(&TemplateValue::Str("A\nB\u{1}".to_string()), "str"),
+            "\"A\\nB\\x01\""
+        );
+        assert_eq!(
+            format_value(&TemplateValue::Bytes(vec![0x42, 0x4D]), "bytes"),
+            "42 4D"
+        );
+        assert_eq!(format_value(&TemplateValue::UInt(1), "u1"), "0x01 (1)");
     }
 }

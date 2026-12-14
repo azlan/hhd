@@ -15,6 +15,8 @@ pub enum TemplateValue {
     Int(i64),
     Float(f64),
     Bytes(Vec<u8>),
+    /// Decoded text of a `str` field (see `StrEnc` for the conversion).
+    Str(String),
 }
 
 /// One decoded field. Arrays have a node for the whole array plus one child
@@ -28,6 +30,8 @@ pub struct FieldNode {
     pub value: Option<TemplateValue>,
     pub children: Vec<FieldNode>,
     pub error: Option<String>,
+    /// Label of the matching `enums:` entry for integer fields, if any.
+    pub enum_label: Option<String>,
 }
 
 /// Result of applying a template to a byte slice.
@@ -82,13 +86,16 @@ pub(crate) enum Count {
     Expr(Expr),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StrEnc {
     Utf8,
     Ascii,
     Latin1,
     Utf16Le,
     Utf16Be,
+    /// An encoding we do not convert; bytes are decoded as lossy UTF-8 and
+    /// the original name is kept for the node's type name.
+    Other(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +111,25 @@ pub(crate) enum Kind {
         encoding: StrEnc,
     },
     User(String),
+    /// Kaitai `type: {switch-on: ..., cases: ...}`: pick a user type at
+    /// evaluation time from the value of `on`.
+    Switch {
+        on: Expr,
+        arms: Vec<SwitchArm>,
+    },
+}
+
+/// One `cases:` arm of a switch type. `key: None` is the `_:` default arm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SwitchArm {
+    pub(crate) key: Option<CaseKey>,
+    pub(crate) type_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CaseKey {
+    Int(i128),
+    Str(String),
 }
 
 #[derive(Debug, Clone)]
@@ -118,6 +144,10 @@ pub(crate) struct FieldSpec {
     pub(crate) repeat_eos: bool,
     /// `.ksy` `if:`: skip the field entirely when false.
     pub(crate) condition: Option<Expr>,
+    /// `.ksy` `contents:`: expected raw bytes for this field.
+    pub(crate) contents: Option<Vec<u8>>,
+    /// `.ksy` `enum:`, resolved to a value-to-label map at compile time.
+    pub(crate) enum_labels: Option<HashMap<i128, String>>,
     pub(crate) line: usize,
 }
 
@@ -378,6 +408,8 @@ fn parse_field(
         count: if is_bytes { None } else { count },
         repeat_eos: false,
         condition: None,
+        contents: None,
+        enum_labels: None,
         line,
     })
 }
@@ -592,8 +624,9 @@ fn decode(kind: &Kind, type_name: &str, bytes: &[u8]) -> TemplateValue {
         Kind::Prim(Prim::Float(_), endian) => {
             TemplateValue::Float(f64::from_bits(read_uint(bytes, *endian)))
         }
-        Kind::Bytes { .. } | Kind::Str { .. } => TemplateValue::Bytes(bytes.to_vec()),
-        Kind::User(_) => {
+        Kind::Bytes { .. } => TemplateValue::Bytes(bytes.to_vec()),
+        Kind::Str { encoding, .. } => TemplateValue::Str(decode_str(bytes, encoding)),
+        Kind::User(_) | Kind::Switch { .. } => {
             // User types never carry a scalar value; only their children do.
             let _ = type_name;
             TemplateValue::Bytes(Vec::new())
@@ -630,8 +663,60 @@ fn resolve_count(count: &Count, env: &Env) -> Result<u64, String> {
                 "array count is too large".to_string()
             }
         }),
-        ExprValue::Bool(_) => Err("array count must be an integer".to_string()),
+        ExprValue::Bool(_) | ExprValue::Str(_) => Err("array count must be an integer".to_string()),
     }
+}
+
+/// Convert raw bytes with the field's encoding. Unsupported encodings fall
+/// back to lossy UTF-8; `eval_field` records the original name on the node.
+fn decode_str(bytes: &[u8], encoding: &StrEnc) -> String {
+    match encoding {
+        StrEnc::Utf8 | StrEnc::Other(_) => String::from_utf8_lossy(bytes).into_owned(),
+        StrEnc::Ascii => bytes
+            .iter()
+            .map(|b| if b.is_ascii() { *b as char } else { '\u{FFFD}' })
+            .collect(),
+        StrEnc::Latin1 => bytes.iter().map(|b| *b as char).collect(),
+        StrEnc::Utf16Le | StrEnc::Utf16Be => {
+            let mut units = Vec::with_capacity(bytes.len() / 2);
+            let mut chunks = bytes.chunks_exact(2);
+            for pair in &mut chunks {
+                units.push(match encoding {
+                    StrEnc::Utf16Be => u16::from_be_bytes([pair[0], pair[1]]),
+                    _ => u16::from_le_bytes([pair[0], pair[1]]),
+                });
+            }
+            let mut text = String::from_utf16_lossy(&units);
+            if !chunks.remainder().is_empty() {
+                text.push('\u{FFFD}');
+            }
+            text
+        }
+    }
+}
+
+/// Whether a decoded field's raw bytes start with the expected `contents:`
+/// prefix. Returns the mismatch message for the node.
+fn contents_mismatch(expected: &[u8], actual: &[u8]) -> Option<String> {
+    if actual.len() >= expected.len() && actual[..expected.len()] == *expected {
+        return None;
+    }
+    let hex = |bytes: &[u8]| {
+        if bytes.is_empty() {
+            "(empty)".to_string()
+        } else {
+            bytes
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+    };
+    Some(format!(
+        "contents mismatch: expected {}, got {}",
+        hex(expected),
+        hex(actual)
+    ))
 }
 
 fn node(
@@ -649,6 +734,7 @@ fn node(
         value,
         children,
         error: None,
+        enum_label: None,
     }
 }
 
@@ -667,8 +753,11 @@ fn eval_scope(
     for spec in fields {
         if let Some(cond) = &spec.condition {
             match env.eval(cond) {
-                Ok(value) if is_truthy(value) => {}
-                Ok(_) => continue,
+                Ok(value) => {
+                    if !is_truthy(value) {
+                        continue;
+                    }
+                }
                 Err(message) => {
                     out.push(node(spec, cursor, 0, None, Vec::new()));
                     return (out, cursor - start, Some((spec.name.clone(), message)));
@@ -676,12 +765,19 @@ fn eval_scope(
             }
         }
         match eval_field(spec, cursor, data, env, types, stack) {
-            Ok((decoded, next)) => {
+            Ok((mut decoded, next)) => {
                 if spec.count.is_none() {
-                    if let Some(TemplateValue::UInt(v)) = &decoded.value {
-                        env.set(&spec.name, ExprValue::Int(*v as i128));
+                    match &decoded.value {
+                        Some(TemplateValue::UInt(v)) => {
+                            env.set(&spec.name, ExprValue::Int(*v as i128))
+                        }
+                        Some(TemplateValue::Str(s)) => {
+                            env.set(&spec.name, ExprValue::Str(s.clone()))
+                        }
+                        _ => {}
                     }
                 }
+                apply_enum_labels(spec, &mut decoded);
                 out.push(decoded);
                 cursor = next;
             }
@@ -689,6 +785,7 @@ fn eval_scope(
                 if partial.error.is_none() {
                     partial.error = Some(message.clone());
                 }
+                apply_enum_labels(spec, &mut partial);
                 let name = partial.name.clone();
                 out.push(partial);
                 return (out, cursor - start, Some((name, message)));
@@ -696,6 +793,25 @@ fn eval_scope(
         }
     }
     (out, cursor - start, None)
+}
+
+/// Attach `enum:` labels to a field node and, for primitive arrays, to each
+/// element node.
+fn apply_enum_labels(spec: &FieldSpec, node: &mut FieldNode) {
+    let Some(labels) = &spec.enum_labels else {
+        return;
+    };
+    let key = match &node.value {
+        Some(TemplateValue::UInt(v)) => Some(*v as i128),
+        Some(TemplateValue::Int(v)) => Some(*v as i128),
+        _ => None,
+    };
+    if let Some(key) = key {
+        node.enum_label = labels.get(&key).cloned();
+    }
+    for child in &mut node.children {
+        apply_enum_labels(spec, child);
+    }
 }
 
 /// Bytes consumed and bytes exposed as the value for a `bytes`/`str` field.
@@ -761,11 +877,13 @@ fn eval_field(
                         );
                     }
                     let at = offset as usize;
-                    let value = decode(&spec.kind, &spec.type_name, &data[at..at + size as usize]);
-                    Ok((
-                        node(spec, offset, size, Some(value), Vec::new()),
-                        offset + size,
-                    ))
+                    let raw = &data[at..at + size as usize];
+                    let value = decode(&spec.kind, &spec.type_name, raw);
+                    let mut decoded = node(spec, offset, size, Some(value), Vec::new());
+                    if let Some(expected) = &spec.contents {
+                        decoded.error = contents_mismatch(expected, raw);
+                    }
+                    Ok((decoded, offset + size))
                 }
                 Some(count) => {
                     let need = match count.checked_mul(size) {
@@ -802,23 +920,12 @@ fn eval_field(
                 }
             }
         }
-        Kind::Bytes { count, terminator }
-        | Kind::Str {
-            size: count,
-            terminator,
-            ..
-        } => {
-            let (n, value_len) = match byte_span(
-                count,
-                *terminator,
-                spec.repeat_eos,
-                offset,
-                data,
-                env,
-            ) {
-                Ok(span) => span,
-                Err(e) => return fail(node(spec, offset, 0, None, Vec::new()), e),
-            };
+        Kind::Bytes { count, terminator } => {
+            let (n, value_len) =
+                match byte_span(count, *terminator, spec.repeat_eos, offset, data, env) {
+                    Ok(span) => span,
+                    Err(e) => return fail(node(spec, offset, 0, None, Vec::new()), e),
+                };
             if offset.saturating_add(n) > total {
                 return fail(
                     node(spec, offset, 0, None, Vec::new()),
@@ -827,112 +934,213 @@ fn eval_field(
             }
             let at = offset as usize;
             let bytes = data[at..at + value_len].to_vec();
-            Ok((
-                node(
-                    spec,
-                    offset,
-                    n,
-                    Some(TemplateValue::Bytes(bytes)),
-                    Vec::new(),
-                ),
-                offset + n,
-            ))
+            let mut decoded = node(
+                spec,
+                offset,
+                n,
+                Some(TemplateValue::Bytes(bytes.clone())),
+                Vec::new(),
+            );
+            if let Some(expected) = &spec.contents {
+                decoded.error = contents_mismatch(expected, &bytes);
+            }
+            Ok((decoded, offset + n))
         }
-        Kind::User(name) => {
-            if stack.iter().any(|n| n == name) || stack.len() >= 32 {
+        Kind::Str {
+            size: count,
+            terminator,
+            encoding,
+        } => {
+            let (n, value_len) =
+                match byte_span(count, *terminator, spec.repeat_eos, offset, data, env) {
+                    Ok(span) => span,
+                    Err(e) => return fail(node(spec, offset, 0, None, Vec::new()), e),
+                };
+            if offset.saturating_add(n) > total {
                 return fail(
                     node(spec, offset, 0, None, Vec::new()),
-                    format!("recursive type '{name}' is not supported"),
+                    oob_msg(n, offset, total),
                 );
             }
-            let body = match types.get(name) {
-                Some(b) => b,
-                None => {
-                    return fail(
-                        node(spec, offset, 0, None, Vec::new()),
-                        format!("unknown type '{name}'"),
-                    )
-                }
-            };
-            let element_type = base_type_name(&spec.type_name).to_string();
-            let mut container = node(spec, offset, 0, None, Vec::new());
-            let count = if spec.repeat_eos {
-                None
-            } else {
-                match &spec.count {
-                    Some(c) => match resolve_count(c, env) {
-                        Ok(n) => Some(n),
-                        Err(e) => return fail(container, e),
-                    },
-                    None => None,
-                }
-            };
-            stack.push(name.clone());
-            if spec.repeat_eos {
-                let mut cursor = offset;
-                let mut i = 0usize;
-                while cursor < total {
-                    env.push();
-                    let (children, used, failure) =
-                        eval_scope(body, data, cursor, env, types, stack);
-                    env.pop();
-                    if used == 0 && failure.is_none() {
-                        break;
-                    }
-                    let mut child = node(spec, cursor, used, None, children);
-                    child.name = format!("{}[{i}]", spec.name);
-                    child.type_name = element_type.clone();
-                    if let Some((field, msg)) = failure {
-                        child.error = Some(format!("{field}: {msg}"));
-                        container.children.push(child);
-                        break;
-                    }
-                    container.children.push(child);
-                    cursor += used;
-                    i += 1;
-                }
-                container.len = cursor - offset;
-            } else if let Some(n) = count {
-                for i in 0..n {
-                    // A struct cannot reference parent fields by plain name,
-                    // so each element starts with a fresh local scope.
-                    let elem_offset = offset + container.len;
-                    env.push();
-                    let (children, used, failure) =
-                        eval_scope(body, data, elem_offset, env, types, stack);
-                    env.pop();
-                    container.len += used;
-                    let mut child = node(spec, elem_offset, used, None, children);
-                    child.name = format!("{}[{i}]", spec.name);
-                    child.type_name = element_type.clone();
-                    if let Some((field, msg)) = failure {
-                        let msg = format!("{field}: {msg}");
-                        child.error = Some(msg.clone());
-                        container.children.push(child);
-                        stack.pop();
-                        return fail(container, msg);
-                    }
-                    container.children.push(child);
-                }
-            } else {
-                env.push();
-                let (children, used, failure) =
-                    eval_scope(body, data, offset, env, types, stack);
-                env.pop();
-                container.children = children;
-                container.len = used;
-                if let Some((field, msg)) = failure {
-                    let msg = format!("{field}: {msg}");
-                    container.error = Some(msg.clone());
-                    stack.pop();
-                    return fail(container, msg);
-                }
+            let at = offset as usize;
+            let raw = &data[at..at + value_len];
+            let mut decoded = node(
+                spec,
+                offset,
+                n,
+                Some(TemplateValue::Str(decode_str(raw, encoding))),
+                Vec::new(),
+            );
+            if let StrEnc::Other(name) = encoding {
+                decoded.type_name = format!("{} ({name})", spec.type_name);
             }
-            stack.pop();
-            let next = offset + container.len;
-            Ok((container, next))
+            if let Some(expected) = &spec.contents {
+                decoded.error = contents_mismatch(expected, raw);
+            }
+            Ok((decoded, offset + n))
+        }
+        Kind::Switch { on, arms } => {
+            let value = match env.eval(on) {
+                Ok(v) => v,
+                Err(message) => return fail(node(spec, offset, 0, None, Vec::new()), message),
+            };
+            let Some(chosen) = choose_switch_case(&value, arms) else {
+                return fail(
+                    node(spec, offset, 0, None, Vec::new()),
+                    format!("no case matched for {value}"),
+                );
+            };
+            let mut result =
+                eval_user_type(spec, &chosen, &chosen, offset, data, env, types, stack);
+            let display = if spec.count.is_some() || spec.repeat_eos {
+                spec.type_name.clone()
+            } else {
+                chosen
+            };
+            match &mut result {
+                Ok((node, _)) | Err((node, _)) => node.type_name = display,
+            }
+            result
+        }
+        Kind::User(name) => {
+            let element_type = base_type_name(&spec.type_name).to_string();
+            eval_user_type(spec, name, &element_type, offset, data, env, types, stack)
         }
     }
+}
+
+/// Match a switch value against `cases`, falling back to the `_:` arm.
+fn choose_switch_case(value: &ExprValue, arms: &[SwitchArm]) -> Option<String> {
+    let mut default = None;
+    for arm in arms {
+        match &arm.key {
+            None => default = Some(arm.type_name.clone()),
+            Some(CaseKey::Int(k)) => {
+                let matched = match value {
+                    ExprValue::Int(v) => v == k,
+                    ExprValue::Bool(b) => i128::from(*b) == *k,
+                    ExprValue::Str(_) => false,
+                };
+                if matched {
+                    return Some(arm.type_name.clone());
+                }
+            }
+            Some(CaseKey::Str(k)) => {
+                if let ExprValue::Str(v) = value {
+                    if v == k {
+                        return Some(arm.type_name.clone());
+                    }
+                }
+            }
+        }
+    }
+    default
+}
+
+/// Evaluate a user type (or a switch arm) at `offset`, handling `repeat:`
+/// and the local scope of each element. Shared by `Kind::User` and
+/// `Kind::Switch` so cursor/recursion logic lives in one place.
+fn eval_user_type(
+    spec: &FieldSpec,
+    name: &str,
+    element_type: &str,
+    offset: u64,
+    data: &[u8],
+    env: &mut Env,
+    types: &HashMap<String, Vec<FieldSpec>>,
+    stack: &mut Vec<String>,
+) -> Result<(FieldNode, u64), (FieldNode, String)> {
+    let total = data.len() as u64;
+    let fail = |partial: FieldNode, msg: String| Err((partial, msg));
+    if stack.iter().any(|n| n == name) || stack.len() >= 32 {
+        return fail(
+            node(spec, offset, 0, None, Vec::new()),
+            format!("recursive type '{name}' is not supported"),
+        );
+    }
+    let body = match types.get(name) {
+        Some(b) => b,
+        None => {
+            return fail(
+                node(spec, offset, 0, None, Vec::new()),
+                format!("unknown type '{name}'"),
+            )
+        }
+    };
+    let element_type = element_type.to_string();
+    let mut container = node(spec, offset, 0, None, Vec::new());
+    let count = if spec.repeat_eos {
+        None
+    } else {
+        match &spec.count {
+            Some(c) => match resolve_count(c, env) {
+                Ok(n) => Some(n),
+                Err(e) => return fail(container, e),
+            },
+            None => None,
+        }
+    };
+    stack.push(name.to_string());
+    if spec.repeat_eos {
+        let mut cursor = offset;
+        let mut i = 0usize;
+        while cursor < total {
+            env.push();
+            let (children, used, failure) = eval_scope(body, data, cursor, env, types, stack);
+            env.pop();
+            if used == 0 && failure.is_none() {
+                break;
+            }
+            let mut child = node(spec, cursor, used, None, children);
+            child.name = format!("{}[{i}]", spec.name);
+            child.type_name = element_type.clone();
+            if let Some((field, msg)) = failure {
+                child.error = Some(format!("{field}: {msg}"));
+                container.children.push(child);
+                break;
+            }
+            container.children.push(child);
+            cursor += used;
+            i += 1;
+        }
+        container.len = cursor - offset;
+    } else if let Some(n) = count {
+        for i in 0..n {
+            // A struct cannot reference parent fields by plain name,
+            // so each element starts with a fresh local scope.
+            let elem_offset = offset + container.len;
+            env.push();
+            let (children, used, failure) = eval_scope(body, data, elem_offset, env, types, stack);
+            env.pop();
+            container.len += used;
+            let mut child = node(spec, elem_offset, used, None, children);
+            child.name = format!("{}[{i}]", spec.name);
+            child.type_name = element_type.clone();
+            if let Some((field, msg)) = failure {
+                let msg = format!("{field}: {msg}");
+                child.error = Some(msg.clone());
+                container.children.push(child);
+                stack.pop();
+                return fail(container, msg);
+            }
+            container.children.push(child);
+        }
+    } else {
+        env.push();
+        let (children, used, failure) = eval_scope(body, data, offset, env, types, stack);
+        env.pop();
+        container.children = children;
+        container.len = used;
+        if let Some((field, msg)) = failure {
+            let msg = format!("{field}: {msg}");
+            container.error = Some(msg.clone());
+            stack.pop();
+            return fail(container, msg);
+        }
+    }
+    stack.pop();
+    let next = offset + container.len;
+    Ok((container, next))
 }
 #[cfg(test)]
 mod tests {
