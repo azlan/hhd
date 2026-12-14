@@ -160,6 +160,7 @@ pub const IDC_RES_TPL_CLOSE: i32 = 4016;
 pub const IDC_RES_CLOSE: i32 = 4017;
 pub const IDC_RES_TEMPLATE_TREE: i32 = 4018;
 pub const IDC_RES_TPL_PATH: i32 = 4019;
+pub const IDC_RES_TPL_RELOAD: i32 = 4024;
 pub const IDC_INSP_FIRST: i32 = 4020;
 pub const IDC_INSP_PREV: i32 = 4021;
 pub const IDC_INSP_NEXT: i32 = 4022;
@@ -290,6 +291,7 @@ pub struct App {
     pub res_tree: HWND,
     pub res_tpl_open: HWND,
     pub res_tpl_close: HWND,
+    pub res_tpl_reload: HWND,
     pub res_tpl_path: HWND,
     pub res_icons: HIMAGELIST,
     pub insp_nav: [HWND; 4],
@@ -489,6 +491,7 @@ impl App {
             res_tree: 0 as HWND,
             res_tpl_open: 0 as HWND,
             res_tpl_close: 0 as HWND,
+            res_tpl_reload: 0 as HWND,
             res_tpl_path: 0 as HWND,
             res_icons: 0 as HIMAGELIST,
             insp_nav: [0 as HWND; 4],
@@ -1811,15 +1814,24 @@ impl App {
                 vis(self.res_tpl_path, is_template);
                 vis(self.res_tpl_open, is_template);
                 vis(self.res_tpl_close, is_template);
+                vis(self.res_tpl_reload, is_template);
                 vis(self.res_tree, is_template);
                 if is_template {
                     let close_x = w - s(84);
                     let open_x = close_x - s(80);
+                    let reload_x = open_x - s(80);
                     if !self.res_tpl_path.is_null() {
-                        MoveWindow(self.res_tpl_path, s(8), row_y + s(4), (open_x - s(16)).max(s(80)), s(18), 1);
+                        MoveWindow(self.res_tpl_path, s(8), row_y + s(4), (reload_x - s(16)).max(s(80)), s(18), 1);
                     }
                     if !self.res_tpl_open.is_null() {
                         MoveWindow(self.res_tpl_open, open_x, row_y, s(76), s(24), 1);
+                    }
+                    if !self.res_tpl_reload.is_null() {
+                        MoveWindow(self.res_tpl_reload, reload_x, row_y, s(76), s(24), 1);
+                        let has_tpl = self.active_tab().and_then(|t| t.template.as_ref()).is_some();
+                        unsafe {
+                            EnableWindow(self.res_tpl_reload, has_tpl as i32);
+                        }
                     }
                     if !self.res_tpl_close.is_null() {
                         MoveWindow(self.res_tpl_close, close_x, row_y, s(76), s(24), 1);
@@ -1838,7 +1850,7 @@ impl App {
                     }
                 }
             } else {
-                for hnd in [self.res_tab_hwnd, self.res_doc, self.res_refresh, self.res_list, self.res_expected, self.res_expected_label, self.res_tree, self.res_tpl_open, self.res_tpl_close, self.res_tpl_path] {
+                for hnd in [self.res_tab_hwnd, self.res_doc, self.res_refresh, self.res_list, self.res_expected, self.res_expected_label, self.res_tree, self.res_tpl_open, self.res_tpl_close, self.res_tpl_reload, self.res_tpl_path] {
                     if !hnd.is_null() {
                         ShowWindow(hnd, SW_HIDE);
                     }
@@ -2090,6 +2102,10 @@ fn build_children(app: &mut App, parent: HWND) {
         app.res_tpl_path = create_child(parent, "STATIC", "", 0, s(8), s(430), s(400), s(18), IDC_RES_TPL_PATH, 0, uif);
         app.res_tpl_open = create_child(parent, "BUTTON", "Open...", 0 | WS_TABSTOP, s(500), s(430), s(76), s(24), IDC_RES_TPL_OPEN, 0, uif);
         app.res_tpl_close = create_child(parent, "BUTTON", "Close", 0 | WS_TABSTOP, s(580), s(430), s(76), s(24), IDC_RES_TPL_CLOSE, 0, uif);
+        app.res_tpl_reload = create_child(parent, "BUTTON", "Reload", 0 | WS_TABSTOP, s(420), s(430), s(76), s(24), IDC_RES_TPL_RELOAD, 0, uif);
+        unsafe {
+            EnableWindow(app.res_tpl_reload, 0);
+        }
         app.res_tree = create_child(
             parent,
             "SysTreeView32",
@@ -2103,6 +2119,7 @@ fn build_children(app: &mut App, parent: HWND) {
             WS_EX_CLIENTEDGE,
             uif,
         );
+        subclass_res_tree(app.res_tree);
         // status bar
         app.status_hwnd = CreateWindowExW(
             0,
@@ -2984,6 +3001,35 @@ fn subclass_res_list(hwnd: HWND) {
     }
 }
 
+/// Enter on the template tree's caret row must select the row's
+/// byte range like a click. A caret change fires TVN_SELCHANGED,
+/// but Enter changes no selection, so intercept it here (the
+/// TVN_KEYDOWN notify handler in handle_notify covers the case
+/// where the notify is delivered instead).
+#[cfg(windows)]
+unsafe extern "system" fn res_tree_subclass_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize, _id: usize, _data: usize) -> LRESULT {
+    unsafe {
+        if msg == WM_KEYDOWN && wp == VK_RETURN as usize {
+            let app_ptr = crate::editor::app_of(hwnd);
+            if !app_ptr.is_null() {
+                let app = &mut *app_ptr;
+                if app.results_tab == 3 {
+                    app.template_row_selected();
+                    return 0;
+                }
+            }
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
+
+#[cfg(windows)]
+fn subclass_res_tree(hwnd: HWND) {
+    unsafe {
+        SetWindowSubclass(hwnd, res_tree_subclass_proc as *const () as isize, 1, 0);
+    }
+}
+
 /// Middle-click on a document tab closes that tab (with the
 /// usual modified-tab confirmation via request_close_tab).
 #[cfg(windows)]
@@ -3480,6 +3526,7 @@ impl App {
             }
             IDC_RES_TPL_OPEN => self.load_template_dialog(main),
             IDC_RES_TPL_CLOSE => self.close_template(main),
+            IDC_RES_TPL_RELOAD => self.reload_template(main),
             _ => {}
         }
     }
@@ -3505,6 +3552,26 @@ impl App {
                         self.refresh_results_list();
                     }
                 }
+                return;
+            }
+            if hdr.idFrom == IDC_RES_TEMPLATE_TREE as usize && hdr.code == TVN_KEYDOWN {
+                // Enter on the caret row: TreeView selection does not
+                // change, so no TVN_SELCHANGED follows -- select the
+                // row's range explicitly (same as a click).
+                #[repr(C)]
+                struct TvKeyDown {
+                    hdr: NMHDR,
+                    w_vkey: u16,
+                    flags: u32,
+                }
+                let kd = &*(hdr as *const NMHDR as *const TvKeyDown);
+                if kd.w_vkey == VK_RETURN as u16 {
+                    self.template_row_selected();
+                }
+                return;
+            }
+            if hdr.idFrom == IDC_RES_TEMPLATE_TREE as usize && hdr.code == NM_RCLICK {
+                self.template_tree_context_menu(main);
                 return;
             }
             if hdr.idFrom == IDC_RES_TEMPLATE_TREE as usize && hdr.code == TVN_SELCHANGEDW {

@@ -8,7 +8,9 @@ use hhd_core::template::{parse_template, FieldNode, Template, TemplateTree, Temp
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::UI::Controls::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::dialogs::{self, wide};
 use crate::{actions, App};
@@ -27,6 +29,20 @@ const IDYES: i32 = 6;
 
 pub fn needs_large_read_confirm(len: u64) -> bool {
     len > LARGE_READ_CONFIRM_THRESHOLD
+}
+
+/// Confirm a >256 MiB full-document read (template load and Reload
+/// share it). Returns false when the user declines. One paragraph:
+/// msg_box_yesno's label only fits ~3 lines.
+pub fn confirm_large_read(main: HWND, len: u64) -> bool {
+    if !needs_large_read_confirm(len) {
+        return true;
+    }
+    let mib = len.div_ceil(1024 * 1024);
+    let text = format!(
+        "This document is {len} bytes ({mib} MiB). Applying a template reads the whole file into memory, which may use a lot of RAM. Continue?"
+    );
+    dialogs::msg_box_yesno(main, &text, "HHD Hex Editor") == IDYES
 }
 
 /// Per-tab template state. The tree is a snapshot of the document at
@@ -72,6 +88,26 @@ pub struct TemplateRow {
     pub len: u64,
     pub depth: usize,
     pub has_children: bool,
+    /// Formatted primitive value for leaf rows (same text as in
+    /// label/detail); None for containers and value-less rows.
+    pub value: Option<String>,
+}
+
+impl TemplateRow {
+    /// "Copy line": the full detail line (unshortened).
+    pub fn copy_line(&self) -> String {
+        self.detail.clone()
+    }
+
+    /// "Copy value": the formatted value, if the row has one.
+    pub fn copy_value(&self) -> Option<String> {
+        self.value.clone()
+    }
+
+    /// "Copy offset": as shown in the row (0x00000008).
+    pub fn copy_offset(&self) -> String {
+        format!("0x{:08X}", self.offset)
+    }
 }
 
 /// Read, parse (by extension) and apply a template to `data`.
@@ -121,6 +157,13 @@ fn push_row(node: &FieldNode, depth: usize, out: &mut Vec<TemplateRow>) {
         len: node.len,
         depth,
         has_children: !node.children.is_empty(),
+        value: if node.children.is_empty() {
+            node.value
+                .as_ref()
+                .map(|v| format_value(v, &node.type_name))
+        } else {
+            None
+        },
     });
     for child in &node.children {
         push_row(child, depth + 1, out);
@@ -271,15 +314,8 @@ impl App {
             return;
         }
         let len = tab.doc.len();
-        if needs_large_read_confirm(len) {
-            let mib = len.div_ceil(1024 * 1024);
-            // One paragraph: msg_box_yesno's label only fits ~3 lines.
-            let text = format!(
-                "This document is {len} bytes ({mib} MiB). Applying a template reads the whole file into memory, which may use a lot of RAM. Continue?"
-            );
-            if dialogs::msg_box_yesno(main, &text, "HHD Hex Editor") != IDYES {
-                return;
-            }
+        if !confirm_large_read(main, len) {
+            return;
         }
         // Limitation: hhd_core templates decode an in-memory &[u8], so
         // applying one materialises the full document here even though
@@ -341,6 +377,61 @@ impl App {
             self.refresh_results_list();
         }
         let _ = main;
+    }
+
+    /// Template pane Reload button: re-read the active document and
+    /// re-apply the currently loaded template (the template file
+    /// itself is not re-read), clearing the stale flag. The 256 MiB
+    /// full-read confirmation applies here too.
+    pub fn reload_template(&mut self, main: HWND) {
+        let (len, has_template) = match self.active_tab() {
+            Some(tab) => (tab.doc.len(), tab.template.is_some()),
+            None => return,
+        };
+        if !has_template {
+            return;
+        }
+        if !confirm_large_read(main, len) {
+            return;
+        }
+        // Limitation as in load_template_path: templates decode an
+        // in-memory slice, so the full document is materialised.
+        let data = match self.active_tab() {
+            Some(tab) => match tab.doc.read_range(0, len) {
+                Ok(d) => d,
+                Err(e) => {
+                    actions::error_box(main, &format!("Cannot read the document:\n{e}"));
+                    return;
+                }
+            },
+            None => return,
+        };
+        let summary = match self.active_tab_mut() {
+            Some(tab) => {
+                let Some(state) = tab.template.as_mut() else {
+                    return;
+                };
+                state.apply(&data);
+                format!(
+                    "Template {} reloaded: {} field(s), {} of {} bytes decoded{}",
+                    state.file_name(),
+                    state.rows.len(),
+                    state.tree.consumed,
+                    len,
+                    if state.tree.errors.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", {} error(s)", state.tree.errors.len())
+                    }
+                )
+            }
+            None => return,
+        };
+        self.refresh_template_tree();
+        self.refresh_template_path_label();
+        self.status_message = summary;
+        self.update_status();
+        self.invalidate_all();
     }
 
     /// Rebuild the TreeView from the active tab's template rows (called
@@ -413,6 +504,15 @@ impl App {
 
     /// Path/status line above the tree (also flags a stale snapshot).
     pub fn refresh_template_path_label(&self) {
+        if !self.res_tpl_reload.is_null() {
+            let has_template = self
+                .active_tab()
+                .and_then(|t| t.template.as_ref())
+                .is_some();
+            unsafe {
+                EnableWindow(self.res_tpl_reload, has_template as i32);
+            }
+        }
         if self.res_tpl_path.is_null() {
             return;
         }
@@ -486,6 +586,100 @@ impl App {
         self.update_status();
         self.invalidate_hex();
     }
+
+    fn template_row_at_item(&self, item: HTREEITEM) -> Option<TemplateRow> {
+        if item == 0 || self.res_tree.is_null() {
+            return None;
+        }
+        let index = unsafe {
+            let mut tv = TVITEMW {
+                mask: TVIF_PARAM,
+                hItem: item,
+                state: 0,
+                stateMask: 0,
+                pszText: std::ptr::null_mut(),
+                cchTextMax: 0,
+                iImage: 0,
+                iSelectedImage: 0,
+                cChildren: 0,
+                lParam: 0,
+            };
+            if SendMessageW(self.res_tree, TVM_GETITEMW, 0, &mut tv as *mut _ as isize) == 0 {
+                return None;
+            }
+            tv.lParam as usize
+        };
+        self.active_tab()?
+            .template
+            .as_ref()?
+            .rows
+            .get(index)
+            .cloned()
+    }
+
+    /// Tree right-click menu: Copy line / Copy value / Copy offset for
+    /// the clicked row (no menu on empty space; Copy value is greyed
+    /// for rows without a primitive value). The clicked row is
+    /// selected first, so the copy target matches the selection.
+    pub fn template_tree_context_menu(&mut self, main: HWND) {
+        if self.res_tree.is_null() {
+            return;
+        }
+        const MI_COPY_LINE: i32 = 90911;
+        const MI_COPY_VALUE: i32 = 90912;
+        const MI_COPY_OFFSET: i32 = 90913;
+        unsafe {
+            let mut screen_pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut screen_pt);
+            let mut client_pt = screen_pt;
+            ScreenToClient(self.res_tree, &mut client_pt);
+            let mut hit = TVHITTESTINFO {
+                pt: client_pt,
+                flags: 0,
+                hItem: 0,
+            };
+            let item = SendMessageW(self.res_tree, TVM_HITTEST, 0, &mut hit as *mut _ as isize)
+                as HTREEITEM;
+            if item == 0 {
+                return;
+            }
+            SendMessageW(self.res_tree, TVM_SELECTITEM, TVGN_CARET as usize, item as isize);
+            let Some(row) = self.template_row_at_item(item) else {
+                return;
+            };
+            let menu = CreatePopupMenu();
+            if menu.is_null() {
+                return;
+            }
+            AppendMenuW(menu, MF_STRING, MI_COPY_LINE as usize, wide("Copy line").as_ptr());
+            let value_flags = if row.value.is_some() {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
+            AppendMenuW(menu, value_flags, MI_COPY_VALUE as usize, wide("Copy value").as_ptr());
+            AppendMenuW(menu, MF_STRING, MI_COPY_OFFSET as usize, wide("Copy offset").as_ptr());
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                screen_pt.x,
+                screen_pt.y,
+                0,
+                main,
+                std::ptr::null(),
+            );
+            DestroyMenu(menu);
+            let text = match cmd {
+                MI_COPY_LINE => Some(row.copy_line()),
+                MI_COPY_VALUE => row.copy_value(),
+                MI_COPY_OFFSET => Some(row.copy_offset()),
+                _ => None,
+            };
+            if let Some(text) = text {
+                actions::set_clipboard_text(main, &text);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -528,6 +722,9 @@ mod tests {
         assert!(rows[1].label.starts_with("chunks chunk[1] @0x00000008"));
         assert_eq!(rows[2].offset, 8);
         assert_eq!(rows[2].len, 4);
+        // Container row has no value; leaf carries the formatted one.
+        assert_eq!(rows[1].value, None);
+        assert_eq!(rows[2].value.as_deref(), Some("0x0000000D (13)"));
     }
 
     #[test]
@@ -568,6 +765,29 @@ mod tests {
     }
 
     #[test]
+    fn copy_helpers_use_detail_value_and_offset() {
+        let row = TemplateRow {
+            label: "magic u4 @0x00000000 = 0x89504E47 (2303741511)".into(),
+            detail: "magic u4 @0x00000000 (4 bytes) = 0x89504E47 (2303741511)".into(),
+            offset: 8,
+            len: 4,
+            depth: 0,
+            has_children: false,
+            value: Some("0x89504E47 (2303741511)".into()),
+        };
+        assert_eq!(row.copy_line(), row.detail);
+        assert_eq!(row.copy_value().as_deref(), Some("0x89504E47 (2303741511)"));
+        assert_eq!(row.copy_offset(), "0x00000008");
+        let parent = TemplateRow {
+            value: None,
+            has_children: true,
+            ..row.clone()
+        };
+        assert_eq!(parent.copy_value(), None);
+        assert_eq!(parent.copy_line(), row.detail);
+    }
+
+    #[test]
     fn selection_range_clamps_to_document() {
         let row = TemplateRow {
             label: String::new(),
@@ -576,6 +796,7 @@ mod tests {
             len: 4,
             depth: 0,
             has_children: false,
+            value: None,
         };
         assert_eq!(selection_range(&row, 24), (8, 4));
         // Range crosses EOF: clamped length.
