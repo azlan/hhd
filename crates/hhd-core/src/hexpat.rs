@@ -107,6 +107,11 @@
 //!   and expression position. `using namespace ns;` is accepted.
 //! - Scoped/generic built-in types: `type::time32_t`/`time64_t`,//!   `std::time::EpochTime`/`FileTime`, `type::byte` (fixed-size
 //!   integer spellings), `type::GUID` (16 raw bytes),
+//!   `type::DOSTime`/`type::DOSDate`/`type::DOSDateTime` (also
+//!   `std::time::` spellings) as real 16-bit bitfield structs with the
+//!   documented MS-DOS packing (members `seconds`/`minutes`/`hours`,
+//!   `day`/`month`/`year`; `year` is an offset from 1980 and available
+//!   to expressions via member access);
 //!   `type::Magic<"GIF">` / `type::Magic<u8[N]>` (raw bytes of the
 //!   given size) and `type::Size<T>` (decodes as T). Other generics
 //!   are deferred.
@@ -1085,6 +1090,75 @@ fn classify_type(name: &str, line: usize) -> Result<TyInfo, TemplateError> {
     Ok(TyInfo::Prim(prim))
 }
 
+/// Definitions contributed by the built-in `type.time` module.
+///
+/// The two DOS values are the documented MS-DOS packed 16-bit format
+/// (0-4 day / 5-8 month / 9-15 year-1980, and 0-4 seconds/2 / 5-10 minute /
+/// 11-15 hour); ImHex exposes the members as raw packed fields, so `year`
+/// stays an offset from 1980 and `seconds` counts two-second units.
+/// `DOSDateTime` pairs the two halves in packed order (time low, date high).
+/// Both the `type::` and `std::time::` spellings are registered.
+/// The packed word is read with least-significant-bit-first order (the
+/// little-endian ZIP/FAT case); a `be` prefix does not flip the built-in
+/// bit order yet, so big-endian DOS timestamps are a known approximation.
+fn builtin_type_defs() -> (HashMap<String, TypeDef>, Vec<String>) {
+    let bit = |name: &str, bits: usize| {
+        field_spec(
+            name.to_string(),
+            format!("u16:{bits}"),
+            Kind::Bits(bits, Endian::Little, false),
+            None,
+            None,
+            1,
+        )
+    };
+    let dostime = TypeDef {
+        fields: vec![bit("seconds", 5), bit("minutes", 6), bit("hours", 5)],
+        instances: Vec::new(),
+        params: Vec::new(),
+        is_union: false,
+    };
+    let dosdate = TypeDef {
+        fields: vec![bit("day", 5), bit("month", 4), bit("year", 7)],
+        instances: Vec::new(),
+        params: Vec::new(),
+        is_union: false,
+    };
+    let member = |name: &str, ty: &str| {
+        field_spec(
+            name.to_string(),
+            ty.to_string(),
+            Kind::User(ty.to_string()),
+            None,
+            None,
+            1,
+        )
+    };
+    let dosdatetime = TypeDef {
+        fields: vec![
+            member("time", "type::DOSTime"),
+            member("date", "type::DOSDate"),
+        ],
+        instances: Vec::new(),
+        params: Vec::new(),
+        is_union: false,
+    };
+    let mut types = HashMap::new();
+    let mut order = Vec::new();
+    for prefix in ["type::", "std::time::"] {
+        for (name, def) in [
+            ("DOSTime", &dostime),
+            ("DOSDate", &dosdate),
+            ("DOSDateTime", &dosdatetime),
+        ] {
+            let key = format!("{prefix}{name}");
+            types.insert(key.clone(), def.clone());
+            order.push(key);
+        }
+    }
+    (types, order)
+}
+
 /// Byte size of a built-in type name, for sizeof(type) with built-ins.
 fn builtin_type_size(name: &str) -> Option<i128> {
     let size = match name {
@@ -1209,14 +1283,15 @@ struct Parser {
 
 impl Parser {
     fn new(toks: Vec<Token>) -> Self {
+        let (builtin_types, builtin_order) = builtin_type_defs();
         Self {
             toks,
             pos: 0,
             endian: Endian::Little,
             bitfield_order: Endian::Little,
             template_endian: None,
-            types: HashMap::new(),
-            type_order: Vec::new(),
+            types: builtin_types,
+            type_order: builtin_order,
             enums: HashMap::new(),
             aliases: HashMap::new(),
             enum_names: HashSet::new(),
@@ -2445,6 +2520,26 @@ impl Parser {
                                         tok.line,
                                         format!("sizeof({arg}) needs a fixed-size type; '{arg}' has variable-size fields"),
                                     ));
+                                }
+                            }
+                        }
+                        // sizeof(ns::Type) for namespace-qualified types
+                        // such as 'type::DOSTime'.
+                        {
+                            let mut j = i + 2;
+                            if let Some(first) = ident_at(j) {
+                                let mut qualified = first.to_string();
+                                while sym_at(j + 1, "::") && ident_at(j + 2).is_some() {
+                                    qualified.push_str("::");
+                                    qualified.push_str(ident_at(j + 2).unwrap_or(""));
+                                    j += 2;
+                                }
+                                if j > i + 2 && sym_at(j + 1, ")") {
+                                    if let Some(size) = self.static_type_size(&qualified) {
+                                        out.push_str(&format!("{size} "));
+                                        i = j + 2;
+                                        continue;
+                                    }
                                 }
                             }
                         }
@@ -7937,6 +8032,90 @@ S s;
         assert_eq!(field(s, "when").value, Some(TemplateValue::UInt(1000)));
         assert_eq!(field(s, "sz").value, Some(TemplateValue::UInt(1)));
         assert_eq!(field(s, "guid").len, 16);
+    }
+
+    #[test]
+    fn dos_time_and_date_structs_decode_and_support_member_access() {
+        // 0x4A21 = 09:17:02 (seconds stored in two-second units), 0x58CF =
+        // 2024-06-15 (year is a 1980 offset, as in the ImHex type module).
+        let src = r#"
+struct S {
+    type::DOSTime t;
+    type::DOSDate d;
+    u8 check[d.month + t.hours];
+};
+S s;
+"#;
+        let mut data = vec![0x21u8, 0x4A, 0xCF, 0x58];
+        data.extend_from_slice(&[0xAA; 15]);
+        let tree = parse_hexpat(&src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let s = &tree.fields[0];
+        let t = field(s, "t");
+        assert_eq!(t.len, 2);
+        assert_eq!(field(t, "seconds").value, Some(TemplateValue::UInt(1)));
+        assert_eq!(field(t, "minutes").value, Some(TemplateValue::UInt(17)));
+        assert_eq!(field(t, "hours").value, Some(TemplateValue::UInt(9)));
+        let d = field(s, "d");
+        assert_eq!(d.len, 2);
+        assert_eq!(field(d, "day").value, Some(TemplateValue::UInt(15)));
+        assert_eq!(field(d, "month").value, Some(TemplateValue::UInt(6)));
+        assert_eq!(field(d, "year").value, Some(TemplateValue::UInt(44)));
+        // Member values feed expressions: 6 months + 9 hours = 15 bytes.
+        assert_eq!(field(s, "check").children.len(), 15);
+        assert_eq!(tree.consumed, data.len() as u64);
+    }
+
+    #[test]
+    fn dos_date_bit_packing_matches_the_documented_layout() {
+        // Raw samples 0x4A21 / 0x7C1F: as a time the first is 09:17:02 (the
+        // seconds field counts two-second units); as a date the second is
+        // day 31, month 0 (unset) and year 62, i.e. the packing is exact
+        // even for a value that is not a valid calendar date.
+        let time = parse_hexpat("type::DOSTime t;")
+            .unwrap()
+            .apply(&[0x21, 0x4A]);
+        assert!(time.errors.is_empty(), "{:?}", time.errors);
+        let t = &time.fields[0];
+        assert_eq!(field(t, "seconds").value, Some(TemplateValue::UInt(1)));
+        assert_eq!(field(t, "minutes").value, Some(TemplateValue::UInt(17)));
+        assert_eq!(field(t, "hours").value, Some(TemplateValue::UInt(9)));
+        let date = parse_hexpat("type::DOSDate d;")
+            .unwrap()
+            .apply(&[0x1F, 0x7C]);
+        assert!(date.errors.is_empty(), "{:?}", date.errors);
+        let d = &date.fields[0];
+        assert_eq!(field(d, "day").value, Some(TemplateValue::UInt(31)));
+        assert_eq!(field(d, "month").value, Some(TemplateValue::UInt(0)));
+        assert_eq!(field(d, "year").value, Some(TemplateValue::UInt(62)));
+    }
+
+    #[test]
+    fn dos_datetime_pairs_time_then_date_and_uses_std_time_spelling() {
+        let src = r#"
+struct P {
+    std::time::DOSDateTime dt;
+    u8 tail[sizeof(type::DOSTime)];
+};
+P p;
+"#;
+        let data = [0x21u8, 0x4A, 0xCF, 0x58, 0xEE, 0xEE];
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let p = &tree.fields[0];
+        let dt = field(p, "dt");
+        assert_eq!(dt.len, 4);
+        assert_eq!(field(dt, "time").offset, 0);
+        assert_eq!(field(dt, "date").offset, 2);
+        assert_eq!(
+            field(field(dt, "time"), "hours").value,
+            Some(TemplateValue::UInt(9))
+        );
+        assert_eq!(
+            field(field(dt, "date"), "year").value,
+            Some(TemplateValue::UInt(44))
+        );
+        assert_eq!(field(p, "tail").children.len(), 2);
     }
 
     #[test]
