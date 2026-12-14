@@ -16,8 +16,11 @@
 //! `repeat: expr|eos|until` with both inline expressions and the separate
 //! `repeat-expr`/`repeat-until` keys, and `if`; nested `types` with the same
 //! entry keys; `instances` with `value`, `pos`, `io`, `type`, `size`,
-//! `repeat` and `if` (evaluated lazily after/among the seq fields and
-//! appended as nodes). `pos:` is relative to the instance's stream: its
+//! `repeat` and `if` (lazy Kaitai semantics: stored unevaluated in the
+//! declaring scope, resolved on first reference or when decoded
+//! dependencies unblock them, cached thereafter, cycles reported as
+//! errors; appended as nodes once resolved). `pos:` is relative to the
+//! instance's stream: its
 //! `io:` handle (`chunk.data_slot._io`, `_root._io`) when given, otherwise
 //! the current substream `_io`. Nested types may reuse a simple name
 //! under different parents (`chunk::slot` vs `other::slot`).
@@ -2096,7 +2099,7 @@ fn resolve_import_file(dir: &Path, spec: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::template::TemplateValue;
+    use crate::template::{FieldNode, TemplateValue};
 
     #[test]
     fn yaml_subset_nested_maps_lists_and_quotes() {
@@ -3146,6 +3149,55 @@ mod tests {
         let body = tree.fields.iter().find(|f| f.name == "body").unwrap();
         assert_eq!(body.value, Some(TemplateValue::Str("hi".to_string())));
         assert_eq!(body.len, 3);
+    }
+
+    #[test]
+    fn lazy_instance_resolves_after_later_parent_field_decodes() {
+        // ZIP gp_flags shape: the instance condition reads a parent seq
+        // field decoded after the child type; a sibling field then
+        // references the instance itself.
+        let ksy = "seq:\n  - id: child\n    type: c\n  - id: mode\n    type: u1\n  - id: extra\n    type: u1\n    if: child.enabled\ntypes:\n  c:\n    seq:\n      - id: raw\n        type: u1\n    instances:\n      enabled:\n        value: _parent.mode == 1\n      gated:\n        value: raw + 1\n        if: _parent.mode == 1\n";
+        let tpl = parse_ksy(ksy).unwrap();
+        fn error_nodes(fields: &[FieldNode]) -> usize {
+            fields
+                .iter()
+                .map(|f| usize::from(f.error.is_some()) + error_nodes(&f.children))
+                .sum()
+        }
+        let on = tpl.apply(&[10, 1, 99]);
+        assert!(on.errors.is_empty(), "{:?}", on.errors);
+        assert_eq!(error_nodes(&on.fields), 0);
+        let child = on.fields.iter().find(|f| f.name == "child").unwrap();
+        let inst = |name: &str| child.children.iter().find(|f| f.name == name).unwrap();
+        assert_eq!(inst("enabled").value, Some(TemplateValue::UInt(1)));
+        assert_eq!(inst("gated").value, Some(TemplateValue::UInt(11)));
+        assert!(on.fields.iter().any(|f| f.name == "extra"));
+        let off = tpl.apply(&[10, 0]);
+        assert!(off.errors.is_empty(), "{:?}", off.errors);
+        assert_eq!(error_nodes(&off.fields), 0);
+        let child = off.fields.iter().find(|f| f.name == "child").unwrap();
+        let inst = |name: &str| child.children.iter().find(|f| f.name == name).unwrap();
+        assert_eq!(inst("enabled").value, Some(TemplateValue::UInt(0)));
+        assert!(child.children.iter().all(|f| f.name != "gated"));
+        assert!(off.fields.iter().all(|f| f.name != "extra"));
+    }
+
+    #[test]
+    fn lazy_instance_cycle_fails_the_referencing_field() {
+        let ksy = "seq:\n  - id: x\n    type: u1\n    if: a == 0\ninstances:\n  a:\n    value: b + 1\n  b:\n    value: a + 1\n";
+        let tree = parse_ksy(ksy).unwrap().apply(&[7]);
+        assert_eq!(tree.errors.len(), 1, "{:?}", tree.errors);
+        assert!(tree.errors[0].contains("instance cycle detected: a -> b -> a"), "{:?}", tree.errors);
+    }
+
+    #[test]
+    fn unreferenced_broken_instance_has_no_node() {
+        let ksy = "seq:\n  - id: v\n    type: u1\ninstances:\n  bad:\n    value: nope_undefined + 1\n  good:\n    value: v * 3\n";
+        let tree = parse_ksy(ksy).unwrap().apply(&[5]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let names: Vec<&str> = tree.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["v", "good"]);
+        assert_eq!(tree.fields[1].value, Some(TemplateValue::UInt(15)));
     }
 
 }

@@ -63,6 +63,10 @@ pub struct StructVal {
     pub offset: Option<u64>,
     /// Total decoded byte length of the struct node, when known.
     pub len: Option<u64>,
+    /// Arena scope id of the scope this struct was decoded in, when known.
+    /// Backs lazy member resolution: a member missing from this snapshot
+    /// may be a lazily-registered instance of that scope.
+    pub scope_id: Option<usize>,
 }
 
 impl fmt::Display for Value {
@@ -203,7 +207,7 @@ pub struct Expr {
 impl Expr {
     /// Evaluate in `env`. Plain names resolve in the current (innermost)
     /// scope; `_root.`/`_parent.`/`this.` may reach other scopes.
-    pub fn eval(&self, env: &Env) -> Result<Value, String> {
+    pub fn eval(&self, env: &mut Env) -> Result<Value, String> {
         env.eval(self)
     }
 }
@@ -646,15 +650,63 @@ pub fn parse_expr(src: &str) -> Result<Expr, String> {
     Ok(Expr { node })
 }
 
-/// Scope stack for expression evaluation. Index 0 is the root document
-/// scope; the last scope is the one a plain identifier resolves in.
+/// Snapshot of the (sub)stream stack: (sizes, bases, absolute pos).
+pub(crate) type IoSnapshot = (Vec<u64>, Vec<u64>, u64);
+
+/// A lazily-registered instance (Kaitai `instances:` semantics): stored
+/// unevaluated in its declaring scope, resolved on first reference in that
+/// scope's context, then cached (value or failure) for later references.
+#[derive(Debug, Clone)]
+enum LazyKind {
+    /// `value:` instance: resolution is evaluating this expression.
+    Value(Expr),
+    /// Typed/`pos:` instance: resolution is owned by the template engine's
+    /// deferred queue; lookups report "not yet resolved" until it binds a
+    /// concrete value here.
+    Template,
+}
+
+#[derive(Debug, Clone)]
+enum LazyState {
+    Unresolved,
+    Resolving,
+    Resolved(Value),
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+struct LazyInstance {
+    kind: LazyKind,
+    /// Scope-stack (arena ids) at registration; the declaring scope is last.
+    chain: Vec<usize>,
+    /// (Sub)stream state at registration, restored while resolving.
+    io: IoSnapshot,
+    state: LazyState,
+    /// Set when an expression actually referenced this instance.
+    referenced: bool,
+}
+
+/// Scope stack for expression evaluation. Scopes live in an arena (ids stay
+/// stable after a scope is popped, so lazy instances can be resolved later
+/// in their declaring context); `stack` holds the live arena ids, root
+/// first. The last live scope is the one a plain identifier resolves in.
 #[derive(Debug, Clone)]
 pub struct Env {
     scopes: Vec<HashMap<String, Value>>,
-    /// Decoded byte length per bound name, parallel to scopes (for _sizeof).
+    stack: Vec<usize>,
+    /// Decoded byte length per bound name, parallel to the arena (for _sizeof).
     field_sizes: Vec<HashMap<String, u64>>,
-    /// Absolute offset per bound name, parallel to scopes (for `x._io`).
+    /// Absolute offset per bound name, parallel to the arena (for `x._io`).
     field_offsets: Vec<HashMap<String, u64>>,
+    /// Lazily-registered instances per arena scope.
+    lazy: Vec<HashMap<String, LazyInstance>>,
+    /// Children pushed per arena scope: parent id -> field name -> child ids
+    /// in push order (links struct snapshots to their declaring scopes).
+    child_scopes: Vec<HashMap<String, Vec<usize>>>,
+    /// Per arena scope: (parent id, field name, index among same-name pushes).
+    scope_links: Vec<Option<(usize, String, usize)>>,
+    /// Instances currently being resolved, for cycle detection/reporting.
+    resolving: Vec<(usize, String)>,
     /// Current stream position, exposed as `_io.pos`.
     pos: u64,
     /// Sizes of the active (sub)streams; the last one backs `_io.size`.
@@ -669,11 +721,208 @@ impl Env {
     pub fn new(size: u64) -> Self {
         Self {
             scopes: vec![HashMap::new()],
+            stack: vec![0],
             field_sizes: vec![HashMap::new()],
             field_offsets: vec![HashMap::new()],
+            lazy: vec![HashMap::new()],
+            child_scopes: vec![HashMap::new()],
+            scope_links: vec![None],
+            resolving: Vec::new(),
             pos: 0,
             sizes: vec![size],
             bases: vec![0],
+        }
+    }
+
+    fn fresh_scope(&mut self) -> usize {
+        self.scopes.push(HashMap::new());
+        self.field_sizes.push(HashMap::new());
+        self.field_offsets.push(HashMap::new());
+        self.lazy.push(HashMap::new());
+        self.child_scopes.push(HashMap::new());
+        self.scope_links.push(None);
+        let id = self.scopes.len() - 1;
+        self.stack.push(id);
+        id
+    }
+
+    /// Arena id of the innermost live scope.
+    pub(crate) fn scope_id(&self) -> usize {
+        *self.stack.last().expect("Env always has a root scope")
+    }
+
+    /// Live scope-stack arena ids, root first.
+    pub(crate) fn stack_ids(&self) -> Vec<usize> {
+        self.stack.clone()
+    }
+
+    /// Replace the live scope stack (used to re-enter a declaring scope).
+    pub(crate) fn set_stack(&mut self, ids: Vec<usize>) {
+        assert!(!ids.is_empty(), "Env stack must not be empty");
+        self.stack = ids;
+    }
+
+    /// (parent id, field name, same-name index) recorded for a child scope.
+    pub(crate) fn scope_link(&self, child: usize) -> Option<(usize, String, usize)> {
+        self.scope_links.get(child).cloned().flatten()
+    }
+
+    /// Child scope pushed for `name` from `parent` at same-name `index`.
+    pub(crate) fn child_scope(&self, parent: usize, name: &str, index: usize) -> Option<usize> {
+        self.child_scopes
+            .get(parent)
+            .and_then(|m| m.get(name))
+            .and_then(|v| v.get(index))
+            .copied()
+    }
+
+    /// Snapshot the (sub)stream stack.
+    pub(crate) fn io_snapshot(&self) -> IoSnapshot {
+        (self.sizes.clone(), self.bases.clone(), self.pos)
+    }
+
+    /// Restore a (sub)stream snapshot.
+    pub(crate) fn restore_io(&mut self, snapshot: IoSnapshot) {
+        self.sizes = snapshot.0;
+        self.bases = snapshot.1;
+        self.pos = snapshot.2;
+    }
+
+    /// Register a `value:` instance lazily in the current scope.
+    pub(crate) fn define_lazy_value(&mut self, name: &str, expr: Expr) {
+        let id = self.scope_id();
+        let chain = self.stack.clone();
+        let io = self.io_snapshot();
+        self.lazy[id].entry(name.to_string()).or_insert(LazyInstance {
+            kind: LazyKind::Value(expr),
+            chain,
+            io,
+            state: LazyState::Unresolved,
+            referenced: false,
+        });
+    }
+
+    /// Register a typed/`pos:` instance whose resolution the template
+    /// engine owns; lookups fail as "not yet resolved" until it binds.
+    pub(crate) fn define_lazy_template(&mut self, name: &str) {
+        let id = self.scope_id();
+        let chain = self.stack.clone();
+        let io = self.io_snapshot();
+        self.lazy[id].entry(name.to_string()).or_insert(LazyInstance {
+            kind: LazyKind::Template,
+            chain,
+            io,
+            state: LazyState::Unresolved,
+            referenced: false,
+        });
+    }
+
+    /// Whether an expression has referenced the lazy instance `name` of
+    /// arena scope `scope`.
+    pub(crate) fn lazy_referenced(&self, scope: usize, name: &str) -> bool {
+        self.lazy
+            .get(scope)
+            .and_then(|m| m.get(name))
+            .is_some_and(|i| i.referenced)
+    }
+
+    /// Resolve the lazy instance `name` of arena scope `scope` in its
+    /// declaring context (fields decoded later in ancestor arena scopes are
+    /// visible, because arena scopes stay live), caching value and failure.
+    /// Cyclic references fail with an "instance cycle detected: a -> b -> a"
+    /// message instead of recursing forever.
+    pub(crate) fn lazy_contains(&self, scope: usize, name: &str) -> bool {
+        self.lazy.get(scope).is_some_and(|m| m.contains_key(name))
+    }
+
+    fn resolve_lazy(
+        &mut self,
+        scope: usize,
+        name: &str,
+        mark_referenced: bool,
+    ) -> Result<Value, String> {
+        self.resolve_lazy_mode(scope, name, mark_referenced, false)
+    }
+
+    /// Like `resolve_lazy` but re-evaluates despite a cached failure (the
+    /// template engine's retries after more fields have decoded). Cycle
+    /// tracking still applies, so reports start at the attempted instance.
+    pub(crate) fn resolve_lazy_fresh(
+        &mut self,
+        scope: usize,
+        name: &str,
+        mark_referenced: bool,
+    ) -> Result<Value, String> {
+        self.resolve_lazy_mode(scope, name, mark_referenced, true)
+    }
+
+    fn resolve_lazy_mode(
+        &mut self,
+        scope: usize,
+        name: &str,
+        mark_referenced: bool,
+        fresh: bool,
+    ) -> Result<Value, String> {
+        let Some(inst) = self.lazy.get(scope).and_then(|m| m.get(name)).cloned() else {
+            return Err(format!("unknown identifier '{name}'"));
+        };
+        if let LazyState::Resolved(v) = &inst.state {
+            return Ok(v.clone());
+        }
+        if let LazyState::Failed(m) = &inst.state {
+            if !fresh {
+                return Err(m.clone());
+            }
+        }
+        if matches!(inst.state, LazyState::Resolving)
+            || self.resolving.contains(&(scope, name.to_string()))
+        {
+            let mut names: Vec<String> =
+                self.resolving.iter().map(|(_, n)| n.clone()).collect();
+            names.push(name.to_string());
+            return Err(format!(
+                "instance cycle detected: {}",
+                names.join(" -> ")
+            ));
+        }
+        if mark_referenced {
+            if let Some(i) = self.lazy[scope].get_mut(name) {
+                i.referenced = true;
+            }
+        }
+        let LazyKind::Value(expr) = inst.kind else {
+            return Err(format!("lazy instance '{name}' is not yet resolved"));
+        };
+        if let Some(i) = self.lazy[scope].get_mut(name) {
+            i.state = LazyState::Resolving;
+        }
+        self.resolving.push((scope, name.to_string()));
+        let saved_stack = self.stack.clone();
+        let saved_io = self.io_snapshot();
+        self.set_stack(inst.chain.clone());
+        self.restore_io(inst.io.clone());
+        let result = self.eval(&expr);
+        self.set_stack(saved_stack);
+        self.restore_io(saved_io);
+        self.resolving.retain(|p| *p != (scope, name.to_string()));
+        match result {
+            Ok(v) => {
+                if let Some(i) = self.lazy[scope].get_mut(name) {
+                    i.state = LazyState::Resolved(v.clone());
+                }
+                // Install the concrete binding in the declaring scope
+                // (later lookups hit it directly; the lazy cache above
+                // already recorded the referenced flag).
+                self.scopes[scope].insert(name.to_string(), v.clone());
+                self.field_sizes[scope].entry(name.to_string()).or_insert(0);
+                Ok(v)
+            }
+            Err(m) => {
+                if let Some(i) = self.lazy[scope].get_mut(name) {
+                    i.state = LazyState::Failed(m.clone());
+                }
+                Err(m)
+            }
         }
     }
 
@@ -720,81 +969,107 @@ impl Env {
 
     /// Number of live scopes (at least 1).
     pub fn depth(&self) -> usize {
-        self.scopes.len()
+        self.stack.len()
     }
 
-    /// Enter a fresh local scope (e.g. one user-type element).
+    /// Enter a fresh local scope (e.g. one user-type element). The arena
+    /// entry stays alive after `pop` for lazy resolution.
     pub fn push(&mut self) {
-        self.scopes.push(HashMap::new());
-        self.field_sizes.push(HashMap::new());
-        self.field_offsets.push(HashMap::new());
+        self.fresh_scope();
     }
 
-    /// Leave the innermost scope, unless it is the root.
+    /// Enter a fresh local scope as the `name` child of the current scope
+    /// (links the child's struct snapshots back to this arena id).
+    pub(crate) fn push_named(&mut self, name: &str) {
+        let parent = self.scope_id();
+        let child = self.fresh_scope();
+        let siblings = self.child_scopes[parent]
+            .entry(name.to_string())
+            .or_default();
+        let index = siblings.len();
+        siblings.push(child);
+        self.scope_links[child] = Some((parent, name.to_string(), index));
+    }
+
+    /// Leave the innermost scope, unless it is the root. The arena entry
+    /// is retained so its lazy instances remain resolvable.
     pub fn pop(&mut self) {
-        if self.scopes.len() > 1 {
-            self.scopes.pop();
-        }
-        if self.field_sizes.len() > 1 {
-            self.field_sizes.pop();
-        }
-        if self.field_offsets.len() > 1 {
-            self.field_offsets.pop();
+        if self.stack.len() > 1 {
+            self.stack.pop();
         }
     }
 
     /// Record the decoded byte length of a name in the current scope.
     pub fn set_size(&mut self, name: &str, len: u64) {
-        self.field_sizes
-            .last_mut()
-            .expect("Env always has a root scope")
-            .insert(name.to_string(), len);
+        let id = self.scope_id();
+        self.field_sizes[id].insert(name.to_string(), len);
     }
 
     /// Record the absolute offset of a name in the current scope.
     pub fn set_offset(&mut self, name: &str, offset: u64) {
-        self.field_offsets
-            .last_mut()
-            .expect("Env always has a root scope")
-            .insert(name.to_string(), offset);
+        let id = self.scope_id();
+        self.field_offsets[id].insert(name.to_string(), offset);
     }
 
     fn size_in_scope(&self, idx: usize, name: &str) -> Option<u64> {
         self.field_sizes.get(idx).and_then(|s| s.get(name)).copied()
     }
 
+    /// Arena id for a scope keyword (`_root`/`_parent`/`this`).
     fn scope_index(&self, scope: Scope) -> Result<usize, String> {
         match scope {
             Scope::Root => Ok(0),
-            Scope::This => Ok(self.scopes.len() - 1),
+            Scope::This => Ok(self.scope_id()),
             Scope::Parent => {
-                if self.scopes.len() < 2 {
+                if self.stack.len() < 2 {
                     return Err("no parent scope".into());
                 }
-                Ok(self.scopes.len() - 2)
+                Ok(self.stack[self.stack.len() - 2])
             }
             Scope::Io => unreachable!(),
         }
     }
 
     /// Decoded byte length of the field a _sizeof operand denotes.
-    fn sizeof_node(&self, node: &Node) -> Result<Value, String> {
+    fn sizeof_node(&mut self, node: &Node) -> Result<Value, String> {
         let size = match node {
-            Node::Ident(name) => self
-                .size_in_scope(self.scopes.len() - 1, name)
-                .ok_or_else(|| format!("unknown identifier '{name}' in _sizeof"))?,
+            Node::Ident(name) => {
+                let id = self.scope_id();
+                if self.size_in_scope(id, name).is_none()
+                    && self.lazy[id].contains_key(name)
+                {
+                    let _ = self.resolve_lazy(id, name, true);
+                }
+                self.size_in_scope(id, name)
+                    .ok_or_else(|| format!("unknown identifier '{name}' in _sizeof"))?
+            }
             Node::Scoped(scope, name) => {
                 let idx = self.scope_index(*scope)?;
+                if self.size_in_scope(idx, name).is_none()
+                    && self.lazy[idx].contains_key(name)
+                {
+                    let _ = self.resolve_lazy(idx, name, true);
+                }
                 self.size_in_scope(idx, name).ok_or_else(|| {
                     format!("unknown identifier '{}.{name}' in _sizeof", scope.keyword())
                 })?
             }
             Node::Member { base, field } => match self.eval_node(base)? {
-                Value::Struct(s) => s
-                    .sizes
-                    .get(field)
-                    .copied()
-                    .ok_or_else(|| format!("unknown member '{field}' in _sizeof"))?,
+                Value::Struct(s) => {
+                    if let Some(n) = s.sizes.get(field).copied() {
+                        n
+                    } else if let Some(sid) = s.scope_id {
+                        if self.size_in_scope(sid, field).is_none()
+                            && self.lazy[sid].contains_key(field)
+                        {
+                            let _ = self.resolve_lazy(sid, field, true);
+                        }
+                        self.size_in_scope(sid, field)
+                            .ok_or_else(|| format!("unknown member '{field}' in _sizeof"))?
+                    } else {
+                        return Err(format!("unknown member '{field}' in _sizeof"));
+                    }
+                }
                 other => {
                     return Err(format!(
                         "cannot access member '{field}' of {}",
@@ -816,29 +1091,38 @@ impl Env {
         Ok(Value::Int(size as i128))
     }
 
-    /// Define a name in the current scope only.
-    pub fn set(&mut self, name: &str, value: Value) {
-        self.scopes
-            .last_mut()
-            .expect("Env always has a root scope")
-            .insert(name.to_string(), value);
+    /// Define a name in arena scope `scope` only. A concrete binding
+    /// supersedes (and drops) any lazy registration for the name.
+    pub(crate) fn set_in_scope(&mut self, scope: usize, name: &str, value: Value) {
+        self.scopes[scope].insert(name.to_string(), value);
+        self.lazy[scope].remove(name);
     }
 
-    /// Look up a plain name in the current scope only.
-    pub fn get(&self, name: &str) -> Result<Value, String> {
-        self.scopes
-            .last()
-            .and_then(|scope| scope.get(name))
-            .cloned()
-            .ok_or_else(|| format!("unknown identifier '{name}'"))
+    /// Define a name in the current scope only.
+    pub fn set(&mut self, name: &str, value: Value) {
+        let id = self.scope_id();
+        self.set_in_scope(id, name, value);
+    }
+
+    /// Look up a plain name in the current scope only, resolving a lazy
+    /// instance registered there on first reference.
+    pub fn get(&mut self, name: &str) -> Result<Value, String> {
+        let id = self.scope_id();
+        if let Some(v) = self.scopes[id].get(name).cloned() {
+            return Ok(v);
+        }
+        if self.lazy[id].contains_key(name) {
+            return self.resolve_lazy(id, name, true);
+        }
+        Err(format!("unknown identifier '{name}'"))
     }
 
     /// Evaluate an expression in this environment.
-    pub fn eval(&self, expr: &Expr) -> Result<Value, String> {
+    pub fn eval(&mut self, expr: &Expr) -> Result<Value, String> {
         self.eval_node(&expr.node)
     }
 
-    fn eval_node(&self, node: &Node) -> Result<Value, String> {
+    fn eval_node(&mut self, node: &Node) -> Result<Value, String> {
         match node {
             Node::Int(v) => Ok(Value::Int(*v)),
             Node::Float(bits) => Ok(Value::Float(f64::from_bits(*bits))),
@@ -857,10 +1141,17 @@ impl Env {
             },
             Node::Scoped(scope, field) => {
                 let idx = self.scope_index(*scope)?;
-                self.scopes[idx]
-                    .get(field)
-                    .cloned()
-                    .ok_or_else(|| format!("unknown identifier '{}.{field}'", scope.keyword()))
+                if let Some(v) = self.scopes[idx].get(field).cloned() {
+                    // A struct snapshot may be stale; fields bound in the
+                    // arena scope after the snapshot was taken win when the
+                    // snapshot does not carry the name at all (handled by
+                    // the concrete check first).
+                    return Ok(v);
+                }
+                if self.lazy[idx].contains_key(field) {
+                    return self.resolve_lazy(idx, field, true);
+                }
+                Err(format!("unknown identifier '{}.{field}'", scope.keyword()))
             }
             Node::List(items) => {
                 let mut values = Vec::with_capacity(items.len());
@@ -908,10 +1199,25 @@ impl Env {
             Node::Sizeof(inner) => self.sizeof_node(inner),
             Node::Member { base, field } if field == "_sizeof" => self.sizeof_node(base),
             Node::Member { base, field } => match self.eval_node(base)? {
-                Value::Struct(mut s) => s
-                    .fields
-                    .remove(field)
-                    .ok_or_else(|| format!("unknown member '{field}'")),
+                Value::Struct(s) => {
+                    // The declaring arena scope is fresher than this
+                    // snapshot (repeated fields bind as lists there, and
+                    // instances bound after the snapshot was taken only
+                    // exist there), so consult it first, then the snapshot,
+                    // then lazy resolution.
+                    if let Some(sid) = s.scope_id {
+                        if let Some(v) = self.scopes[sid].get(field).cloned() {
+                            return Ok(v);
+                        }
+                        if self.lazy[sid].contains_key(field) {
+                            return self.resolve_lazy(sid, field, true);
+                        }
+                    }
+                    if let Some(v) = s.fields.get(field).cloned() {
+                        return Ok(v);
+                    }
+                    Err(format!("unknown member '{field}'"))
+                }
                 other => Err(format!(
                     "cannot access member '{field}' of {}",
                     short_kind(&other)
@@ -1204,7 +1510,7 @@ mod tests {
     fn val(src: &str) -> Value {
         parse_expr(src)
             .unwrap_or_else(|e| panic!("parse_expr({src:?}): {e}"))
-            .eval(&Env::new(0))
+            .eval(&mut Env::new(0))
             .unwrap_or_else(|e| panic!("eval({src:?}): {e}"))
     }
 
@@ -1248,18 +1554,18 @@ mod tests {
         env.push();
         env.set("z", Value::Int(5));
         let expr = parse_expr("_root.x + _parent.y + z + _io.size").unwrap();
-        assert_eq!(expr.eval(&env).unwrap(), Value::Int(112));
-        assert_eq!(parse_expr("this.z").unwrap().eval(&env).unwrap(), Value::Int(5));
-        assert_eq!(parse_expr("_parent.y").unwrap().eval(&env).unwrap(), Value::Int(4));
+        assert_eq!(expr.eval(&mut env).unwrap(), Value::Int(112));
+        assert_eq!(parse_expr("this.z").unwrap().eval(&mut env).unwrap(), Value::Int(5));
+        assert_eq!(parse_expr("_parent.y").unwrap().eval(&mut env).unwrap(), Value::Int(4));
         // Plain names never reach outer scopes.
-        assert!(expr_plain_error(&env, "x"));
-        assert!(expr_plain_error(&env, "y"));
+        assert!(expr_plain_error(&mut env, "x"));
+        assert!(expr_plain_error(&mut env, "y"));
         env.pop();
-        assert_eq!(parse_expr("_root.x").unwrap().eval(&env).unwrap(), Value::Int(3));
-        assert!(parse_expr("_parent.y").unwrap().eval(&env).is_err());
+        assert_eq!(parse_expr("_root.x").unwrap().eval(&mut env).unwrap(), Value::Int(3));
+        assert!(parse_expr("_parent.y").unwrap().eval(&mut env).is_err());
     }
 
-    fn expr_plain_error(env: &Env, src: &str) -> bool {
+    fn expr_plain_error(env: &mut Env, src: &str) -> bool {
         match parse_expr(src).unwrap().eval(env) {
             Err(e) => e.contains("unknown identifier"),
             Ok(_) => false,
@@ -1272,16 +1578,16 @@ mod tests {
         env.set("n", Value::Int(7));
         env.set_size("n", 4);
         assert_eq!(
-            parse_expr("_sizeof(n)").unwrap().eval(&env).unwrap(),
+            parse_expr("_sizeof(n)").unwrap().eval(&mut env).unwrap(),
             Value::Int(4)
         );
         assert_eq!(
-            parse_expr("n._sizeof + 1").unwrap().eval(&env).unwrap(),
+            parse_expr("n._sizeof + 1").unwrap().eval(&mut env).unwrap(),
             Value::Int(5)
         );
         assert!(parse_expr("_sizeof(nope)")
             .unwrap()
-            .eval(&env)
+            .eval(&mut env)
             .unwrap_err()
             .contains("unknown identifier 'nope' in _sizeof"));
         // Kaitai zero-arg methods may omit parens (enumref.to_i).
@@ -1294,15 +1600,15 @@ mod tests {
         assert!(parse_expr("(1 + 2").is_err());
         assert!(parse_expr("unknown + 1")
             .unwrap()
-            .eval(&Env::new(0))
+            .eval(&mut Env::new(0))
             .unwrap_err()
             .contains("unknown identifier 'unknown'"));
         assert_eq!(
-            parse_expr("1 / 0").unwrap().eval(&Env::new(0)).unwrap_err(),
+            parse_expr("1 / 0").unwrap().eval(&mut Env::new(0)).unwrap_err(),
             "division by zero"
         );
         assert!(parse_expr("_io.nope").is_err());
-        assert!(parse_expr("_root").unwrap().eval(&Env::new(0)).is_err());
+        assert!(parse_expr("_root").unwrap().eval(&mut Env::new(0)).is_err());
     }
 
     #[test]
@@ -1310,34 +1616,34 @@ mod tests {
         let mut env = Env::new(0);
         env.set("tag", Value::Str("IHDR".into()));
         assert_eq!(
-            parse_expr("tag == \"IHDR\"").unwrap().eval(&env).unwrap(),
+            parse_expr("tag == \"IHDR\"").unwrap().eval(&mut env).unwrap(),
             Value::Bool(true)
         );
         assert_eq!(
-            parse_expr("tag != \"IEND\"").unwrap().eval(&env).unwrap(),
+            parse_expr("tag != \"IEND\"").unwrap().eval(&mut env).unwrap(),
             Value::Bool(true)
         );
         // Strings never compare equal to numbers.
         assert_eq!(
-            parse_expr("tag == 1").unwrap().eval(&env).unwrap(),
+            parse_expr("tag == 1").unwrap().eval(&mut env).unwrap(),
             Value::Bool(false)
         );
         // Non-equality operators are rejected with a message naming them.
-        let err = parse_expr("tag + 1").unwrap().eval(&env).unwrap_err();
+        let err = parse_expr("tag + 1").unwrap().eval(&mut env).unwrap_err();
         assert!(
             err.contains("operator '+' cannot be applied to a string"),
             "{err}"
         );
         let err = parse_expr("tag < \"IHDR\"")
             .unwrap()
-            .eval(&env)
+            .eval(&mut env)
             .unwrap_err();
         assert!(
             err.contains("operator '<' cannot be applied to a string"),
             "{err}"
         );
         assert_eq!(
-            parse_expr("tag").unwrap().eval(&env).unwrap(),
+            parse_expr("tag").unwrap().eval(&mut env).unwrap(),
             Value::Str("IHDR".into())
         );
     }
@@ -1368,10 +1674,10 @@ mod tests {
         // `12.to_i` still lexes as int + method call, not a float.
         assert_eq!(val("12.to_i"), Value::Int(12));
         // Clear errors for floats in integer-only contexts and bad mixing.
-        assert!(parse_expr("1.5 << 1").unwrap().eval(&Env::new(0)).unwrap_err().contains("got a float"));
-        assert!(parse_expr("1.5 & 1").unwrap().eval(&Env::new(0)).unwrap_err().contains("got a float"));
-        assert!(parse_expr("\"x\" + 1.0").unwrap().eval(&Env::new(0)).unwrap_err().contains("cannot be applied to a string"));
-        assert!(parse_expr("1.0 / 0.0").unwrap().eval(&Env::new(0)).unwrap_err().contains("division by zero"));
+        assert!(parse_expr("1.5 << 1").unwrap().eval(&mut Env::new(0)).unwrap_err().contains("got a float"));
+        assert!(parse_expr("1.5 & 1").unwrap().eval(&mut Env::new(0)).unwrap_err().contains("got a float"));
+        assert!(parse_expr("\"x\" + 1.0").unwrap().eval(&mut Env::new(0)).unwrap_err().contains("cannot be applied to a string"));
+        assert!(parse_expr("1.0 / 0.0").unwrap().eval(&mut Env::new(0)).unwrap_err().contains("division by zero"));
     }
 
     #[test]
@@ -1382,8 +1688,49 @@ mod tests {
             Value::Str("02".into())
         );
         // Str + Int is still an error (to_s is required explicitly).
-        let err = parse_expr("\"0\" + 9").unwrap().eval(&Env::new(0)).unwrap_err();
+        let err = parse_expr("\"0\" + 9").unwrap().eval(&mut Env::new(0)).unwrap_err();
         assert!(err.contains("cannot be applied to a string"), "{err}");
+    }
+
+    #[test]
+    fn lazy_instance_cached_value_and_failure() {
+        let mut env = Env::new(10);
+        env.set("x", Value::Int(3));
+        env.define_lazy_value("doubled", parse_expr("x * 2").unwrap());
+        assert_eq!(parse_expr("doubled").unwrap().eval(&mut env).unwrap(), Value::Int(6));
+        // Cached: later changes to the dependency do not re-evaluate.
+        env.set("x", Value::Int(10));
+        assert_eq!(parse_expr("doubled").unwrap().eval(&mut env).unwrap(), Value::Int(6));
+        // Failures are cached too.
+        env.define_lazy_value("bad", parse_expr("nope + 1").unwrap());
+        let err = parse_expr("bad").unwrap().eval(&mut env).unwrap_err();
+        assert!(err.contains("unknown identifier 'nope'"), "{err}");
+        env.set("nope", Value::Int(41));
+        let err = parse_expr("bad").unwrap().eval(&mut env).unwrap_err();
+        assert!(err.contains("unknown identifier 'nope'"), "{err}");
+    }
+
+    #[test]
+    fn lazy_instance_never_referenced_is_never_evaluated() {
+        let mut env = Env::new(10);
+        env.set("x", Value::Int(1));
+        env.define_lazy_value("bad", parse_expr("nope + 1").unwrap());
+        assert_eq!(parse_expr("x").unwrap().eval(&mut env).unwrap(), Value::Int(1));
+        let id = env.scope_id();
+        let inst = &env.lazy[id]["bad"];
+        assert!(matches!(inst.state, LazyState::Unresolved));
+        assert!(!inst.referenced);
+    }
+
+    #[test]
+    fn lazy_instance_cycle_is_reported_not_recursed() {
+        let mut env = Env::new(10);
+        env.define_lazy_value("a", parse_expr("b + 1").unwrap());
+        env.define_lazy_value("b", parse_expr("a + 1").unwrap());
+        let err = parse_expr("a").unwrap().eval(&mut env).unwrap_err();
+        assert!(err.contains("instance cycle detected: a -> b -> a"), "{err}");
+        let err_b = parse_expr("b").unwrap().eval(&mut env).unwrap_err();
+        assert!(err_b.contains("instance cycle"), "{err_b}");
     }
 
 }

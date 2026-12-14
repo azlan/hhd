@@ -3,7 +3,7 @@
 //! Parsing and decoding live entirely in the backend; frontends only render the
 //! resulting field tree if they choose to.
 
-use crate::expr::{is_truthy, parse_expr, Env, Expr, StructVal, Value as ExprValue};
+use crate::expr::{is_truthy, parse_expr, Env, Expr, IoSnapshot, StructVal, Value as ExprValue};
 use crate::inspector::Endian;
 use std::collections::HashMap;
 use std::fmt;
@@ -117,7 +117,7 @@ pub(crate) enum Kind {
     User(String),
     /// Kaitai `type: b1`..`b64`: a bit-sized unsigned integer.
     Bits(usize, Endian),
-    /// Kaitai instance `value:`: an expression appended after the seq.
+    /// Kaitai instance `value:`: a lazily-resolved expression.
     Value(Expr),
     /// An instance whose expression could not be compiled; shows an error
     /// node without failing the rest of the template.
@@ -220,7 +220,7 @@ pub(crate) struct FieldSpec {
 #[derive(Debug, Default)]
 struct Scope {
     specs: Vec<FieldSpec>,
-    /// Kaitai instances, evaluated after `specs` in the same scope.
+    /// Kaitai instances, lazily resolved in the same scope (see EvalCtx).
     instances: Vec<FieldSpec>,
     /// Every field name, mapped to whether it is a plain unsigned integer
     /// (the only kind usable as an array count).
@@ -310,9 +310,9 @@ impl Template {
     /// and stop the affected scope; no field ever indexes out of bounds.
     pub fn apply(&self, data: &[u8]) -> TemplateTree {
         let mut env = Env::new(data.len() as u64);
-        let mut stack = Vec::new();
+        let mut stack = EvalCtx::default();
         let limit = data.len() as u64;
-        let (fields, consumed, failure) = eval_scope(
+        let (mut fields, consumed, failure) = eval_scope(
             &self.fields,
             &self.instances,
             data,
@@ -322,6 +322,10 @@ impl Template {
             &self.types,
             &mut stack,
         );
+        // Final lazy flush: evaluate instances whose dependencies only
+        // exist now that the whole tree is bound (e.g. ELF's `_root.header`
+        // references from inside the header itself).
+        flush_deferred(&mut env, data, &self.types, &mut stack, &mut fields, true);
         let errors = failure
             .map(|(name, msg)| format!("{name}: {msg}"))
             .into_iter()
@@ -775,13 +779,17 @@ fn base_type_name(type_name: &str) -> &str {
     type_name.split('[').next().unwrap_or(type_name)
 }
 
-fn resolve_count(count: &Count, env: &Env) -> Result<u64, String> {
+fn resolve_count(count: &Count, env: &mut Env) -> Result<u64, String> {
     let value = match count {
         Count::Literal(n) => return Ok(*n),
         // Keep the DSL's error wording intact.
-        Count::Field(name) => env
-            .get(name)
-            .map_err(|_| format!("array count references unknown field '{name}'"))?,
+        Count::Field(name) => env.get(name).map_err(|m| {
+            if m.contains("instance cycle") {
+                m
+            } else {
+                format!("array count references unknown field '{name}'")
+            }
+        })?,
         Count::Expr(expr) => env.eval(expr)?,
     };
     match value {
@@ -1035,6 +1043,7 @@ fn struct_of_node(decoded: &FieldNode) -> ExprValue {
         offsets,
         offset: Some(decoded.offset),
         len: Some(decoded.len),
+        scope_id: None,
     })
 }
 
@@ -1064,6 +1073,14 @@ fn expr_to_template(value: &ExprValue) -> Option<TemplateValue> {
     }
 }
 
+/// Link a struct snapshot to the arena scope it was decoded in, so member
+/// access can fall back to lazily-resolved instances of that scope.
+fn stamp_scope(env: &Env, spec: &FieldSpec, index: Option<usize>, value: &mut ExprValue) {
+    if let ExprValue::Struct(s) = value {
+        s.scope_id = env.child_scope(env.scope_id(), &spec.name, index.unwrap_or(0));
+    }
+}
+
 /// Bind a decoded field in the current scope for later expressions. Arrays
 /// expose individual element nodes only, so only single values are bound.
 fn bind_field(env: &mut Env, spec: &FieldSpec, decoded: &FieldNode) {
@@ -1078,11 +1095,13 @@ fn bind_field(env: &mut Env, spec: &FieldSpec, decoded: &FieldNode) {
         // (`section_headers[idx].ofs_body`); scalars give their values,
         // user types give per-element structs.
         let mut items = Vec::with_capacity(decoded.children.len());
-        for child in &decoded.children {
-            match &child.value {
-                Some(value) => items.push(expr_of(value)),
-                None => items.push(struct_of_node(child)),
-            }
+        for (index, child) in decoded.children.iter().enumerate() {
+            let mut item = match &child.value {
+                Some(value) => expr_of(value),
+                None => struct_of_node(child),
+            };
+            stamp_scope(env, spec, Some(index), &mut item);
+            items.push(item);
         }
         env.set(&spec.name, ExprValue::List(items));
         return;
@@ -1094,6 +1113,8 @@ fn bind_field(env: &mut Env, spec: &FieldSpec, decoded: &FieldNode) {
             _ => return,
         },
     };
+    let mut value = value;
+    stamp_scope(env, spec, None, &mut value);
     env.set(&spec.name, value);
 }
 
@@ -1135,6 +1156,220 @@ fn read_bits(data: &[u8], start: usize, bit: u64, n: usize, endian: Endian) -> u
     value
 }
 
+/// Evaluation context threaded through decoding: the (type, offset)
+/// recursion guard stack plus the deferred lazy-instance queue.
+#[derive(Default)]
+struct EvalCtx {
+    stack: Vec<(String, u64)>,
+    deferred: Vec<DeferredInstance>,
+}
+
+/// A Kaitai instance whose evaluation failed only because a dependency had
+/// not been decoded yet in its declaring scope (e.g. `_parent`/`_root`
+/// fields decoded later, or another instance not yet resolved). Kept with
+/// its declaring scope chain so it can be re-evaluated in context once the
+/// dependency exists; never evaluated speculatively beyond that.
+#[derive(Clone)]
+struct DeferredInstance {
+    spec: FieldSpec,
+    /// Env arena scope ids at deferral (declaring scope last).
+    chain: Vec<usize>,
+    /// (Sub)stream state at deferral.
+    io: IoSnapshot,
+    /// Effective decode limit of the declaring scope.
+    limit: u64,
+    /// Last failure message.
+    message: String,
+}
+
+/// Failures that may clear once more of the document has decoded. Other
+/// failures (out of bounds, arithmetic) are permanent for this scope.
+fn is_deferrable_failure(message: &str) -> bool {
+    message.contains("unknown identifier")
+        || message.contains("unknown member")
+        || message.contains("not yet resolved")
+        || message.contains("instance cycle")
+}
+
+/// Tree path segments (field name, same-name index) from the scope at
+/// position `from` in `chain` down to the declaring scope.
+fn path_segments(env: &Env, chain: &[usize], from: usize) -> Vec<(String, usize)> {
+    let mut segments = Vec::new();
+    for &scope in &chain[from + 1..] {
+        if let Some((_, name, index)) = env.scope_link(scope) {
+            segments.push((name, index));
+        }
+    }
+    segments
+}
+
+/// Mutable descent to the declaring node's children list (or `children`
+/// itself for the root scope). A repeated field's container node sits
+/// between the parent node and the `name[i]` element node.
+fn descend_into_mut<'a>(
+    mut level: &'a mut Vec<FieldNode>,
+    segments: &[(String, usize)],
+) -> Option<&'a mut Vec<FieldNode>> {
+    for (name, index) in segments {
+        let elem_name = format!("{name}[{index}]");
+        let pos = level.iter().position(|c| c.name == *name)?;
+        let node = &mut level[pos];
+        if node.children.iter().any(|c| c.name == elem_name) {
+            let epos = node.children.iter().position(|c| c.name == elem_name)?;
+            level = &mut node.children[epos].children;
+        } else {
+            level = &mut node.children;
+        }
+    }
+    Some(level)
+}
+
+fn path_resolvable(children: &[FieldNode], segments: &[(String, usize)]) -> bool {
+    let mut level: &[FieldNode] = children;
+    for (name, index) in segments {
+        let elem_name = format!("{name}[{index}]");
+        let Some(node) = level
+            .iter()
+            .find(|c| c.name == *name)
+            .and_then(|c| {
+                c.children
+                    .iter()
+                    .find(|e| e.name == elem_name)
+                    .or(Some(c))
+            })
+            .or_else(|| level.iter().find(|c| c.name == elem_name))
+        else {
+            return false;
+        };
+        level = &node.children;
+    }
+    true
+}
+
+enum AttemptOutcome {
+    Done(Option<FieldNode>),
+    Retry(DeferredInstance, String),
+    Fail(DeferredInstance, String),
+}
+
+/// Evaluate one deferred instance in its declaring scope context.
+fn try_deferred_instance(
+    entry: DeferredInstance,
+    data: &[u8],
+    types: &HashMap<String, TypeDef>,
+    env: &mut Env,
+    stack: &mut EvalCtx,
+) -> AttemptOutcome {
+    let saved_stack = env.stack_ids();
+    let saved_io = env.io_snapshot();
+    env.set_stack(entry.chain.clone());
+    env.restore_io(entry.io.clone());
+    let outcome = (|| {
+        if let Some(cond) = &entry.spec.condition {
+            match env.eval(cond) {
+                Ok(value) => {
+                    if !is_truthy(value) {
+                        return AttemptOutcome::Done(None);
+                    }
+                }
+                Err(message) => {
+                    return if is_deferrable_failure(&message) {
+                        AttemptOutcome::Retry(entry.clone(), message)
+                    } else {
+                        AttemptOutcome::Fail(entry.clone(), message)
+                    };
+                }
+            }
+        }
+        match eval_instance(&entry.spec, data, entry.limit, env, types, stack) {
+            Ok(Some(mut decoded)) => {
+                apply_enum_labels(&entry.spec, &mut decoded);
+                apply_valid(&entry.spec, &mut decoded);
+                bind_field(env, &entry.spec, &decoded);
+                AttemptOutcome::Done(Some(decoded))
+            }
+            Ok(None) => AttemptOutcome::Done(None),
+            Err(message) => {
+                if is_deferrable_failure(&message) {
+                    AttemptOutcome::Retry(entry.clone(), message)
+                } else {
+                    AttemptOutcome::Fail(entry.clone(), message)
+                }
+            }
+        }
+    })();
+    env.set_stack(saved_stack);
+    env.restore_io(saved_io);
+    outcome
+}
+
+/// Retry deferred instances whose declaring scope is at or below the
+/// current scope, inserting successes into the (partial) tree `out`.
+/// At the final flush, still-failing instances that were actually
+/// referenced (or cycled) become error nodes; unreferenced failures are
+/// dropped silently, matching Kaitai's never-evaluated lazy instances.
+fn flush_deferred(
+    env: &mut Env,
+    data: &[u8],
+    types: &HashMap<String, TypeDef>,
+    stack: &mut EvalCtx,
+    out: &mut Vec<FieldNode>,
+    final_flush: bool,
+) {
+    let mut progress = true;
+    while progress {
+        progress = false;
+        let mut i = 0;
+        while i < stack.deferred.len() {
+            let current = env.scope_id();
+            let entry = stack.deferred[i].clone();
+            let Some(from) = entry.chain.iter().position(|id| *id == current) else {
+                i += 1;
+                continue;
+            };
+            let segments = path_segments(env, &entry.chain, from);
+            if !path_resolvable(out, &segments) {
+                i += 1;
+                continue;
+            }
+            let entry = stack.deferred.remove(i);
+            match try_deferred_instance(entry, data, types, env, stack) {
+                AttemptOutcome::Done(Some(decoded)) => {
+                    if let Some(children) = descend_into_mut(out, &segments) {
+                        children.push(decoded);
+                    }
+                    progress = true;
+                }
+                AttemptOutcome::Done(None) => {
+                    progress = true;
+                }
+                AttemptOutcome::Retry(mut e, message) => {
+                    e.message = message;
+                    stack.deferred.insert(i, e);
+                    i += 1;
+                }
+                AttemptOutcome::Fail(e, message) => {
+                    if !final_flush {
+                        stack.deferred.insert(i, e);
+                        i += 1;
+                        continue;
+                    }
+                    let scope = *e.chain.last().unwrap_or(&0);
+                    let referenced = env.lazy_referenced(scope, &e.spec.name)
+                        || message.contains("instance cycle");
+                    if referenced {
+                        let mut failed = node(&e.spec, 0, 0, None, Vec::new());
+                        failed.error = Some(message);
+                        if let Some(children) = descend_into_mut(out, &segments) {
+                            children.push(failed);
+                        }
+                    }
+                    progress = true;
+                }
+            }
+        }
+    }
+}
 /// Try to evaluate pending instances whose dependencies are already bound.
 /// Expressions that reference an unknown name are left pending and retried
 /// before the next seq field; other failures become node-level errors.
@@ -1145,7 +1380,7 @@ fn eval_ready_instances(
     limit: u64,
     env: &mut Env,
     types: &HashMap<String, TypeDef>,
-    stack: &mut Vec<(String, u64)>,
+    stack: &mut EvalCtx,
 ) {
     let mut progress = true;
     while progress {
@@ -1161,7 +1396,7 @@ fn eval_ready_instances(
                             continue;
                         }
                     }
-                    Err(message) if message.contains("unknown identifier") => {
+                    Err(message) if is_deferrable_failure(&message) => {
                         i += 1;
                         continue;
                     }
@@ -1189,7 +1424,7 @@ fn eval_ready_instances(
                     pending.remove(i);
                     progress = true;
                 }
-                Err(message) if message.contains("unknown identifier") => i += 1,
+                Err(message) if is_deferrable_failure(&message) => i += 1,
                 Err(message) => {
                     let mut failed = node(&pending[i], 0, 0, None, Vec::new());
                     failed.error = Some(message);
@@ -1203,15 +1438,17 @@ fn eval_ready_instances(
 }
 
 /// Evaluate the `instances:` of a scope after its `seq`, appending one node
-/// per instance. A failing instance becomes a node-level error, not a scope
-/// failure, so unrelated instances still decode.
+/// per instance. A failure that only lacks a not-yet-decoded dependency is
+/// deferred (lazy Kaitai semantics) instead of becoming an error node; a
+/// permanent failure becomes a node-level error, not a scope failure, so
+/// unrelated instances still decode.
 fn eval_instances(
     instances: &[FieldSpec],
     data: &[u8],
     limit: u64,
     env: &mut Env,
     types: &HashMap<String, TypeDef>,
-    stack: &mut Vec<(String, u64)>,
+    stack: &mut EvalCtx,
     out: &mut Vec<FieldNode>,
 ) {
     for spec in instances {
@@ -1221,6 +1458,16 @@ fn eval_instances(
                     if !is_truthy(value) {
                         continue;
                     }
+                }
+                Err(message) if is_deferrable_failure(&message) => {
+                    stack.deferred.push(DeferredInstance {
+                        spec: spec.clone(),
+                        chain: env.stack_ids(),
+                        io: env.io_snapshot(),
+                        limit,
+                        message,
+                    });
+                    continue;
                 }
                 Err(message) => {
                     let mut failed = node(spec, 0, 0, None, Vec::new());
@@ -1238,6 +1485,15 @@ fn eval_instances(
                 out.push(decoded);
             }
             Ok(None) => {}
+            Err(message) if is_deferrable_failure(&message) => {
+                stack.deferred.push(DeferredInstance {
+                    spec: spec.clone(),
+                    chain: env.stack_ids(),
+                    io: env.io_snapshot(),
+                    limit,
+                    message,
+                });
+            }
             Err(message) => {
                 let mut failed = node(spec, 0, 0, None, Vec::new());
                 failed.error = Some(message);
@@ -1254,7 +1510,7 @@ fn eval_instances(
 /// value carries the offset/length of the field it was decoded from.
 /// `_parent._io` approximates the parent as the current substream (parent
 /// scopes share the enclosing stream in this engine).
-fn resolve_io_handle(src: &str, env: &Env) -> Result<(u64, Option<u64>), String> {
+fn resolve_io_handle(src: &str, env: &mut Env) -> Result<(u64, Option<u64>), String> {
     let s = src.trim();
     if s == "_io" {
         return Ok((env.io_base(), Some(env.size())));
@@ -1287,10 +1543,18 @@ fn eval_instance(
     limit: u64,
     env: &mut Env,
     types: &HashMap<String, TypeDef>,
-    stack: &mut Vec<(String, u64)>,
+    stack: &mut EvalCtx,
 ) -> Result<Option<FieldNode>, String> {
     if let Kind::Value(expr) = &spec.kind {
-        let value = env.eval(expr)?;
+        // Go through the lazy registry (fresh: template retries must see
+        // dependencies decoded since a cached failure) so cycles are
+        // detected and reported from this instance.
+        let scope = env.scope_id();
+        let value = if env.lazy_contains(scope, &spec.name) {
+            env.resolve_lazy_fresh(scope, &spec.name, false)?
+        } else {
+            env.eval(expr)?
+        };
         let mut decoded = node(spec, 0, 0, expr_to_template(&value), Vec::new());
         decoded.type_name = "instance".to_string();
         env.set(&spec.name, value);
@@ -1348,7 +1612,7 @@ fn eval_scope(
     limit: u64,
     env: &mut Env,
     types: &HashMap<String, TypeDef>,
-    stack: &mut Vec<(String, u64)>,
+    stack: &mut EvalCtx,
 ) -> (Vec<FieldNode>, u64, Option<(String, String)>) {
     let mut out = Vec::new();
     let mut cursor = start;
@@ -1357,6 +1621,16 @@ fn eval_scope(
     // (GIF's local_color_table uses `color_table_size` from earlier flags).
     let mut pending: Vec<FieldSpec> = instances.to_vec();
     let mut instance_nodes: Vec<FieldNode> = Vec::new();
+    // Register every instance lazily in this scope: `value:` instances
+    // resolve on first expression reference (Env), typed ones via the
+    // deferred queue; both are evaluated here only when ready (below).
+    for spec in instances {
+        match &spec.kind {
+            Kind::Value(expr) => env.define_lazy_value(&spec.name, expr.clone()),
+            Kind::Unsupported(_) => {}
+            _ => env.define_lazy_template(&spec.name),
+        }
+    }
     // Bits consumed inside the byte at `cursor` by a run of bN fields.
     let mut bit = 0u64;
     for spec in fields {
@@ -1400,6 +1674,7 @@ fn eval_scope(
             env.set(&spec.name, ExprValue::Int(value as i128));
             env.set_size(&spec.name, (*n as u64).div_ceil(8));
             out.push(decoded);
+            flush_deferred(env, data, types, stack, &mut out, false);
             bit += *n as u64;
             if bit % 8 == 0 {
                 cursor += bit / 8;
@@ -1419,6 +1694,10 @@ fn eval_scope(
                 apply_valid(spec, &mut decoded);
                 out.push(decoded);
                 cursor = next;
+                // A just-bound field may unblock instances deferred from
+                // this scope's subtrees (e.g. `_parent.x` conditions).
+                flush_deferred(env, data, types, stack, &mut out, false);
+                env.set_pos(cursor);
             }
             Err((mut partial, message)) => {
                 if partial.error.is_none() {
@@ -1437,6 +1716,7 @@ fn eval_scope(
     }
     eval_instances(&pending, data, limit, env, types, stack, &mut instance_nodes);
     out.extend(instance_nodes);
+    flush_deferred(env, data, types, stack, &mut out, false);
     (out, cursor.saturating_sub(start), None)
 }
 
@@ -1468,7 +1748,7 @@ fn byte_span(
     offset: u64,
     data: &[u8],
     limit: u64,
-    env: &Env,
+    env: &mut Env,
 ) -> Result<(u64, usize), String> {
     let at = (offset.min(limit).min(data.len() as u64)) as usize;
     let avail = (limit.min(data.len() as u64)).saturating_sub(offset) as usize;
@@ -1506,7 +1786,7 @@ fn eval_field(
     limit: u64,
     env: &mut Env,
     types: &HashMap<String, TypeDef>,
-    stack: &mut Vec<(String, u64)>,
+    stack: &mut EvalCtx,
 ) -> Result<(FieldNode, u64), (FieldNode, String)> {
     if spec.repeat_until.is_some() {
         return eval_repeat_until(spec, offset, data, limit, env, types, stack);
@@ -1874,7 +2154,7 @@ fn eval_field(
 }
 
 /// The `size:` bound of a user/switch field, when declared.
-fn spec_bound_size(spec: &FieldSpec, env: &Env) -> Result<Option<u64>, String> {
+fn spec_bound_size(spec: &FieldSpec, env: &mut Env) -> Result<Option<u64>, String> {
     match &spec.size {
         Some(count) => resolve_count(count, env).map(Some),
         None => Ok(None),
@@ -1894,7 +2174,7 @@ fn eval_repeat_until(
     limit: u64,
     env: &mut Env,
     types: &HashMap<String, TypeDef>,
-    stack: &mut Vec<(String, u64)>,
+    stack: &mut EvalCtx,
 ) -> Result<(FieldNode, u64), (FieldNode, String)> {
     let until = spec
         .repeat_until
@@ -1975,7 +2255,7 @@ fn eval_repeat_span(
     limit: u64,
     env: &mut Env,
     types: &HashMap<String, TypeDef>,
-    stack: &mut Vec<(String, u64)>,
+    stack: &mut EvalCtx,
 ) -> Result<(FieldNode, u64), (FieldNode, String)> {
     let count = spec
         .repeat_count
@@ -2025,7 +2305,7 @@ fn eval_repeat_eos_span(
     limit: u64,
     env: &mut Env,
     types: &HashMap<String, TypeDef>,
-    stack: &mut Vec<(String, u64)>,
+    stack: &mut EvalCtx,
 ) -> Result<(FieldNode, u64), (FieldNode, String)> {
     let total = limit.min(data.len() as u64);
     let mut single = spec.clone();
@@ -2094,7 +2374,7 @@ fn choose_switch_case<'a>(value: &ExprValue, arms: &'a [SwitchArm]) -> Option<&'
 }
 
 /// Evaluate positional type arguments in the caller scope.
-fn eval_type_params(params: &[Expr], env: &Env) -> Result<Vec<ExprValue>, String> {
+fn eval_type_params(params: &[Expr], env: &mut Env) -> Result<Vec<ExprValue>, String> {
     params.iter().map(|e| env.eval(e)).collect()
 }
 
@@ -2121,7 +2401,7 @@ fn eval_user_type(
     limit: u64,
     env: &mut Env,
     types: &HashMap<String, TypeDef>,
-    stack: &mut Vec<(String, u64)>,
+    stack: &mut EvalCtx,
     call_args: &[ExprValue],
     bound_size: Option<u64>,
 ) -> Result<(FieldNode, u64), (FieldNode, String)> {
@@ -2130,7 +2410,7 @@ fn eval_user_type(
     // Re-entering a type at a *different* offset is legitimate (pos-jump
     // instances like ZIP's local_header or ELF next-entry chains); the
     // same type at the same offset would loop forever.
-    if stack.iter().any(|(n, o)| n == name && *o == offset) || stack.len() >= 32 {
+    if stack.stack.iter().any(|(n, o)| n == name && *o == offset) || stack.stack.len() >= 32 {
         return fail(
             node(spec, offset, 0, None, Vec::new()),
             format!("recursive type '{name}' is not supported"),
@@ -2180,11 +2460,11 @@ fn eval_user_type(
             if let Some(n) = bound_size {
                 env.push_io(n, cursor);
             }
-            env.push();
+            env.push_named(&spec.name);
             env.set("_index", ExprValue::Int(i as i128));
             bind_type_params(env, &body.params, call_args);
             env.set_pos(cursor);
-            stack.push((name.to_string(), cursor));
+            stack.stack.push((name.to_string(), cursor));
             let (children, used, failure) = eval_scope(
                 &body.fields,
                 &body.instances,
@@ -2195,7 +2475,7 @@ fn eval_user_type(
                 types,
                 stack,
             );
-            stack.pop();
+            stack.stack.pop();
             env.pop();
             if bound_size.is_some() {
                 env.pop_io();
@@ -2227,11 +2507,11 @@ fn eval_user_type(
             if let Some(n) = bound_size {
                 env.push_io(n, elem_offset);
             }
-            env.push();
+            env.push_named(&spec.name);
             env.set("_index", ExprValue::Int(i as i128));
             bind_type_params(env, &body.params, call_args);
             env.set_pos(elem_offset);
-            stack.push((name.to_string(), elem_offset));
+            stack.stack.push((name.to_string(), elem_offset));
             let (children, used, failure) = eval_scope(
                 &body.fields,
                 &body.instances,
@@ -2242,7 +2522,7 @@ fn eval_user_type(
                 types,
                 stack,
             );
-            stack.pop();
+            stack.stack.pop();
             env.pop();
             if bound_size.is_some() {
                 env.pop_io();
@@ -2262,9 +2542,9 @@ fn eval_user_type(
             container.children.push(child);
         }
     } else {
-        env.push();
+        env.push_named(&spec.name);
         bind_type_params(env, &body.params, call_args);
-        stack.push((name.to_string(), offset));
+        stack.stack.push((name.to_string(), offset));
         let (children, used, failure) = eval_scope(
             &body.fields,
             &body.instances,
@@ -2281,10 +2561,10 @@ fn eval_user_type(
         if let Some((field, msg)) = failure {
             let msg = format!("{field}: {msg}");
             container.error = Some(msg.clone());
-            stack.pop();
+            stack.stack.pop();
             return fail(container, msg);
         }
-        stack.pop();
+        stack.stack.pop();
     }
     let next = offset + container.len;
     Ok((container, next))
