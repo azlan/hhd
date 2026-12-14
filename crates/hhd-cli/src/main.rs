@@ -6,13 +6,14 @@
 //!   hhd-cli find <file> <hex-pattern>        offsets of all matches
 //!   hhd-cli stats <file>                     byte histogram summary + entropy
 //!   hhd-cli dump <file> [bytes-per-row]      hex dump to stdout
-//!   hhd-cli template <file> <template-file>  decode a binary with a template DSL
+//!   hhd-cli template <file> <template-file>  decode a binary with a template (.ksy or DSL)
 
 use hhd_core::checksum::{byte_frequencies, compute, compute_all, entropy, ChecksumAlgo};
 use hhd_core::document::HexDocument;
 use hhd_core::inspector::{inspect, Endian};
 use hhd_core::search::{find_all_from, format_hex_dump, parse_hex_pattern};
-use hhd_core::template::{parse_template, FieldNode, TemplateValue};
+use hhd_core::template::{parse_template, FieldNode, Template, TemplateValue};
+use hhd_core::parse_ksy;
 
 fn algo_by_name(name: &str) -> Option<ChecksumAlgo> {
     let n = name.to_ascii_lowercase().replace('-', "").replace('_', "");
@@ -61,16 +62,23 @@ fn format_value(value: &TemplateValue, type_name: &str) -> String {
         TemplateValue::Int(v) => format!("{v}"),
         TemplateValue::Float(v) => format!("{v}"),
         TemplateValue::Bytes(bytes) => {
-            let mut out = bytes
+            let mut hex = bytes
                 .iter()
                 .take(32)
                 .map(|b| format!("{b:02X}"))
                 .collect::<Vec<_>>()
                 .join(" ");
             if bytes.len() > 32 {
-                out.push_str(" ...");
+                hex.push_str(" ...");
             }
-            out
+            if matches!(type_name, "str" | "strz") {
+                if let Ok(text) = std::str::from_utf8(bytes) {
+                    if text.chars().all(|c| !c.is_control()) {
+                        return format!("\"{text}\" [{hex}]");
+                    }
+                }
+            }
+            hex
         }
     }
 }
@@ -105,7 +113,8 @@ fn main() {
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("");
     let usage: fn() -> ! = || {
         eprintln!("usage: hhd-cli <info|checksum|find|stats|dump|template> <file> [args...]");
-        eprintln!("       hhd-cli template <file> <template-file>");
+        eprintln!("       hhd-cli template <file> <template.ksy|template-file>");
+        eprintln!("       A .ksy suffix selects the Kaitai Struct front-end; otherwise the DSL is used.");
         std::process::exit(2);
     };
     let path = match args.get(2) {
@@ -175,7 +184,15 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            let tpl = match parse_template(&src) {
+            let is_ksy = template_path
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("ksy"));
+            let parsed: Result<Template, _> = if is_ksy {
+                parse_ksy(&src)
+            } else {
+                parse_template(&src)
+            };
+            let tpl = match parsed {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("template error at line {}: {}", e.line, e.message);

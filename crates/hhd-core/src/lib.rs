@@ -11,15 +11,18 @@ pub mod copyas;
 pub mod document;
 pub mod encoding;
 pub mod encoding_tables;
+pub mod expr;
 pub mod filetools;
 pub mod formats;
 pub mod inspector;
+pub mod ksy;
 pub mod process;
 pub mod search;
 pub mod template;
 
 pub use checksum::{ChecksumAlgo};
 pub use copyas::CopyAsFormat;
+pub use ksy::parse_ksy;
 pub use search::FloatKind;
 pub use template::{FieldNode, Template, TemplateError, TemplateTree, TemplateValue};
 pub use document::{ByteInfo, DocError, HexDocument, Offset, OffsetBase};
