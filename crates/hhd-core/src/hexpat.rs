@@ -6791,6 +6791,35 @@ mod tests {
     }
 
     #[test]
+    fn placed_view_failure_does_not_stop_the_scope() {
+        let data = [0x11u8, 0x22, 0x33];
+        fn top<'a>(tree: &'a crate::template::TemplateTree, name: &str) -> &'a FieldNode {
+            tree.fields.iter().find(|f| f.name == name).unwrap()
+        }
+        // Placement past EOF fails inside the placed view, but the view
+        // restores the cursor, so the next field still decodes.
+        let src = "struct Inner { u8 x; };
+u8 a;
+Inner p @ 0x10;
+u8 b;
+";
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert_eq!(top(&tree, "a").value, Some(TemplateValue::UInt(0x11)));
+        assert!(top(&tree, "p").error.is_some());
+        assert_eq!(top(&tree, "b").value, Some(TemplateValue::UInt(0x22)));
+        assert_eq!(tree.consumed, 2);
+        // An inner expression error inside a placed view behaves the same.
+        let src = "struct Inner2 { u8 arr[missing]; };
+u8 a;
+Inner2 p @ 0;
+u8 b;
+";
+        let tree = parse_hexpat(src).unwrap().apply(&data);
+        assert!(top(&tree, "p").error.is_some());
+        assert_eq!(top(&tree, "b").value, Some(TemplateValue::UInt(0x22)));
+    }
+
+    #[test]
     fn top_level_fields_decode_sequentially() {
         let src = "u8 a;\n u16 b[0x2];\n char tag[2];\n";
         let mut data = vec![1u8];
@@ -7790,14 +7819,19 @@ Rec r;
         let tree = parse_hexpat("u8 a;\n u32 b @ 0x40;\n u8 c;\n")
             .unwrap()
             .apply(&[1, 2, 3, 4]);
-        assert_eq!(tree.fields.len(), 2, "c must not be decoded");
+        // A failed placed view does not stop the scope (ImHex isolates
+        // pattern errors): c decodes right after a.
+        assert_eq!(tree.fields.len(), 3, "c must still be decoded");
         let b = &tree.fields[1];
         assert_eq!(b.name, "b");
         assert_eq!(b.offset, 0x40);
         assert_eq!(b.len, 0);
         assert!(b.error.as_deref().is_some_and(|e| e.contains("out of bounds")), "{:?}", b.error);
-        assert_eq!(tree.errors.len(), 1);
-        assert!(tree.errors[0].contains("b"), "{:?}", tree.errors);
+        let c = &tree.fields[2];
+        assert_eq!(c.name, "c");
+        assert_eq!(c.offset, 1);
+        assert_eq!(c.value, Some(TemplateValue::UInt(2)));
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
 
         // Partially out of bounds uses the usual read error shape.
         let tree = parse_hexpat("u16 x @ 3;\n").unwrap().apply(&[1, 2, 3, 4]);

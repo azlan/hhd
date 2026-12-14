@@ -1869,11 +1869,15 @@ fn eval_scope(
           // size, so the cursor is restored); at the top level the cursor
           // advances past the placed field. Overlays never advance.
         let mut restore_to: Option<u64> = None;
+        // Cursor to restore if a placed view fails: a failed view
+        // decodes nothing, so it must not move the sequential cursor.
+        let mut place_base = cursor;
         if let Some(place) = &spec.place {
             if bit > 0 {
                 cursor += (bit + 7) / 8;
                 bit = 0;
             }
+            place_base = cursor;
             if spec.overlay || env.in_struct() {
                 restore_to = Some(cursor);
             }
@@ -1888,23 +1892,17 @@ fn eval_scope(
                         "out of bounds: placement at 0x{target:08X} is past the end of the stream (limit 0x{bound:08X})"
                     );
                     let mut failed = node(spec, target, 0, None, Vec::new());
-                    failed.error = Some(message.clone());
+                    failed.error = Some(message);
                     out.push(failed);
-                    return (
-                        out,
-                        cursor.saturating_sub(start),
-                        Some((spec.name.clone(), message)),
-                    );
+                    // A failed placed view must not stop sequential
+                    // decoding: the cursor has not moved.
+                    continue;
                 }
                 Err(message) => {
                     let mut failed = node(spec, cursor, 0, None, Vec::new());
-                    failed.error = Some(message.clone());
+                    failed.error = Some(message);
                     out.push(failed);
-                    return (
-                        out,
-                        cursor.saturating_sub(start),
-                        Some((spec.name.clone(), message)),
-                    );
+                    continue;
                 }
             }
             env.set_pos(cursor);
@@ -1974,6 +1972,13 @@ fn eval_scope(
                 apply_valid(spec, &mut partial);
                 let name = partial.name.clone();
                 out.push(partial);
+                if spec.place.is_some() {
+                    // A placed view decodes at a calculated offset and
+                    // restores the cursor, so its failure cannot corrupt
+                    // sequential decoding: keep going like ImHex does.
+                    cursor = place_base;
+                    continue;
+                }
                 return (out, cursor.saturating_sub(start), Some((name, message)));
             }
         }
