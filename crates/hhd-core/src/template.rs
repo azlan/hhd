@@ -1,0 +1,1118 @@
+//! Declarative binary-format templates: a small line-oriented DSL (Kaitai-inspired)
+//! plus a cursor-based evaluator that turns a byte slice into a field tree.
+//! Parsing and decoding live entirely in the backend; frontends only render the
+//! resulting field tree if they choose to.
+
+use crate::inspector::Endian;
+use std::collections::HashMap;
+use std::fmt;
+
+/// A scalar or byte-string value decoded for a field.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TemplateValue {
+    UInt(u64),
+    Int(i64),
+    Float(f64),
+    Bytes(Vec<u8>),
+}
+
+/// One decoded field. Arrays have a node for the whole array plus one child
+/// node per element; user types have one child node per field of the struct.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldNode {
+    pub name: String,
+    pub type_name: String,
+    pub offset: u64,
+    pub len: u64,
+    pub value: Option<TemplateValue>,
+    pub children: Vec<FieldNode>,
+    pub error: Option<String>,
+}
+
+/// Result of applying a template to a byte slice.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemplateTree {
+    pub fields: Vec<FieldNode>,
+    /// Bytes consumed by successfully decoded fields at the top level.
+    pub consumed: u64,
+    /// Human-readable messages for scopes that stopped early (out of bounds).
+    pub errors: Vec<String>,
+}
+
+/// A parse-time error, carrying the 1-based source line where possible.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateError {
+    pub line: usize,
+    pub message: String,
+}
+
+impl fmt::Display for TemplateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "line {}: {}", self.line, self.message)
+    }
+}
+impl std::error::Error for TemplateError {}
+
+// -- parsed representation -------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Prim {
+    UInt(usize),
+    Int(usize),
+    Float(usize),
+}
+
+impl Prim {
+    fn size(self) -> usize {
+        match self {
+            Self::UInt(n) | Self::Int(n) | Self::Float(n) => n,
+        }
+    }
+    fn is_uint(self) -> bool {
+        matches!(self, Self::UInt(_))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Count {
+    Literal(u64),
+    Field(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Kind {
+    Prim(Prim, Endian),
+    Bytes(Count),
+    User(String),
+}
+
+#[derive(Debug, Clone)]
+struct FieldSpec {
+    name: String,
+    /// Expression as written in the template, e.g. "u1[4]" or "f8le".
+    type_name: String,
+    kind: Kind,
+    /// Present for `T[n]` arrays (not for `bytes[n]`, whose count is in Kind).
+    count: Option<Count>,
+    line: usize,
+}
+
+#[derive(Debug, Default)]
+struct Scope {
+    specs: Vec<FieldSpec>,
+    /// Every field name, mapped to whether it is a plain unsigned integer
+    /// (the only kind usable as an array count).
+    uint_names: HashMap<String, bool>,
+}
+
+impl Scope {
+    fn add(&mut self, spec: FieldSpec) {
+        let is_uint = spec.count.is_none() && matches!(spec.kind, Kind::Prim(p, _) if p.is_uint());
+        self.uint_names.insert(spec.name.clone(), is_uint);
+        self.specs.push(spec);
+    }
+}
+
+#[derive(Debug)]
+struct UserType {
+    name: String,
+    scope: Scope,
+}
+
+/// A parsed template, ready to be applied to any byte slice.
+#[derive(Debug, Clone)]
+pub struct Template {
+    id: Option<String>,
+    endian: Endian,
+    fields: Vec<FieldSpec>,
+    types: HashMap<String, Vec<FieldSpec>>,
+}
+
+impl Template {
+    /// Informational template id from `meta: id:`, if present.
+    pub fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    /// Endianness used by fields without an explicit suffix (little by default).
+    pub fn endian(&self) -> Endian {
+        self.endian
+    }
+
+    /// Decode `data` from offset 0. Failures keep the fields decoded so far
+    /// and stop the affected scope; no field ever indexes out of bounds.
+    pub fn apply(&self, data: &[u8]) -> TemplateTree {
+        let mut vars = HashMap::new();
+        let mut stack = Vec::new();
+        let (fields, consumed, failure) =
+            eval_scope(&self.fields, data, 0, &mut vars, &self.types, &mut stack);
+        let errors = failure
+            .map(|(name, msg)| format!("{name}: {msg}"))
+            .into_iter()
+            .collect();
+        TemplateTree {
+            fields,
+            consumed,
+            errors,
+        }
+    }
+}
+
+fn parse_err(line: usize, msg: impl Into<String>) -> TemplateError {
+    TemplateError {
+        line,
+        message: msg.into(),
+    }
+}
+
+fn is_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn indent_of(s: &str) -> usize {
+    s.chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .map(|c| if c == '\t' { 2 } else { 1 })
+        .sum()
+}
+
+fn parse_count(token: &str, line: usize) -> Result<Count, TemplateError> {
+    if let Some(hex) = token
+        .strip_prefix("0x")
+        .or_else(|| token.strip_prefix("0X"))
+    {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(parse_err(
+                line,
+                format!("invalid hexadecimal count '{token}'"),
+            ));
+        }
+        u64::from_str_radix(hex, 16)
+            .map(Count::Literal)
+            .map_err(|_| parse_err(line, format!("count '{token}' is too large")))
+    } else if !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()) {
+        token
+            .parse::<u64>()
+            .map(Count::Literal)
+            .map_err(|_| parse_err(line, format!("count '{token}' is too large")))
+    } else if is_ident(token) {
+        Ok(Count::Field(token.to_string()))
+    } else {
+        // Covers negative literals like `[-1]` and malformed expressions.
+        Err(parse_err(line, format!("invalid array count '{token}'")))
+    }
+}
+
+fn split_array_expr(expr: &str, line: usize) -> Result<(&str, Option<Count>), TemplateError> {
+    match expr.find('[') {
+        None => Ok((expr, None)),
+        Some(open) => {
+            if !expr.ends_with(']')
+                || expr[..open].contains(']')
+                || expr[open + 1..expr.len() - 1].contains('[')
+            {
+                return Err(parse_err(
+                    line,
+                    format!("malformed type expression '{expr}'"),
+                ));
+            }
+            let base = &expr[..open];
+            let count = &expr[open + 1..expr.len() - 1];
+            if base.is_empty() || count.is_empty() {
+                return Err(parse_err(
+                    line,
+                    format!("malformed type expression '{expr}'"),
+                ));
+            }
+            Ok((base, Some(parse_count(count, line)?)))
+        }
+    }
+}
+
+fn parse_prim(base: &str, line: usize, default: Endian) -> Result<Option<Kind>, TemplateError> {
+    let first = base.as_bytes().first().copied();
+    if !matches!(first, Some(b'u' | b's' | b'f')) {
+        return Ok(None);
+    }
+    let rest = &base[1..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        // Names like "frame" or "settings" merely start with a primitive
+        // letter; without a size digit they are user-defined types.
+        return Ok(None);
+    }
+    let size: usize = digits
+        .parse()
+        .map_err(|_| parse_err(line, format!("unknown type '{base}'")))?;
+    if !matches!(size, 1 | 2 | 4 | 8) {
+        return Err(parse_err(line, format!("unknown type '{base}'")));
+    }
+    let suffix = &rest[digits.len()..];
+    let endian = match suffix {
+        "" => default,
+        "le" => Endian::Little,
+        "be" => Endian::Big,
+        _ => return Err(parse_err(line, format!("unknown type '{base}'"))),
+    };
+    let prim = match first {
+        Some(b'u') => Prim::UInt(size),
+        Some(b's') => Prim::Int(size),
+        Some(b'f') if size == 4 || size == 8 => Prim::Float(size),
+        _ => return Err(parse_err(line, format!("unknown type '{base}'"))),
+    };
+    if size == 1 && !suffix.is_empty() {
+        return Err(parse_err(line, format!("type '{base}' has no endianness")));
+    }
+    Ok(Some(Kind::Prim(prim, endian)))
+}
+
+fn parse_field(
+    text: &str,
+    line: usize,
+    default_endian: Endian,
+    scope: &Scope,
+) -> Result<FieldSpec, TemplateError> {
+    let body = text
+        .strip_prefix('-')
+        .ok_or_else(|| parse_err(line, format!("field must start with '-': '{text}'")))?;
+    if !body.is_ascii() {
+        return Err(parse_err(line, "template lines must be ASCII"));
+    }
+    let mut parts = body.split_whitespace();
+    let expr = parts
+        .next()
+        .ok_or_else(|| parse_err(line, format!("field is missing a type: '{text}'")))?;
+    let name = parts
+        .next()
+        .ok_or_else(|| parse_err(line, format!("field is missing a name: '{text}'")))?;
+    if parts.next().is_some() {
+        return Err(parse_err(line, format!("malformed field line: '{text}'")));
+    }
+    if !is_ident(name) {
+        return Err(parse_err(line, format!("invalid field name '{name}'")));
+    }
+    if scope.uint_names.contains_key(name) {
+        return Err(parse_err(
+            line,
+            format!("duplicate field name '{name}' in this scope"),
+        ));
+    }
+
+    let (base, count) = split_array_expr(expr, line)?;
+    if let Some(Count::Field(reference)) = &count {
+        match scope.uint_names.get(reference) {
+            None => {
+                return Err(parse_err(
+                    line,
+                    format!("array count references unknown field '{reference}'"),
+                ))
+            }
+            Some(false) => {
+                return Err(parse_err(
+                    line,
+                    format!("array count field '{reference}' is not an unsigned integer"),
+                ))
+            }
+            Some(true) => {}
+        }
+    }
+    let kind = if base == "bytes" {
+        Kind::Bytes(
+            count
+                .clone()
+                .ok_or_else(|| parse_err(line, "bytes requires a count: use bytes[n]"))?,
+        )
+    } else {
+        parse_prim(base, line, default_endian)?.unwrap_or_else(|| Kind::User(base.to_string()))
+    };
+    let is_bytes = matches!(kind, Kind::Bytes(_));
+    Ok(FieldSpec {
+        name: name.to_string(),
+        type_name: expr.to_string(),
+        kind,
+        count: if is_bytes { None } else { count },
+        line,
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Ctx {
+    Meta,
+    Seq,
+    Types,
+    Type(usize),
+    TypeSeq(usize),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Frame {
+    indent: usize,
+    ctx: Ctx,
+}
+
+fn split_kv(text: &str, line: usize) -> Result<(&str, &str), TemplateError> {
+    let (key, value) = text
+        .split_once(':')
+        .ok_or_else(|| parse_err(line, format!("expected 'key: value', found '{text}'")))?;
+    Ok((key.trim(), value.trim()))
+}
+
+/// Parse the template DSL. Comments start with `#` (whole line or trailing),
+/// blank lines are ignored, and nesting is 2 spaces per level (extra spaces
+/// are tolerated).
+pub fn parse_template(src: &str) -> Result<Template, TemplateError> {
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut id = None;
+    let mut endian = Endian::Little;
+    let mut root = Scope::default();
+    let mut types: Vec<UserType> = Vec::new();
+    let mut type_names: HashMap<String, usize> = HashMap::new();
+
+    for (index, raw) in src.lines().enumerate() {
+        let line = index + 1;
+        let before_comment = raw.split_once('#').map_or(raw, |(before, _)| before);
+        let text = before_comment.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if !text.is_ascii() {
+            return Err(parse_err(line, "template lines must be ASCII"));
+        }
+        let indent = indent_of(before_comment);
+        while frames.last().is_some_and(|f| indent <= f.indent) {
+            frames.pop();
+        }
+        let ctx = frames.last().map(|f| f.ctx);
+        match ctx {
+            None => match text {
+                "meta:" => frames.push(Frame {
+                    indent,
+                    ctx: Ctx::Meta,
+                }),
+                "seq:" => frames.push(Frame {
+                    indent,
+                    ctx: Ctx::Seq,
+                }),
+                "types:" => frames.push(Frame {
+                    indent,
+                    ctx: Ctx::Types,
+                }),
+                other => {
+                    return Err(parse_err(
+                        line,
+                        format!("expected 'meta:', 'seq:' or 'types:', found '{other}'"),
+                    ))
+                }
+            },
+            Some(Ctx::Meta) => {
+                let (key, value) = split_kv(text, line)?;
+                match key {
+                    "id" => {
+                        if value.is_empty() {
+                            return Err(parse_err(line, "meta id cannot be empty"));
+                        }
+                        id = Some(value.to_string());
+                    }
+                    "endian" => {
+                        endian = match value.to_ascii_lowercase().as_str() {
+                            "le" => Endian::Little,
+                            "be" => Endian::Big,
+                            _ => {
+                                return Err(parse_err(
+                                    line,
+                                    format!(
+                                        "invalid meta endian '{value}' (expected 'le' or 'be')"
+                                    ),
+                                ))
+                            }
+                        };
+                    }
+                    other => return Err(parse_err(line, format!("unknown meta key '{other}'"))),
+                }
+            }
+            Some(Ctx::Seq) => {
+                let spec = parse_field(text, line, endian, &root)?;
+                root.add(spec);
+            }
+            Some(Ctx::Types) => {
+                let name = text.strip_suffix(':').ok_or_else(|| {
+                    parse_err(
+                        line,
+                        format!("expected type declaration 'name:', found '{text}'"),
+                    )
+                })?;
+                if !is_ident(name) {
+                    return Err(parse_err(line, format!("invalid type name '{name}'")));
+                }
+                if name == "bytes" {
+                    return Err(parse_err(
+                        line,
+                        "type name 'bytes' is reserved for the raw-bytes builtin",
+                    ));
+                }
+                if type_names.contains_key(name) {
+                    return Err(parse_err(line, format!("duplicate type name '{name}'")));
+                }
+                type_names.insert(name.to_string(), types.len());
+                types.push(UserType {
+                    name: name.to_string(),
+                    scope: Scope::default(),
+                });
+                frames.push(Frame {
+                    indent,
+                    ctx: Ctx::Type(types.len() - 1),
+                });
+            }
+            Some(Ctx::Type(idx)) => {
+                if text != "seq:" {
+                    return Err(parse_err(
+                        line,
+                        format!(
+                            "expected 'seq:' in type '{}', found '{text}'",
+                            types[idx].name
+                        ),
+                    ));
+                }
+                frames.push(Frame {
+                    indent,
+                    ctx: Ctx::TypeSeq(idx),
+                });
+            }
+            Some(Ctx::TypeSeq(idx)) => {
+                let spec = parse_field(text, line, endian, &types[idx].scope)?;
+                types[idx].scope.add(spec);
+            }
+        }
+    }
+
+    // User types may be declared after the seq that references them, so check
+    // all references only once every line has been seen.
+    for spec in std::iter::once(&root)
+        .chain(types.iter().map(|t| &t.scope))
+        .flat_map(|scope| scope.specs.iter())
+    {
+        if let Kind::User(name) = &spec.kind {
+            if !type_names.contains_key(name) {
+                return Err(parse_err(spec.line, format!("unknown type '{name}'")));
+            }
+        }
+    }
+
+    Ok(Template {
+        id,
+        endian,
+        fields: root.specs,
+        types: types.into_iter().map(|t| (t.name, t.scope.specs)).collect(),
+    })
+}
+
+// -- evaluation ------------------------------------------------------------
+
+fn oob_msg(need: u64, offset: u64, len: u64) -> String {
+    format!(
+        "out of bounds: need {need} bytes at 0x{offset:08X}, have {}",
+        len.saturating_sub(offset)
+    )
+}
+
+fn read_uint(bytes: &[u8], endian: Endian) -> u64 {
+    let mut buf = [0u8; 8];
+    match endian {
+        Endian::Little => {
+            buf[..bytes.len()].copy_from_slice(bytes);
+            u64::from_le_bytes(buf)
+        }
+        Endian::Big => {
+            buf[8 - bytes.len()..].copy_from_slice(bytes);
+            u64::from_be_bytes(buf)
+        }
+    }
+}
+
+fn decode(kind: &Kind, type_name: &str, bytes: &[u8]) -> TemplateValue {
+    match kind {
+        Kind::Prim(Prim::UInt(size), endian) => {
+            let raw = read_uint(bytes, *endian);
+            let value = match size {
+                1 => raw as u8 as u64,
+                2 => raw as u16 as u64,
+                4 => raw as u32 as u64,
+                _ => raw,
+            };
+            TemplateValue::UInt(value)
+        }
+        Kind::Prim(Prim::Int(size), endian) => {
+            let raw = read_uint(bytes, *endian);
+            TemplateValue::Int(match size {
+                1 => (raw as i8) as i64,
+                2 => (raw as i16) as i64,
+                4 => (raw as i32) as i64,
+                _ => raw as i64,
+            })
+        }
+        Kind::Prim(Prim::Float(4), endian) => {
+            TemplateValue::Float(f32::from_bits(read_uint(bytes, *endian) as u32) as f64)
+        }
+        Kind::Prim(Prim::Float(_), endian) => {
+            TemplateValue::Float(f64::from_bits(read_uint(bytes, *endian)))
+        }
+        Kind::Bytes(_) => TemplateValue::Bytes(bytes.to_vec()),
+        Kind::User(_) => {
+            // User types never carry a scalar value; only their children do.
+            let _ = type_name;
+            TemplateValue::Bytes(Vec::new())
+        }
+    }
+}
+
+fn base_type_name(type_name: &str) -> &str {
+    type_name.split('[').next().unwrap_or(type_name)
+}
+
+fn resolve_count(count: &Count, vars: &HashMap<String, u64>) -> Result<u64, String> {
+    match count {
+        Count::Literal(n) => Ok(*n),
+        Count::Field(name) => vars
+            .get(name)
+            .copied()
+            .ok_or_else(|| format!("array count references unknown field '{name}'")),
+    }
+}
+
+fn node(
+    spec: &FieldSpec,
+    offset: u64,
+    len: u64,
+    value: Option<TemplateValue>,
+    children: Vec<FieldNode>,
+) -> FieldNode {
+    FieldNode {
+        name: spec.name.clone(),
+        type_name: spec.type_name.clone(),
+        offset,
+        len,
+        value,
+        children,
+        error: None,
+    }
+}
+
+/// Evaluate one scope. Returns its nodes, the cursor after its last good
+/// field, and an optional (field name, message) for a scope that stopped.
+fn eval_scope(
+    fields: &[FieldSpec],
+    data: &[u8],
+    start: u64,
+    vars: &mut HashMap<String, u64>,
+    types: &HashMap<String, Vec<FieldSpec>>,
+    stack: &mut Vec<String>,
+) -> (Vec<FieldNode>, u64, Option<(String, String)>) {
+    let mut out = Vec::new();
+    let mut cursor = start;
+    for spec in fields {
+        match eval_field(spec, cursor, data, vars, types, stack) {
+            Ok((decoded, next)) => {
+                if spec.count.is_none() {
+                    if let Some(TemplateValue::UInt(v)) = &decoded.value {
+                        vars.insert(spec.name.clone(), *v);
+                    }
+                }
+                out.push(decoded);
+                cursor = next;
+            }
+            Err((mut partial, message)) => {
+                if partial.error.is_none() {
+                    partial.error = Some(message.clone());
+                }
+                let name = partial.name.clone();
+                out.push(partial);
+                return (out, cursor - start, Some((name, message)));
+            }
+        }
+    }
+    (out, cursor - start, None)
+}
+
+fn eval_field(
+    spec: &FieldSpec,
+    offset: u64,
+    data: &[u8],
+    vars: &HashMap<String, u64>,
+    types: &HashMap<String, Vec<FieldSpec>>,
+    stack: &mut Vec<String>,
+) -> Result<(FieldNode, u64), (FieldNode, String)> {
+    let total = data.len() as u64;
+    let fail = |partial: FieldNode, msg: String| Err((partial, msg));
+
+    match &spec.kind {
+        Kind::Prim(prim, _endian) => {
+            let size = prim.size() as u64;
+            if spec.count.is_none() {
+                if offset.saturating_add(size) > total {
+                    return fail(
+                        node(spec, offset, 0, None, Vec::new()),
+                        oob_msg(size, offset, total),
+                    );
+                }
+                let at = offset as usize;
+                let value = decode(&spec.kind, &spec.type_name, &data[at..at + size as usize]);
+                Ok((
+                    node(spec, offset, size, Some(value), Vec::new()),
+                    offset + size,
+                ))
+            } else {
+                let count = match resolve_count(spec.count.as_ref().unwrap(), vars) {
+                    Ok(n) => n,
+                    Err(e) => return fail(node(spec, offset, 0, None, Vec::new()), e),
+                };
+                let need = match count.checked_mul(size) {
+                    Some(n) => n,
+                    None => {
+                        return fail(
+                            node(spec, offset, 0, None, Vec::new()),
+                            "array size overflow".to_string(),
+                        )
+                    }
+                };
+                if offset.saturating_add(need) > total {
+                    return fail(
+                        node(spec, offset, 0, None, Vec::new()),
+                        oob_msg(need, offset, total),
+                    );
+                }
+                let base = base_type_name(&spec.type_name).to_string();
+                let mut children = Vec::with_capacity(count.min(1024) as usize);
+                for i in 0..count {
+                    let at = offset + i * size;
+                    let start = at as usize;
+                    let value = decode(
+                        &spec.kind,
+                        &spec.type_name,
+                        &data[start..start + size as usize],
+                    );
+                    let mut child = node(spec, at, size, Some(value), Vec::new());
+                    child.name = format!("{}[{i}]", spec.name);
+                    child.type_name = base.clone();
+                    children.push(child);
+                }
+                Ok((node(spec, offset, need, None, children), offset + need))
+            }
+        }
+        Kind::Bytes(count) => {
+            let n = match resolve_count(count, vars) {
+                Ok(n) => n,
+                Err(e) => return fail(node(spec, offset, 0, None, Vec::new()), e),
+            };
+            if offset.saturating_add(n) > total {
+                return fail(
+                    node(spec, offset, 0, None, Vec::new()),
+                    oob_msg(n, offset, total),
+                );
+            }
+            let at = offset as usize;
+            let bytes = data[at..at + n as usize].to_vec();
+            Ok((
+                node(
+                    spec,
+                    offset,
+                    n,
+                    Some(TemplateValue::Bytes(bytes)),
+                    Vec::new(),
+                ),
+                offset + n,
+            ))
+        }
+        Kind::User(name) => {
+            if stack.iter().any(|n| n == name) || stack.len() >= 32 {
+                return fail(
+                    node(spec, offset, 0, None, Vec::new()),
+                    format!("recursive type '{name}' is not supported"),
+                );
+            }
+            let body = match types.get(name) {
+                Some(b) => b,
+                None => {
+                    return fail(
+                        node(spec, offset, 0, None, Vec::new()),
+                        format!("unknown type '{name}'"),
+                    )
+                }
+            };
+            let element_type = base_type_name(&spec.type_name).to_string();
+            let mut container = node(spec, offset, 0, None, Vec::new());
+            let count = match &spec.count {
+                Some(c) => match resolve_count(c, vars) {
+                    Ok(n) => Some(n),
+                    Err(e) => return fail(container, e),
+                },
+                None => None,
+            };
+            stack.push(name.clone());
+            if let Some(n) = count {
+                for i in 0..n {
+                    // A struct cannot reference parent fields, so each element
+                    // starts with a fresh set of local count variables.
+                    let mut local = HashMap::new();
+                    let elem_offset = offset + container.len;
+                    let (children, used, failure) =
+                        eval_scope(body, data, elem_offset, &mut local, types, stack);
+                    container.len += used;
+                    let mut child = node(spec, elem_offset, used, None, children);
+                    child.name = format!("{}[{i}]", spec.name);
+                    child.type_name = element_type.clone();
+                    if let Some((field, msg)) = failure {
+                        let msg = format!("{field}: {msg}");
+                        child.error = Some(msg.clone());
+                        container.children.push(child);
+                        return fail(container, msg);
+                    }
+                    container.children.push(child);
+                }
+            } else {
+                let mut local = HashMap::new();
+                let (children, used, failure) =
+                    eval_scope(body, data, offset, &mut local, types, stack);
+                container.children = children;
+                container.len = used;
+                if let Some((field, msg)) = failure {
+                    let msg = format!("{field}: {msg}");
+                    container.error = Some(msg.clone());
+                    return fail(container, msg);
+                }
+            }
+            stack.pop();
+            let next = offset + container.len;
+            Ok((container, next))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apply(src: &str, data: &[u8]) -> TemplateTree {
+        parse_template(src).unwrap().apply(data)
+    }
+
+    fn find<'a>(fields: &'a [FieldNode], name: &str) -> &'a FieldNode {
+        fields
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("no field {name}"))
+    }
+
+    #[test]
+    fn primitives_both_endians() {
+        let data = [0x12, 0x34, 0x56, 0x78, 0xFF, 0xFE, 0xFE, 0xFF, 0x0A, 0x00];
+        let tree = apply("seq:\n  - u2 a\n  - u4be b\n  - s2le c\n  - u1 d\n", &data);
+        assert_eq!(tree.consumed, 9);
+        assert!(tree.errors.is_empty());
+        assert_eq!(
+            find(&tree.fields, "a").value,
+            Some(TemplateValue::UInt(0x3412))
+        );
+        assert_eq!(
+            find(&tree.fields, "b").value,
+            Some(TemplateValue::UInt(0x5678FFFE))
+        );
+        assert_eq!(find(&tree.fields, "c").value, Some(TemplateValue::Int(-2)));
+        assert_eq!(
+            find(&tree.fields, "d").value,
+            Some(TemplateValue::UInt(0x0A))
+        );
+        assert_eq!(find(&tree.fields, "a").offset, 0);
+        assert_eq!(find(&tree.fields, "b").offset, 2);
+        assert_eq!(find(&tree.fields, "c").offset, 6);
+        assert_eq!(find(&tree.fields, "d").offset, 8);
+    }
+
+    #[test]
+    fn per_field_endian_overrides_meta() {
+        let data = [0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0xC0, 0x3F];
+        let tree = apply(
+            "meta:\n  endian: be\nseq:\n  - u2be a\n  - u2le b\n  - f4le f\n",
+            &data,
+        );
+        assert_eq!(
+            find(&tree.fields, "a").value,
+            Some(TemplateValue::UInt(0x0102))
+        );
+        assert_eq!(
+            find(&tree.fields, "b").value,
+            Some(TemplateValue::UInt(0x0403))
+        );
+        assert_eq!(
+            find(&tree.fields, "f").value,
+            Some(TemplateValue::Float(1.5))
+        );
+        let parsed = parse_template("meta:\n  endian: be\nseq:\n  - u2 a\n").unwrap();
+        assert_eq!(parsed.endian(), Endian::Big);
+        assert_eq!(parsed.id(), None);
+    }
+
+    #[test]
+    fn array_by_literal_and_by_earlier_field() {
+        let data = [
+            0x03, 0xAA, 0xBB, 0xCC, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+        ];
+        let tree = apply("seq:\n  - u1 n\n  - u1[n] pixels\n  - u2[4] words\n", &data);
+        let pixels = find(&tree.fields, "pixels");
+        assert_eq!(pixels.type_name, "u1[n]");
+        assert_eq!(pixels.len, 3);
+        assert_eq!(pixels.children.len(), 3);
+        assert_eq!(pixels.children[0].name, "pixels[0]");
+        assert_eq!(pixels.children[2].value, Some(TemplateValue::UInt(0xCC)));
+        let words = find(&tree.fields, "words");
+        assert_eq!(words.offset, 4);
+        assert_eq!(words.len, 8);
+        assert_eq!(words.children[1].value, Some(TemplateValue::UInt(0x0403)));
+        assert_eq!(tree.consumed, 12);
+        assert_eq!(tree.consumed, data.len() as u64);
+    }
+
+    #[test]
+    fn zero_length_array_is_still_a_node() {
+        let tree = apply("seq:\n  - u1[0] none\n", &[]);
+        assert_eq!(tree.fields.len(), 1);
+        assert_eq!(tree.fields[0].name, "none");
+        assert_eq!(tree.fields[0].len, 0);
+        assert!(tree.fields[0].children.is_empty());
+        assert_eq!(tree.consumed, 0);
+    }
+
+    #[test]
+    fn nested_user_type_offsets_and_lengths() {
+        let data = [0x7F, 0x01, 0x00, 0xFF, 0xFF];
+        let tree = apply(
+            "seq:\n  - u1 flag\n  - point origin\ntypes:\n  point:\n    seq:\n      - s2 x\n      - s2 y\n",
+            &data,
+        );
+        let origin = find(&tree.fields, "origin");
+        assert_eq!(origin.type_name, "point");
+        assert_eq!(origin.offset, 1);
+        assert_eq!(origin.len, 4);
+        assert_eq!(origin.value, None);
+        assert_eq!(origin.children.len(), 2);
+        assert_eq!(origin.children[0].name, "x");
+        assert_eq!(origin.children[0].offset, 1);
+        assert_eq!(origin.children[0].value, Some(TemplateValue::Int(1)));
+        assert_eq!(origin.children[1].offset, 3);
+        assert_eq!(origin.children[1].value, Some(TemplateValue::Int(-1)));
+        assert_eq!(tree.consumed, 5);
+    }
+
+    #[test]
+    fn user_type_array_elements() {
+        let data = [1, 0, 2, 0, 3, 0, 4, 0];
+        let tree = apply(
+            "seq:\n  - point[2] pts\ntypes:\n  point:\n    seq:\n      - u2le x\n      - u2le y\n",
+            &data,
+        );
+        let pts = find(&tree.fields, "pts");
+        assert_eq!(pts.len, 8);
+        assert_eq!(pts.children.len(), 2);
+        assert_eq!(pts.children[0].name, "pts[0]");
+        assert_eq!(pts.children[0].offset, 0);
+        assert_eq!(pts.children[0].len, 4);
+        assert_eq!(
+            pts.children[0].children[1].value,
+            Some(TemplateValue::UInt(2))
+        );
+        assert_eq!(pts.children[1].offset, 4);
+    }
+
+    #[test]
+    fn bytes_field_and_hex_count() {
+        let data = [0x04, b'h', b'i', 0x00, 0xFF, 0xAA];
+        let tree = apply(
+            "seq:\n  - u1 n\n  - bytes[n] label\n  - bytes[0x1] tail\n",
+            &data,
+        );
+        let label = find(&tree.fields, "label");
+        assert_eq!(label.type_name, "bytes[n]");
+        assert_eq!(label.offset, 1);
+        assert_eq!(label.len, 4);
+        assert_eq!(
+            label.value,
+            Some(TemplateValue::Bytes(b"hi\0\xff".to_vec()))
+        );
+        assert_eq!(find(&tree.fields, "tail").len, 1);
+    }
+
+    #[test]
+    fn floats_decode_both_endians() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&1.5f32.to_le_bytes());
+        data.extend_from_slice(&(-2.25f64).to_be_bytes());
+        let tree = apply("seq:\n  - f4 a\n  - f8be b\n", &data);
+        assert_eq!(
+            find(&tree.fields, "a").value,
+            Some(TemplateValue::Float(1.5))
+        );
+        assert_eq!(
+            find(&tree.fields, "b").value,
+            Some(TemplateValue::Float(-2.25))
+        );
+    }
+
+    #[test]
+    fn user_types_with_primitive_prefixes() {
+        let src = "seq:\n  - frame a\n  - settings b\n  - user_info c\ntypes:\n  frame:\n    seq:\n      - u2 x\n  settings:\n    seq:\n      - u1 y\n  user_info:\n    seq:\n      - u1 z\n";
+        let data = [0x34, 0x12, 0xAA, 0xBB];
+        let tree = apply(src, &data);
+        let a = find(&tree.fields, "a");
+        assert_eq!(a.type_name, "frame");
+        assert_eq!(a.offset, 0);
+        assert_eq!(a.len, 2);
+        assert_eq!(a.children[0].value, Some(TemplateValue::UInt(0x1234)));
+        let b = find(&tree.fields, "b");
+        assert_eq!(b.type_name, "settings");
+        assert_eq!(b.offset, 2);
+        assert_eq!(b.len, 1);
+        assert_eq!(b.children[0].value, Some(TemplateValue::UInt(0xAA)));
+        let c = find(&tree.fields, "c");
+        assert_eq!(c.type_name, "user_info");
+        assert_eq!(c.offset, 3);
+        assert_eq!(c.len, 1);
+        assert_eq!(tree.consumed, 4);
+    }
+    #[test]
+    fn out_of_bounds_keeps_partial_tree() {
+        let data = [0x01, 0x02];
+        let tree = apply("seq:\n  - u1 a\n  - u4 b\n  - u1 never\n", &data);
+        assert_eq!(tree.fields.len(), 2);
+        assert_eq!(find(&tree.fields, "a").value, Some(TemplateValue::UInt(1)));
+        let bad = find(&tree.fields, "b");
+        assert_eq!(bad.offset, 1);
+        assert_eq!(bad.len, 0);
+        assert_eq!(bad.value, None);
+        assert_eq!(
+            bad.error.as_deref(),
+            Some("out of bounds: need 4 bytes at 0x00000001, have 1")
+        );
+        assert_eq!(tree.consumed, 1);
+        assert_eq!(tree.errors.len(), 1);
+        assert!(tree.errors[0].contains("out of bounds"));
+    }
+
+    #[test]
+    fn out_of_bounds_in_nested_type_propagates() {
+        let data = [0x01, 0x02];
+        let tree = apply(
+            "seq:\n  - u1 flag\n  - point p\ntypes:\n  point:\n    seq:\n      - u2 x\n      - u2 y\n",
+            &data,
+        );
+        let p = find(&tree.fields, "p");
+        assert_eq!(p.offset, 1);
+        assert_eq!(p.len, 0);
+        assert!(p.error.is_some());
+        assert_eq!(p.children.len(), 1);
+        assert_eq!(
+            p.children[0].error.as_deref(),
+            Some("out of bounds: need 2 bytes at 0x00000001, have 1")
+        );
+        assert_eq!(tree.fields.len(), 2);
+    }
+
+    #[test]
+    fn parse_errors_carry_line_numbers() {
+        let cases = [
+            ("seq:\n  - u3 x\n", 2, "unknown type"),
+            ("seq:\n  - u1[n] x\n", 2, "unknown field"),
+            ("seq:\n  - u1 x\n  - u1 x\n", 3, "duplicate field name"),
+            (
+                "meta:\n  endian: middle\nseq:\n  - u1 x\n",
+                2,
+                "invalid meta endian",
+            ),
+            ("seq:\n  - u1[-1] x\n", 2, "invalid array count"),
+            (
+                "seq:\n  - f4 a\n  - u1[a] b\n",
+                3,
+                "not an unsigned integer",
+            ),
+            ("seq:\n  u1 x\n", 2, "must start with '-'"),
+            ("seq:\n  - missing x\n", 2, "unknown type"),
+            (
+                "types:\n  point:\n    seq:\n      - s2 x\nseq:\n  - p origin\n",
+                6,
+                "unknown type",
+            ),
+            ("types:\n  bytes:\n    seq:\n      - u1 x\n", 2, "reserved"),
+        ];
+        for (src, line, needle) in cases {
+            let err = parse_template(src).unwrap_err();
+            assert_eq!(err.line, line, "source: {src:?}, error: {err}");
+            assert!(
+                err.message.contains(needle),
+                "source: {src:?}, error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn comments_and_extra_spaces_are_tolerated() {
+        let src = "# leading comment\nmeta:\n    id: sample   # trailing comment\n    endian:   le\nseq:\n  -   u2   a\n\n  - u1 b\n";
+        let tree = apply(src, &[0x34, 0x12, 0x56]);
+        assert_eq!(parse_template(src).unwrap().id(), Some("sample"));
+        assert_eq!(
+            find(&tree.fields, "a").value,
+            Some(TemplateValue::UInt(0x1234))
+        );
+        assert_eq!(
+            find(&tree.fields, "b").value,
+            Some(TemplateValue::UInt(0x56))
+        );
+    }
+
+    #[test]
+    fn png_like_buffer() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&0x8950_4E47u32.to_be_bytes()); // magic
+        data.extend_from_slice(&320u16.to_be_bytes()); // width
+        data.extend_from_slice(&240u16.to_be_bytes()); // height
+        data.extend_from_slice(&13u32.to_be_bytes()); // chunk length
+        data.extend_from_slice(b"hello\0\xff\x10"); // 8-byte label
+        data.extend_from_slice(&0x1234_5678u32.to_be_bytes()); // chunk CRC
+        assert_eq!(data.len(), 24);
+        let src = "meta:\n  id: png\n  endian: be\nseq:\n  - u4 magic\n  - u2 width\n  - u2 height\n  - chunk[1] chunks\ntypes:\n  chunk:\n    seq:\n      - u4 length\n      - bytes[8] label\n      - u4 crc\n";
+        let tree = apply(src, &data);
+        assert_eq!(tree.consumed, 24);
+        assert_eq!(
+            find(&tree.fields, "magic").value,
+            Some(TemplateValue::UInt(0x8950_4E47))
+        );
+        assert_eq!(
+            find(&tree.fields, "width").value,
+            Some(TemplateValue::UInt(320))
+        );
+        assert_eq!(
+            find(&tree.fields, "height").value,
+            Some(TemplateValue::UInt(240))
+        );
+        let chunks = find(&tree.fields, "chunks");
+        assert_eq!(chunks.offset, 8);
+        assert_eq!(chunks.len, 16);
+        assert_eq!(chunks.children.len(), 1);
+        let part = &chunks.children[0];
+        assert_eq!(part.offset, 8);
+        assert_eq!(part.len, 16);
+        assert_eq!(part.children[0].name, "length");
+        assert_eq!(part.children[0].offset, 8);
+        assert_eq!(part.children[0].value, Some(TemplateValue::UInt(13)));
+        assert_eq!(part.children[1].name, "label");
+        assert_eq!(part.children[1].offset, 12);
+        assert_eq!(
+            part.children[1].value,
+            Some(TemplateValue::Bytes(b"hello\0\xff\x10".to_vec()))
+        );
+        assert_eq!(part.children[2].offset, 20);
+        assert_eq!(
+            part.children[2].value,
+            Some(TemplateValue::UInt(0x1234_5678))
+        );
+    }
+}

@@ -16,10 +16,12 @@ pub mod formats;
 pub mod inspector;
 pub mod process;
 pub mod search;
+pub mod template;
 
 pub use checksum::{ChecksumAlgo};
 pub use copyas::CopyAsFormat;
 pub use search::FloatKind;
+pub use template::{FieldNode, Template, TemplateError, TemplateTree, TemplateValue};
 pub use document::{ByteInfo, DocError, HexDocument, Offset, OffsetBase};
 pub use process::{list_processes, ProcessRegion, ProcessSource};
 pub use encoding::TextCharset;

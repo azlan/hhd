@@ -6,11 +6,13 @@
 //!   hhd-cli find <file> <hex-pattern>        offsets of all matches
 //!   hhd-cli stats <file>                     byte histogram summary + entropy
 //!   hhd-cli dump <file> [bytes-per-row]      hex dump to stdout
+//!   hhd-cli template <file> <template-file>  decode a binary with a template DSL
 
 use hhd_core::checksum::{byte_frequencies, compute, compute_all, entropy, ChecksumAlgo};
 use hhd_core::document::HexDocument;
 use hhd_core::inspector::{inspect, Endian};
 use hhd_core::search::{find_all_from, format_hex_dump, parse_hex_pattern};
+use hhd_core::template::{parse_template, FieldNode, TemplateValue};
 
 fn algo_by_name(name: &str) -> Option<ChecksumAlgo> {
     let n = name.to_ascii_lowercase().replace('-', "").replace('_', "");
@@ -34,11 +36,76 @@ fn algo_by_name(name: &str) -> Option<ChecksumAlgo> {
     })
 }
 
+/// Minimum hex digits for a primitive value, e.g. u2 -> 4, u8 -> 16.
+fn int_hex_width(type_name: &str) -> usize {
+    let base = type_name.split('[').next().unwrap_or(type_name);
+    let digits: String = base
+        .chars()
+        .skip(1)
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let bytes = digits.parse::<usize>().unwrap_or(8);
+    (bytes * 2).max(2)
+}
+
+fn format_value(value: &TemplateValue, type_name: &str) -> String {
+    match value {
+        TemplateValue::UInt(v) => {
+            let w = int_hex_width(type_name);
+            format!("0x{v:0w$X} ({v})")
+        }
+        TemplateValue::Int(v) if *v >= 0 => {
+            let w = int_hex_width(type_name);
+            format!("{v} (0x{v:0w$X})")
+        }
+        TemplateValue::Int(v) => format!("{v}"),
+        TemplateValue::Float(v) => format!("{v}"),
+        TemplateValue::Bytes(bytes) => {
+            let mut out = bytes
+                .iter()
+                .take(32)
+                .map(|b| format!("{b:02X}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if bytes.len() > 32 {
+                out.push_str(" ...");
+            }
+            out
+        }
+    }
+}
+
+fn print_node(node: &FieldNode, depth: usize) {
+    let mut line = format!(
+        "{}{} {} @0x{:08X} ({} bytes)",
+        "  ".repeat(depth),
+        node.name,
+        node.type_name,
+        node.offset,
+        node.len
+    );
+    if node.children.is_empty() {
+        if let Some(value) = &node.value {
+            line.push_str(" = ");
+            line.push_str(&format_value(value, &node.type_name));
+        }
+    }
+    if let Some(error) = &node.error {
+        line.push_str(" <error> ");
+        line.push_str(error);
+    }
+    println!("{line}");
+    for child in &node.children {
+        print_node(child, depth + 1);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("");
     let usage: fn() -> ! = || {
-        eprintln!("usage: hhd-cli <info|checksum|find|stats|dump> <file> [args...]");
+        eprintln!("usage: hhd-cli <info|checksum|find|stats|dump|template> <file> [args...]");
+        eprintln!("       hhd-cli template <file> <template-file>");
         std::process::exit(2);
     };
     let path = match args.get(2) {
@@ -98,6 +165,39 @@ fn main() {
             let take = 4096u64.min(doc.len());
             let data = doc.read_range(0, take).unwrap();
             print!("{}", format_hex_dump(&data, 0, bpr));
+        }
+        "template" => {
+            let template_path = args.get(3).cloned().unwrap_or_else(|| usage());
+            let src = match std::fs::read_to_string(&template_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("cannot read {template_path}: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let tpl = match parse_template(&src) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("template error at line {}: {}", e.line, e.message);
+                    std::process::exit(2);
+                }
+            };
+            let data = match doc.read_range(0, doc.len()) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("cannot read {path}: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let tree = tpl.apply(&data);
+            println!("{} ({} bytes)", path, data.len());
+            for field in &tree.fields {
+                print_node(field, 1);
+            }
+            println!("consumed: {} of {} bytes", tree.consumed, data.len());
+            for e in &tree.errors {
+                eprintln!("tree error: {e}");
+            }
         }
         _ => usage(),
     }

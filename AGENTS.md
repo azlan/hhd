@@ -17,6 +17,7 @@ crates/hhd-core/   BACKEND, platform-agnostic, zero GUI deps
                    undo groups + caret hints, save via temp+rename
   search.rs        streaming find/replace, hex-pattern/hex-dump parsing
   inspector.rs     data-inspector types, dates, LEB128, iced-x86 disassembly
+  template.rs      declarative binary-format templates (line-oriented DSL) -> field tree
   checksum.rs      CRCs (own tables), MD5/SHA via digest crates, statistics
   formats.rs       Intel HEX / S-Record import/export (sparse undefined gaps), C export
   encoding.rs      Windows-1252 plus full CP437/MacRoman/EBCDIC tables
