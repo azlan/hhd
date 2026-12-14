@@ -132,6 +132,24 @@ pub(crate) enum CaseKey {
     Str(String),
 }
 
+/// Expected value of a `.ksy` `valid:` check.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ValidValue {
+    Int(i128),
+    Float(f64),
+    Str(String),
+}
+
+/// A compiled `.ksy` `valid:` check: an exact value or a numeric range.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ValidCheck {
+    Exact(ValidValue),
+    Range {
+        min: Option<ValidValue>,
+        max: Option<ValidValue>,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct FieldSpec {
     pub(crate) name: String,
@@ -142,12 +160,17 @@ pub(crate) struct FieldSpec {
     pub(crate) count: Option<Count>,
     /// `.ksy` `repeat: eos`: consume until out of bounds.
     pub(crate) repeat_eos: bool,
+    /// `.ksy` `repeat: until <expr>`: stop after the element where the
+    /// expression is true. Only scalar fields support it.
+    pub(crate) repeat_until: Option<Expr>,
     /// `.ksy` `if:`: skip the field entirely when false.
     pub(crate) condition: Option<Expr>,
     /// `.ksy` `contents:`: expected raw bytes for this field.
     pub(crate) contents: Option<Vec<u8>>,
     /// `.ksy` `enum:`, resolved to a value-to-label map at compile time.
     pub(crate) enum_labels: Option<HashMap<i128, String>>,
+    /// `.ksy` `valid:` for integer, float and str fields.
+    pub(crate) valid: Option<ValidCheck>,
     pub(crate) line: usize,
 }
 
@@ -407,9 +430,11 @@ fn parse_field(
         kind,
         count: if is_bytes { None } else { count },
         repeat_eos: false,
+        repeat_until: None,
         condition: None,
         contents: None,
         enum_labels: None,
+        valid: None,
         line,
     })
 }
@@ -719,6 +744,170 @@ fn contents_mismatch(expected: &[u8], actual: &[u8]) -> Option<String> {
     ))
 }
 
+impl ValidValue {
+    fn describe(&self) -> &'static str {
+        match self {
+            Self::Int(_) => "integer",
+            Self::Float(_) => "float",
+            Self::Str(_) => "string",
+        }
+    }
+
+    fn display(&self) -> String {
+        match self {
+            Self::Int(v) => v.to_string(),
+            Self::Float(v) => format!("{v}"),
+            Self::Str(s) => format!("\"{s}\""),
+        }
+    }
+
+    fn number(&self) -> Option<f64> {
+        match self {
+            Self::Int(v) => Some(*v as f64),
+            Self::Float(v) => Some(*v),
+            Self::Str(_) => None,
+        }
+    }
+}
+
+fn value_display(value: &TemplateValue) -> String {
+    match value {
+        TemplateValue::UInt(v) => v.to_string(),
+        TemplateValue::Int(v) => v.to_string(),
+        TemplateValue::Float(v) => format!("{v}"),
+        TemplateValue::Str(s) => format!("\"{s}\""),
+        TemplateValue::Bytes(bytes) => format!("{}-byte value", bytes.len()),
+    }
+}
+
+fn value_kind(value: &TemplateValue) -> &'static str {
+    match value {
+        TemplateValue::UInt(_) | TemplateValue::Int(_) => "integer",
+        TemplateValue::Float(_) => "float",
+        TemplateValue::Str(_) => "string",
+        TemplateValue::Bytes(_) => "bytes",
+    }
+}
+
+fn value_number(value: &TemplateValue) -> Option<f64> {
+    match value {
+        TemplateValue::UInt(v) => Some(*v as f64),
+        TemplateValue::Int(v) => Some(*v as f64),
+        TemplateValue::Float(v) => Some(*v),
+        _ => None,
+    }
+}
+
+fn matches_exact(expected: &ValidValue, value: &TemplateValue) -> bool {
+    match (expected, value) {
+        (ValidValue::Int(e), TemplateValue::UInt(v)) => i128::from(*v) == *e,
+        (ValidValue::Int(e), TemplateValue::Int(v)) => i128::from(*v) == *e,
+        (ValidValue::Float(e), TemplateValue::Float(v)) => v == e,
+        (ValidValue::Float(e), TemplateValue::UInt(v)) => *v as f64 == *e,
+        (ValidValue::Float(e), TemplateValue::Int(v)) => *v as f64 == *e,
+        (ValidValue::Str(e), TemplateValue::Str(v)) => v == e,
+        _ => false,
+    }
+}
+
+/// Whether the expected and actual values are comparable at all; a
+/// non-matching type is reported as an error instead of a silent mismatch.
+fn types_match(expected: &ValidValue, value: &TemplateValue) -> bool {
+    match (expected, value) {
+        (ValidValue::Str(_), TemplateValue::Str(_)) => true,
+        (ValidValue::Str(_), _) | (_, TemplateValue::Str(_)) => false,
+        (_, TemplateValue::Bytes(_)) => false,
+        (ValidValue::Int(_) | ValidValue::Float(_), _) => true,
+    }
+}
+
+impl ValidCheck {
+    /// `None` when `value` passes, else the detail for the node's error.
+    fn check(&self, value: &TemplateValue) -> Option<String> {
+        match self {
+            Self::Exact(expected) => {
+                if matches_exact(expected, value) {
+                    None
+                } else if types_match(expected, value) {
+                    Some(format!(
+                        "expected {}, got {}",
+                        expected.display(),
+                        value_display(value)
+                    ))
+                } else {
+                    Some(format!(
+                        "expected {} {}, got {} {}",
+                        expected.describe(),
+                        expected.display(),
+                        value_kind(value),
+                        value_display(value)
+                    ))
+                }
+            }
+            Self::Range { min, max } => {
+                let expected = match (min, max) {
+                    (Some(lo), Some(hi)) => format!("{}..{}", lo.display(), hi.display()),
+                    (Some(lo), None) => format!(">= {}", lo.display()),
+                    (None, Some(hi)) => format!("<= {}", hi.display()),
+                    // The compiler rejects a range without bounds.
+                    (None, None) => return None,
+                };
+                let Some(got) = value_number(value) else {
+                    return Some(format!(
+                        "expected {}, got {} {}",
+                        expected,
+                        value_kind(value),
+                        value_display(value)
+                    ));
+                };
+                let above = min
+                    .as_ref()
+                    .and_then(ValidValue::number)
+                    .is_some_and(|lo| got < lo);
+                let below = max
+                    .as_ref()
+                    .and_then(ValidValue::number)
+                    .is_some_and(|hi| got > hi);
+                if above || below {
+                    Some(format!("expected {expected}, got {}", value_display(value)))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Apply `valid:` to a decoded node and, for arrays, to each element.
+fn apply_valid(spec: &FieldSpec, decoded: &mut FieldNode) {
+    if let Some(check) = &spec.valid {
+        if let Some(value) = &decoded.value {
+            // A contents mismatch is the more fundamental problem; keep it.
+            if decoded.error.is_none() {
+                if let Some(detail) = check.check(value) {
+                    decoded.error = Some(format!("validity check failed: {detail}"));
+                }
+            }
+        }
+    }
+    for child in &mut decoded.children {
+        apply_valid(spec, child);
+    }
+}
+
+/// Bind a decoded value as the `_` expression of a `repeat: until`
+/// element. Floats compare as their truncated integer and bytes as lossy
+/// UTF-8 text, since the expression language has no float/bytes literals.
+fn expr_of(value: &TemplateValue) -> ExprValue {
+    match value {
+        TemplateValue::UInt(v) => ExprValue::Int(*v as i128),
+        TemplateValue::Int(v) => ExprValue::Int(i128::from(*v)),
+        TemplateValue::Float(v) => ExprValue::Int(*v as i128),
+        TemplateValue::Str(s) => ExprValue::Str(s.clone()),
+        TemplateValue::Bytes(bytes) => ExprValue::Str(String::from_utf8_lossy(bytes).into_owned()),
+    }
+}
+
 fn node(
     spec: &FieldSpec,
     offset: u64,
@@ -778,6 +967,7 @@ fn eval_scope(
                     }
                 }
                 apply_enum_labels(spec, &mut decoded);
+                apply_valid(spec, &mut decoded);
                 out.push(decoded);
                 cursor = next;
             }
@@ -786,6 +976,7 @@ fn eval_scope(
                     partial.error = Some(message.clone());
                 }
                 apply_enum_labels(spec, &mut partial);
+                apply_valid(spec, &mut partial);
                 let name = partial.name.clone();
                 out.push(partial);
                 return (out, cursor - start, Some((name, message)));
@@ -851,6 +1042,9 @@ fn eval_field(
     types: &HashMap<String, Vec<FieldSpec>>,
     stack: &mut Vec<String>,
 ) -> Result<(FieldNode, u64), (FieldNode, String)> {
+    if spec.repeat_until.is_some() {
+        return eval_repeat_until(spec, offset, data, env, types, stack);
+    }
     let total = data.len() as u64;
     let fail = |partial: FieldNode, msg: String| Err((partial, msg));
 
@@ -1009,6 +1203,80 @@ fn eval_field(
     }
 }
 
+/// Decode one scalar element at a time until the `repeat: until` expression
+/// is true (inclusive) or the data runs out, exactly like `repeat: eos`
+/// (a trailing short element is kept with its out-of-bounds error).
+/// `_` is the element's value and `_index` its 0-based position, both
+/// local to the element's scope.
+fn eval_repeat_until(
+    spec: &FieldSpec,
+    offset: u64,
+    data: &[u8],
+    env: &mut Env,
+    types: &HashMap<String, Vec<FieldSpec>>,
+    stack: &mut Vec<String>,
+) -> Result<(FieldNode, u64), (FieldNode, String)> {
+    let until = spec
+        .repeat_until
+        .as_ref()
+        .expect("caller checked repeat_until");
+    let total = data.len() as u64;
+    let mut single = spec.clone();
+    single.repeat_until = None;
+    single.count = None;
+    let mut container = node(spec, offset, 0, None, Vec::new());
+    let mut cursor = offset;
+    let mut i = 0usize;
+    while cursor < total {
+        env.push();
+        env.set("_index", ExprValue::Int(i as i128));
+        let (mut child, next) = match eval_field(&single, cursor, data, env, types, stack) {
+            Ok(decoded) => decoded,
+            Err((mut partial, message)) => {
+                env.pop();
+                if partial.error.is_none() {
+                    partial.error = Some(message.clone());
+                }
+                partial.name = format!("{}[{i}]", spec.name);
+                container.children.push(partial);
+                container.len = cursor - offset;
+                return Err((container, message));
+            }
+        };
+        let stop = match &child.value {
+            Some(value) => {
+                env.set("_", expr_of(value));
+                env.eval(until)
+            }
+            None => Err("repeat: until requires a scalar field value".to_string()),
+        };
+        env.pop();
+        let used = next - cursor;
+        child.name = format!("{}[{i}]", spec.name);
+        container.children.push(child);
+        container.len += used;
+        cursor = next;
+        i += 1;
+        match stop {
+            Ok(value) => {
+                if is_truthy(value) {
+                    break;
+                }
+            }
+            Err(message) => {
+                container.error = Some(message.clone());
+                return Err((container, message));
+            }
+        }
+        // Same zero-progress guard as repeat: eos.
+        if used == 0 {
+            break;
+        }
+    }
+    container.len = cursor - offset;
+    Ok((container, cursor))
+}
+
 /// Match a switch value against `cases`, falling back to the `_:` arm.
 fn choose_switch_case(value: &ExprValue, arms: &[SwitchArm]) -> Option<String> {
     let mut default = None;
@@ -1086,6 +1354,7 @@ fn eval_user_type(
         let mut i = 0usize;
         while cursor < total {
             env.push();
+            env.set("_index", ExprValue::Int(i as i128));
             let (children, used, failure) = eval_scope(body, data, cursor, env, types, stack);
             env.pop();
             if used == 0 && failure.is_none() {
@@ -1110,6 +1379,7 @@ fn eval_user_type(
             // so each element starts with a fresh local scope.
             let elem_offset = offset + container.len;
             env.push();
+            env.set("_index", ExprValue::Int(i as i128));
             let (children, used, failure) = eval_scope(body, data, elem_offset, env, types, stack);
             env.pop();
             container.len += used;

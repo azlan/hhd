@@ -11,23 +11,37 @@
 //! `type` (`u1..u8`, `s1..s8`, `f4`/`f8`, `str`, `bytes` or a user type),
 //! `type: { switch-on: ..., cases: ... }`, `size`, `terminator`, `encoding`,
 //! `contents` (int/string byte prefixes), `enum`, `repeat: expr ...`,
-//! `repeat: eos` and `if`; nested `types` with the same entry keys. Text is
-//! decoded for ASCII, UTF-8, Latin-1 and UTF-16LE/BE; other encodings fall
-//! back to lossy UTF-8 with the name kept on the node. Expressions use the
-//! subset in [`crate::expr`].
+//! `repeat: eos`, `repeat: until <expr>` and `if`; nested `types` with the
+//! same entry keys.
 //!
-//! Deferred deliberately: `instances`/`process`/`valid`, `repeat: until`,
-//! `repeat: expr` on `str`/`bytes` and `size:` on primitives (both rejected
-//! with a line-numbered error rather than silently reinterpreted),
-//! `select` types, endianness switches, bit-sized integer fields,
-//! anchors/tags and block scalar contents (a `doc: |` body is skipped). All
-//! unknown keys are ignored rather than rejected, so real-world `.ksy` files
-//! with extra metadata still decode their `seq`.
+//! Every repeated field binds `_index` (the 0-based element position) in the
+//! element's scope, so `size:`/`if:` inside an element may use it.
+//! `repeat: until` additionally binds `_` to the element's value for the
+//! condition (integer, float as its truncated integer, str text) and stops
+//! after the first element where it is true; if it never becomes true it
+//! behaves like `repeat: eos`. `_` never leaks outside the element.
+//! `valid: <value>` is an exact-match check and `valid: { min: ..., max: ... }`
+//! a numeric range, evaluated after decoding integer/float/str fields; a
+//! failure keeps the node and sets its error ("validity check failed: ...").
+//! `valid` on user types, switches and raw `bytes` fields is ignored.
+//! Text is decoded for ASCII, UTF-8, Latin-1 and UTF-16LE/BE; other
+//! encodings fall back to lossy UTF-8 with the name kept on the node.
+//! Expressions use the subset in [`crate::expr`].
+//!
+//! Deferred deliberately: `instances`/`process`; `repeat: expr` on
+//! `str`/`bytes` and `repeat: until` on user types (both rejected with a
+//! line-numbered error rather than silently reinterpreted); `size:` on
+//! primitives (likewise rejected); `select` types, endianness switches,
+//! bit-sized integer fields, anchors/tags and block scalar contents (a
+//! `doc: |` body is skipped). All unknown keys are ignored rather than
+//! rejected, so real-world `.ksy` files with extra metadata still decode
+//! their `seq`.
 
 use crate::expr::{parse_expr, Expr};
 use crate::inspector::Endian;
 use crate::template::{
-    CaseKey, Count, FieldSpec, Kind, Prim, StrEnc, SwitchArm, Template, TemplateError,
+    CaseKey, Count, FieldSpec, Kind, Prim, StrEnc, SwitchArm, Template, TemplateError, ValidCheck,
+    ValidValue,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -652,6 +666,60 @@ fn parse_contents(node: &YNode, encoding: &StrEnc) -> Result<Vec<u8>, TemplateEr
     Ok(out)
 }
 
+fn parse_float_literal(raw: &str) -> Option<f64> {
+    let t = raw.trim();
+    // Only spellings that look like floats; "END" must stay a string.
+    if !t.contains(['.', 'e', 'E']) {
+        return None;
+    }
+    t.parse::<f64>().ok()
+}
+
+fn parse_valid_scalar(node: &YNode) -> Result<ValidValue, TemplateError> {
+    let s = node
+        .scalar()
+        .ok_or_else(|| err(node.line, "valid must be a value or a min/max map"))?;
+    if let Some(value) = parse_int_literal(s) {
+        return Ok(ValidValue::Int(value));
+    }
+    if let Some(value) = parse_float_literal(s) {
+        return Ok(ValidValue::Float(value));
+    }
+    Ok(ValidValue::Str(s.to_string()))
+}
+
+fn parse_valid_bound(node: &YNode) -> Result<ValidValue, TemplateError> {
+    match parse_valid_scalar(node)? {
+        ValidValue::Str(s) => Err(err(node.line, format!("valid bound '{s}' is not a number"))),
+        value => Ok(value),
+    }
+}
+
+/// Compile a `valid:` node: a scalar is an exact-match check, a map yields a
+/// numeric range from `min`/`max`. Other Kaitai validity keys (`in`,
+/// `any-of`, ...) are ignored.
+fn parse_valid(node: &YNode) -> Result<ValidCheck, TemplateError> {
+    let Some(entries) = node.as_map() else {
+        return Ok(ValidCheck::Exact(parse_valid_scalar(node)?));
+    };
+    let mut min = None;
+    let mut max = None;
+    for (key, value) in entries {
+        match key.as_str() {
+            "min" => min = Some(parse_valid_bound(value)?),
+            "max" => max = Some(parse_valid_bound(value)?),
+            _ => {}
+        }
+    }
+    if min.is_none() && max.is_none() {
+        return Err(err(
+            node.line,
+            "valid map requires 'min' and/or 'max'",
+        ));
+    }
+    Ok(ValidCheck::Range { min, max })
+}
+
 fn compile_types(
     node: &YNode,
     defaults: &Defaults,
@@ -755,9 +823,12 @@ fn compile_field(
     let repeat_node = item.get("repeat");
     let repeat = repeat_node.and_then(|n| n.scalar()).map(str::trim);
     let repeat_line = repeat_node.map_or(line, |n| n.line);
-    let (repeat_count, repeat_eos) = match repeat {
-        None => (None, false),
-        Some("eos") => (None, true),
+    let mut repeat_count = None;
+    let mut repeat_eos = false;
+    let mut repeat_until = None;
+    match repeat {
+        None => {}
+        Some("eos") => repeat_eos = true,
         Some(r) if r.starts_with("expr") => {
             if is_str || is_bytes {
                 return Err(err(
@@ -768,12 +839,31 @@ fn compile_field(
             let src = r.strip_prefix("expr").unwrap().trim();
             let expr = parse_expr(src)
                 .map_err(|e| err(repeat_line, format!("invalid repeat expression '{src}': {e}")))?;
-            (Some(Count::Expr(expr)), false)
+            repeat_count = Some(Count::Expr(expr));
+        }
+        Some(r) if r.starts_with("until") => {
+            // Only scalar fields can bind `_` to a comparable value.
+            if prim.is_none() && !is_str && !is_bytes {
+                return Err(err(
+                    repeat_line,
+                    "repeat: until on user types is not supported yet",
+                ));
+            }
+            let src = r.strip_prefix("until").unwrap().trim();
+            if src.is_empty() {
+                return Err(err(
+                    repeat_line,
+                    "repeat: until requires an expression",
+                ));
+            }
+            let expr = parse_expr(src)
+                .map_err(|e| err(repeat_line, format!("invalid repeat expression '{src}': {e}")))?;
+            repeat_until = Some(expr);
         }
         Some(other) => {
             return Err(err(
                 type_line,
-                format!("unsupported repeat '{other}' (expected 'expr ...' or 'eos')"),
+                format!("unsupported repeat '{other}' (expected 'expr ...', 'until ...' or 'eos')"),
             ))
         }
     };
@@ -873,6 +963,13 @@ fn compile_field(
         _ => None,
     };
 
+    // Validity checks are evaluated against decoded scalar values; on user
+    // types, switches and raw byte fields they are ignored.
+    let valid = match item.get("valid") {
+        Some(node) if prim.is_some() || is_str => Some(parse_valid(node)?),
+        _ => None,
+    };
+
     let (kind, count) = if let Some(kind) = switch {
         (kind, repeat_count)
     } else if let Some(p) = prim {
@@ -917,9 +1014,11 @@ fn compile_field(
         kind,
         count,
         repeat_eos,
+        repeat_until,
         condition,
         contents,
         enum_labels,
+        valid,
         line,
     })
 }
@@ -1399,5 +1498,218 @@ mod tests {
         assert_eq!(end_body.type_name, "iend_body");
         assert_eq!(end_body.len, 0);
         assert!(end_body.children.is_empty());
+    }
+
+    #[test]
+    fn index_binds_per_element_in_size_and_if() {
+        let ksy = "meta:\n  endian: le\nseq:\n  - id: items\n    type: item\n    repeat: expr 3\ntypes:\n  item:\n    seq:\n      - id: data\n        type: bytes\n        size: _index + 1\n      - id: extra\n        type: u1\n        if: _index == 1\n";
+        let data = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x11];
+        let tree = parse_ksy(ksy).unwrap().apply(&data);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.consumed, 7);
+        let items = &tree.fields[0];
+        assert_eq!(items.children.len(), 3);
+        assert_eq!(items.children[0].name, "items[0]");
+
+        let first = &items.children[0];
+        assert_eq!(first.offset, 0);
+        assert_eq!(first.len, 1);
+        assert_eq!(first.children.len(), 1);
+        assert_eq!(first.children[0].len, 1);
+        assert_eq!(
+            first.children[0].value,
+            Some(TemplateValue::Bytes(vec![0xAA]))
+        );
+
+        let second = &items.children[1];
+        assert_eq!(second.offset, 1);
+        assert_eq!(second.len, 3);
+        assert_eq!(second.children.len(), 2);
+        assert_eq!(
+            second.children[0].value,
+            Some(TemplateValue::Bytes(vec![0xBB, 0xCC]))
+        );
+        assert_eq!(second.children[1].name, "extra");
+        assert_eq!(second.children[1].offset, 3);
+        assert_eq!(second.children[1].value, Some(TemplateValue::UInt(0xDD)));
+
+        let third = &items.children[2];
+        assert_eq!(third.offset, 4);
+        assert_eq!(third.len, 3);
+        assert_eq!(third.children.len(), 1);
+        assert_eq!(
+            third.children[0].value,
+            Some(TemplateValue::Bytes(vec![0xEE, 0xFF, 0x11]))
+        );
+    }
+
+    #[test]
+    fn repeat_until_int_includes_terminator() {
+        let ksy = "seq:\n  - id: marker\n    type: u1\n  - id: values\n    type: u1\n    repeat: until _ == 0\n";
+        let tree = parse_ksy(ksy).unwrap().apply(&[0xAA, 5, 0, 9]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        assert_eq!(tree.consumed, 3);
+        let values = &tree.fields[1];
+        assert_eq!(values.offset, 1);
+        assert_eq!(values.children.len(), 2);
+        assert_eq!(values.children[0].name, "values[0]");
+        assert_eq!(values.children[0].offset, 1);
+        assert_eq!(values.children[0].value, Some(TemplateValue::UInt(5)));
+        assert_eq!(values.children[1].value, Some(TemplateValue::UInt(0)));
+        assert_eq!(values.len, 2);
+    }
+
+    #[test]
+    fn repeat_until_condition_can_use_index() {
+        let ksy = "seq:\n  - id: values\n    type: u1\n    repeat: until _index == 2\n";
+        let tree = parse_ksy(ksy).unwrap().apply(&[7, 8, 9, 10]);
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let values = &tree.fields[0];
+        assert_eq!(values.children.len(), 3);
+        assert_eq!(values.children[2].name, "values[2]");
+        assert_eq!(values.children[2].value, Some(TemplateValue::UInt(9)));
+        assert_eq!(tree.consumed, 3);
+    }
+
+    #[test]
+    fn repeat_until_value_does_not_leak_out_of_element_scope() {
+        let ksy = "seq:\n  - id: values\n    type: u1\n    repeat: until _ == 0\n  - id: after\n    type: u1\n    if: _ == 0\n";
+        let tree = parse_ksy(ksy).unwrap().apply(&[0, 0x99]);
+        assert!(
+            tree.errors
+                .iter()
+                .any(|e| e.contains("unknown identifier '_'")),
+            "{:?}",
+            tree.errors
+        );
+    }
+
+    #[test]
+    fn repeat_until_never_true_stops_at_eof_with_partial_element() {
+        let ksy = "seq:\n  - id: words\n    type: u2\n    repeat: until _ == 0xFFFF\n";
+        let tree = parse_ksy(ksy).unwrap().apply(&[0x01, 0x00, 0x02, 0x00, 0x03]);
+        let words = &tree.fields[0];
+        assert_eq!(words.children.len(), 3);
+        assert_eq!(words.children[0].value, Some(TemplateValue::UInt(1)));
+        assert_eq!(words.children[1].value, Some(TemplateValue::UInt(2)));
+        let partial = &words.children[2];
+        assert_eq!(partial.value, None);
+        assert!(
+            partial
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("out of bounds")),
+            "{:?}",
+            partial.error
+        );
+        assert_eq!(words.len, 4);
+        assert!(tree.errors.iter().any(|e| e.contains("out of bounds")));
+    }
+
+    #[test]
+    fn repeat_until_string_sentinel() {
+        let ksy = "seq:\n  - id: tags\n    type: str\n    terminator: 0\n    repeat: until _ == \"END\"\n  - id: tail\n    type: u1\n";
+        let tree = parse_ksy(ksy).unwrap().apply(b"AB\0CD\0END\0\x7F");
+        assert!(tree.errors.is_empty(), "{:?}", tree.errors);
+        let tags = &tree.fields[0];
+        assert_eq!(tags.children.len(), 3);
+        assert_eq!(
+            tags.children[0].value,
+            Some(TemplateValue::Str("AB".to_string()))
+        );
+        assert_eq!(
+            tags.children[1].value,
+            Some(TemplateValue::Str("CD".to_string()))
+        );
+        assert_eq!(
+            tags.children[2].value,
+            Some(TemplateValue::Str("END".to_string()))
+        );
+        assert_eq!(tags.len, 10);
+        assert_eq!(tree.fields[1].name, "tail");
+        assert_eq!(tree.fields[1].value, Some(TemplateValue::UInt(0x7F)));
+        assert_eq!(tree.consumed, 11);
+    }
+
+    #[test]
+    fn repeat_until_on_user_type_is_rejected() {
+        let ksy = "seq:\n  - id: items\n    type: item\n    repeat: until true\ntypes:\n  item:\n    seq:\n      - id: v\n        type: u1\n";
+        let err = parse_ksy(ksy).unwrap_err();
+        assert_eq!(err.line, 4, "error: {err}");
+        assert_eq!(
+            err.message,
+            "repeat: until on user types is not supported yet"
+        );
+    }
+
+    #[test]
+    fn valid_exact_and_range_checks() {
+        let ksy = "seq:\n  - id: exact\n    type: u1\n    valid: 5\n  - id: ranged\n    type: u2\n    valid:\n      min: 1\n      max: 100\n  - id: tag\n    type: str\n    size: 3\n    valid: 'END'\n";
+        let tpl = parse_ksy(ksy).unwrap();
+
+        let ok = tpl.apply(b"\x05\x32\x00END");
+        assert!(ok.errors.is_empty(), "{:?}", ok.errors);
+        assert!(ok.fields.iter().all(|f| f.error.is_none()));
+
+        let bad = tpl.apply(b"\x07\x2C\x01BAD");
+        assert!(bad.errors.is_empty(), "{:?}", bad.errors);
+        let exact = &bad.fields[0];
+        // The decoded node is kept; only its error is set.
+        assert_eq!(exact.value, Some(TemplateValue::UInt(7)));
+        assert_eq!(
+            exact.error.as_deref(),
+            Some("validity check failed: expected 5, got 7")
+        );
+        let ranged = &bad.fields[1];
+        assert_eq!(ranged.value, Some(TemplateValue::UInt(300)));
+        assert_eq!(
+            ranged.error.as_deref(),
+            Some("validity check failed: expected 1..100, got 300")
+        );
+        let tag = &bad.fields[2];
+        assert_eq!(tag.value, Some(TemplateValue::Str("BAD".to_string())));
+        assert_eq!(
+            tag.error.as_deref(),
+            Some("validity check failed: expected \"END\", got \"BAD\"")
+        );
+    }
+
+    #[test]
+    fn valid_open_ranges_and_type_mismatch() {
+        let open = "seq:\n  - id: low\n    type: u1\n    valid:\n      min: 10\n  - id: high\n    type: u1\n    valid:\n      max: 10\n";
+        let ok = parse_ksy(open).unwrap().apply(&[10, 10]);
+        assert!(ok.fields.iter().all(|f| f.error.is_none()));
+        let bad = parse_ksy(open).unwrap().apply(&[9, 11]);
+        assert_eq!(
+            bad.fields[0].error.as_deref(),
+            Some("validity check failed: expected >= 10, got 9")
+        );
+        assert_eq!(
+            bad.fields[1].error.as_deref(),
+            Some("validity check failed: expected <= 10, got 11")
+        );
+
+        // A check for the wrong type is a node error, not a panic.
+        let mismatch = "seq:\n  - id: s\n    type: str\n    size: 3\n    valid: 5\n";
+        let tree = parse_ksy(mismatch).unwrap().apply(b"abc");
+        assert_eq!(
+            tree.fields[0].error.as_deref(),
+            Some("validity check failed: expected integer 5, got string \"abc\"")
+        );
+        assert!(tree.errors.is_empty());
+    }
+
+    #[test]
+    fn malformed_valid_reports_its_line() {
+        let no_bounds = "seq:\n  - id: a\n    type: u1\n    valid:\n      any-of: [1, 2]\n";
+        let err = parse_ksy(no_bounds).unwrap_err();
+        // The map node reports its first entry's line.
+        assert_eq!(err.line, 5);
+        assert!(err.message.contains("'min' and/or 'max'"), "{err}");
+
+        let bad_bound = "seq:\n  - id: a\n    type: u1\n    valid:\n      min: low\n";
+        let err = parse_ksy(bad_bound).unwrap_err();
+        assert_eq!(err.line, 5);
+        assert!(err.message.contains("not a number"), "{err}");
     }
 }
