@@ -645,9 +645,11 @@ dependencies = [
  "libc",
  "rfd",
  "serde_json",
+ "wayland-backend",
  "wayland-client",
  "wayland-cursor",
  "wayland-protocols",
+ "wayland-scanner",
  "xkbcommon",
 ]
 

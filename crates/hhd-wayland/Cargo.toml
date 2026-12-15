@@ -10,6 +10,11 @@ hhd-core.workspace = true
 wayland-client = "0.31"
 wayland-cursor = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
+# Codegen macros for the vendored xdg-session-management-v1 XML (the
+# wayland-protocols crate ships the XML but declares no module for it).
+wayland-scanner = "0.31"
+# Referenced by fully-qualified path in the generated session bindings.
+wayland-backend = "0.3"
 cairo-rs = "0.22"
 xkbcommon = "0.9"
 libc = "0.2"

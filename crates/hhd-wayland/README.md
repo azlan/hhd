@@ -94,3 +94,9 @@ bar with submenus, tabs, modal dialogs, splitters, scroll regions):
 - Output scaling (HiDPI via `wl_output.scale` + buffer scale),
   server-side decorations, multiple files from the command line
   and by drag-and-drop, Open/Save dialogs via the xdg portal (rfd).
+- Window session restore via `xdg-session-management-v1` where the
+  compositor supports it (KWin/Mutter): the compositor-issued session
+  id persists in `hhd.jsonc` (`session_id`, flock-guarded against
+  parallel instances) and size/position/workspace state is restored
+  by the compositor; elsewhere (sway/wlroots) only the saved
+  size + maximized state is restored, as before.

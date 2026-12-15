@@ -51,6 +51,33 @@ use xkbcommon::xkb::{
     STATE_MODS_LOCKED,
 };
 
+/// xdg-session-management-v1 client bindings. The staging protocol landed
+/// in wayland-protocols 1.48; the vendored wayland-protocols 0.32 crate
+/// ships the XML but declares no module for it yet, so generate from the
+/// vendored XML (same macro shape the crate uses internally).
+mod xdg_session_management {
+    #![allow(dead_code, non_camel_case_types, unused_unsafe, unused_variables)]
+    #![allow(non_upper_case_globals, non_snake_case, unused_imports, missing_docs, clippy::all)]
+
+    pub mod client {
+        use wayland_client;
+        use wayland_client::protocol::*;
+        use wayland_protocols::xdg::shell::client::*;
+
+        pub mod __interfaces {
+            use wayland_client::protocol::__interfaces::*;
+            use wayland_protocols::xdg::shell::client::__interfaces::*;
+            wayland_scanner::generate_interfaces!("./protocols/xdg-session-management-v1.xml");
+        }
+        use self::__interfaces::*;
+
+        wayland_scanner::generate_client_code!("./protocols/xdg-session-management-v1.xml");
+    }
+}
+use xdg_session_management::client::{
+    xdg_session_manager_v1, xdg_session_v1, xdg_toplevel_session_v1,
+};
+
 const BPR_DEFAULT: u64 = 16;
 
 // ---------------------------------------------------------------- settings
@@ -84,6 +111,9 @@ struct WSettings {
     window_w: u32,
     window_h: u32,
     window_maximized: bool,
+    /// Compositor-issued xdg-session-management id (persisted here so the
+    /// next launch can restore position/size/workspace where supported).
+    session_id: Option<String>,
     endian: Endian,
     hex_basis: bool,
     inspector_w: i32,
@@ -176,6 +206,7 @@ impl Default for WSettings {
             window_w: 1100,
             window_h: 650,
             window_maximized: false,
+            session_id: None,
             endian: Endian::Little,
             hex_basis: false,
             inspector_w: 280,
@@ -324,6 +355,28 @@ fn strip_jsonc(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn session_id_of(v: &serde_json::Value) -> Option<String> {
+    v.get("session_id")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Per-config flock guarding the persisted session id: only the instance
+/// holding it may pass the saved id to get_session (see App::init_session).
+fn try_session_lock() -> Option<File> {
+    let dir = settings_path().parent()?.to_path_buf();
+    std::fs::create_dir_all(&dir).ok()?;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(dir.join("session.lock"))
+        .ok()?;
+    let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    (rc == 0).then_some(f)
+}
+
 fn settings_path() -> PathBuf {
     // Canonical config name shared with the Win32 frontend;
     // load_settings picks the newer of hhd.jsonc and the legacy
@@ -433,6 +486,7 @@ fn load_settings() -> WSettings {
     if let Some(b) = get("window_maximized").and_then(|x| x.as_bool()) {
         s.window_maximized = b;
     }
+    s.session_id = session_id_of(&v);
     if let Some(b) = get("show_results").and_then(|x| x.as_bool()) {
         s.show_results = b;
     }
@@ -663,6 +717,7 @@ fn save_settings(s: &WSettings) {
         "window_w": s.window_w,
         "window_h": s.window_h,
         "window_maximized": s.window_maximized,
+        "session_id": s.session_id,
         "show_results": s.show_results,
         "inspector_endian": match s.endian { Endian::Little => "little", Endian::Big => "big" },
         "hex_basis": s.hex_basis,
@@ -2571,6 +2626,14 @@ struct App {
     toplevel: Option<xdg_toplevel::XdgToplevel>,
     decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     toplevel_decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
+    // xdg-session-management (optional global; KWin/Mutter only today).
+    session_manager: Option<xdg_session_manager_v1::XdgSessionManagerV1>,
+    session: Option<xdg_session_v1::XdgSessionV1>,
+    toplevel_session: Option<xdg_toplevel_session_v1::XdgToplevelSessionV1>,
+    /// True when this instance owns the persisted session id (holds the
+    /// session.lock flock); a second concurrent instance runs ephemeral.
+    session_adopt: bool,
+    session_lock: Option<File>,
     scale: i32,
     applied_scale: i32,
     size: (u32, u32),
@@ -2707,9 +2770,50 @@ impl App {
             deco.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
             self.toplevel_decoration = Some(deco);
         }
+        // Must run before the first commit (restore_toplevel is only
+        // valid pre-map; after commit it is a protocol error).
+        self.init_session(qh, &tl);
         surface.commit();
         self.xdg_surface = Some(xs);
         self.toplevel = Some(tl);
+    }
+
+    /// Deferred from the registry handler: run after a full dispatch
+    /// batch so every global it advertised (incl. the session manager)
+    /// is bound before the toplevel commits for the first time.
+    fn maybe_init_xdg_surface(&mut self, qh: &QueueHandle<Self>) {
+        if self.xdg_surface.is_none() && self.wm_base.is_some() && self.surface.is_some() {
+            self.init_xdg_surface(qh);
+        }
+    }
+
+    /// xdg-session-management: restore (or start tracking) this window's
+    /// compositor-side session state. No-op without the global (sway /
+    /// wlroots today). A second concurrent instance (session.lock held
+    /// by the first) gets an ephemeral session and never passes the
+    /// saved id — get_session with an in-use id is a protocol error.
+    fn init_session(&mut self, qh: &QueueHandle<Self>, tl: &xdg_toplevel::XdgToplevel) {
+        let Some(mgr) = self.session_manager.clone() else { return };
+        self.session_lock = try_session_lock();
+        self.session_adopt = self.session_lock.is_some();
+        let saved = if self.session_adopt {
+            self.settings.session_id.clone().filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let session = mgr.get_session(
+            xdg_session_manager_v1::Reason::Launch,
+            saved.clone(),
+            qh,
+            (),
+        );
+        let ts = if saved.is_some() {
+            session.restore_toplevel(tl, "main".to_string(), qh, ())
+        } else {
+            session.add_toplevel(tl, "main".to_string(), qh, ())
+        };
+        self.session = Some(session);
+        self.toplevel_session = Some(ts);
     }
 
     fn update_title(&self, tl: &xdg_toplevel::XdgToplevel) {
@@ -10575,6 +10679,40 @@ delegate_noop!(App: ignore wl_shm::WlShm);
 delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(App: ignore wl_data_device_manager::WlDataDeviceManager);
 delegate_noop!(App: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+delegate_noop!(App: ignore xdg_session_manager_v1::XdgSessionManagerV1);
+
+impl Dispatch<xdg_session_v1::XdgSessionV1, ()> for App {
+    fn event(state: &mut Self, _: &xdg_session_v1::XdgSessionV1, event: xdg_session_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            // New compositor session: persist its id for the next launch
+            // (only the flock-owning instance may replace the saved id).
+            xdg_session_v1::Event::Created { session_id } => {
+                if state.session_adopt {
+                    state.settings.session_id = Some(session_id);
+                    save_settings(&state.settings);
+                }
+            }
+            xdg_session_v1::Event::Restored => {}
+            // Another client took over the session: our handles are inert.
+            xdg_session_v1::Event::Replaced => {
+                state.session = None;
+                state.toplevel_session = None;
+                state.session_adopt = false;
+            }
+        }
+    }
+}
+
+impl Dispatch<xdg_toplevel_session_v1::XdgToplevelSessionV1, ()> for App {
+    fn event(state: &mut Self, _: &xdg_toplevel_session_v1::XdgToplevelSessionV1, event: xdg_toplevel_session_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            // Compositor-restored state (incl. maximized) wins over the
+            // settings-based maximize request (emitted before the first
+            // configure, so this still suppresses maximize_pending).
+            xdg_toplevel_session_v1::Event::Restored => state.maximize_pending = false,
+        }
+    }
+}
 delegate_noop!(App: ignore zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1);
 
 impl Dispatch<wl_registry::WlRegistry, ()> for App {
@@ -10592,9 +10730,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
                     let comp = registry.bind::<wl_compositor::WlCompositor, _, _>(name, version.min(5), qh, ());
                     state.surface = Some(comp.create_surface(qh, ()));
                     state.compositor = Some(comp);
-                    if state.wm_base.is_some() && state.xdg_surface.is_none() {
-                        state.init_xdg_surface(qh);
-                    }
+                    // init_xdg_surface deferred to the main loop (see
+                    // maybe_init_xdg_surface).
                 }
                 "wl_shm" => {
                     state.shm = Some(registry.bind::<wl_shm::WlShm, _, _>(name, 1, qh, ()));
@@ -10625,9 +10762,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
                 "xdg_wm_base" => {
                     let wm = registry.bind::<xdg_wm_base::XdgWmBase, _, _>(name, version.min(2), qh, ());
                     state.wm_base = Some(wm);
-                    if state.surface.is_some() && state.xdg_surface.is_none() {
-                        state.init_xdg_surface(qh);
-                    }
+                }
+                "xdg_session_manager_v1" => {
+                    state.session_manager = Some(registry.bind::<xdg_session_manager_v1::XdgSessionManagerV1, _, _>(name, version.min(1), qh, ()));
                 }
                 _ => {}
             }
@@ -11179,6 +11316,11 @@ fn main() {
         toplevel: None,
         decoration_manager: None,
         toplevel_decoration: None,
+        session_manager: None,
+        session: None,
+        toplevel_session: None,
+        session_adopt: false,
+        session_lock: None,
         scale: 1,
         applied_scale: 0,
         size: init_size,
@@ -11280,6 +11422,7 @@ fn main() {
     state.conn_stored = Some(conn.clone());
 
     while state.running {
+        state.maybe_init_xdg_surface(&qh);
         // clipboard actions deferred from draw-time buttons
         if let Some(a) = state.pending_clipboard.take() {
             state.apply_action(a, &qh, &conn);
@@ -11330,6 +11473,15 @@ fn main() {
             state.last_title = title_now;
         }
     }
+    // Ephemeral session (second concurrent instance): delete its
+    // compositor-side state instead of orphaning it. An adopted
+    // session persists by design (disconnect alone preserves it).
+    if !state.session_adopt {
+        if let Some(s) = state.session.take() {
+            s.remove();
+        }
+    }
+    let _ = queue.flush();
     // Config mode "reset" (Windows build): on exit, save defaults
     // plus the current recent-files list.
     if state.settings.config_mode == "reset" {
@@ -11421,6 +11573,18 @@ mod tests {
         let got2 = parse_uri_list("file:///etc/hosts\r\nfile:///nonexistent/x.bin\n");
         assert_eq!(got2, vec![PathBuf::from("/etc/hosts")]);
         let _ = got;
+    }
+
+    #[test]
+    fn session_id_setting_parsing() {
+        assert_eq!(session_id_of(&serde_json::json!({})), None);
+        assert_eq!(
+            session_id_of(&serde_json::json!({"session_id": "abc-1"})),
+            Some("abc-1".to_string())
+        );
+        assert_eq!(session_id_of(&serde_json::json!({"session_id": ""})), None);
+        assert_eq!(session_id_of(&serde_json::json!({"session_id": 42})), None);
+        assert_eq!(session_id_of(&serde_json::json!({"session_id": null})), None);
     }
 
     #[test]

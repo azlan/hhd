@@ -424,8 +424,11 @@ text-field click-to-position + Ctrl+C/X/V, file drag-and-drop,
 freetype-rs crate; bold/italic use the same single face).
 Remaining gaps: none known.
 
-Deliberate divergences: window position (compositor-owned; only
-size + maximized restore), Explorer shell verbs (stored-only
+Deliberate divergences: window position restore only where the
+compositor supports xdg-session-management-v1 (KWin/Mutter; hhd-wayland
+binds it optionally, persists the compositor session id in hhd.jsonc
+`session_id`, flock-guarded so a second instance runs ephemeral —
+elsewhere sway/wlroots: size + maximized restore only), Explorer shell verbs (stored-only
 prefs), per-monitor-DPI dialog centring (dialogs are embedded in
 the main window), native control chrome (custom toolkit draws its
 own widgets).
