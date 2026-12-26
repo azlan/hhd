@@ -9,7 +9,7 @@ description = "HHD hex editor frontend (direct Wayland + Cairo)"
 hhd-core.workspace = true
 # Shared widget toolkit (sibling waypaint checkout); was vendored
 # here as src/ui.rs (the original copy hhd-wayland grew from).
-waygui = { path = "../../../waypaint/crates/waygui" }
+waygui = { path = "../../../waygui" }
 wayland-client = "0.31"
 wayland-cursor = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }

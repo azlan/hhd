@@ -30,9 +30,9 @@ crates/hhd-wayland/ FRONTEND (Linux-only): raw Wayland protocol + Cairo
                    SHM painting, no toolkit; feature parity with
                    hhd-win32 via the shared waygui widget toolkit
                    (ui.rs here is a re-export shim; the crate lives
-                   in ../waypaint/crates/waygui and is shared with
-                   waypad + waypaint — a waypaint checkout must sit
-                   next to this repo for the path dep to resolve):
+                   in the sibling repo ../waygui and is shared with
+                   waypad + waypaint — sibling checkouts side by side
+                   are required for the path dep to resolve):
                    buttons/text fields/combos/menus/tabs/dialogs).
                    Binary `hhd`. Settings in
                    ~/.config/hhd/hhd.jsonc (shared config name
