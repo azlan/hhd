@@ -28,7 +28,7 @@ use hhd_core::encoding::{decode_char, display_char, encode_char, TextCharset};
 use hhd_core::filetools::WipePass;
 use hhd_core::inspector::{encode_value, inspect, Endian};
 use hhd_core::search::{find_all_from, parse_hex_dump, parse_hex_pattern};
-use ui::{FieldOutcome, FontKind, MenuDef, MenuItem, Rect, Rgb, Ui, UiState};
+use ui::{CursorKind, FieldOutcome, FontKind, MenuDef, MenuItem, Rect, Rgb, Ui, UiState};
 use wayland_client::{
     delegate_noop,
     protocol::{
@@ -5080,8 +5080,28 @@ impl App {
         } else {
             None
         };
+        // Topmost (last pushed) waygui cursor rect: fields register
+        // Text, splitters register resize shapes, dialogs/menus/combo
+        // lists register Default so they mask the editor beneath.
+        let cursor_at = self
+            .ui
+            .cursor_rects
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(x, y))
+            .map(|(_, k)| *k);
         let desired = if let Some(s) = edge_shape {
             s
+        } else if let Some(kind) = cursor_at {
+            match kind {
+                CursorKind::Text => CursorShape::Text,
+                CursorKind::Pointer => CursorShape::Pointer,
+                CursorKind::EwResize => CursorShape::EwResize,
+                CursorKind::NsResize => CursorShape::NsResize,
+                CursorKind::NwseResize => CursorShape::NwseResize,
+                CursorKind::NeswResize => CursorShape::NeswResize,
+                _ => CursorShape::Arrow,
+            }
         } else if in_text || (self.dialog.is_none() && self.editor_rect.contains(x, y)) {
             CursorShape::Text
         } else if in_link {
@@ -6931,6 +6951,9 @@ impl App {
         ui_state.font_size = self.settings.font_size as f64;
         let mut ui = Ui::new(ctx, &mut ui_state);
         ui.begin_frame();
+        // Modal gating: background widgets ignore presses while a
+        // dialog is open (cleared below for the dialog itself).
+        ui.st.modal = self.dialog.is_some();
         ui.fill(win, ui.st.palette.window);
 
         let mut y = 0.0;
@@ -7094,6 +7117,11 @@ impl App {
             save_settings(&self.settings);
             self.dirty = true;
         }
+        // Pre-block open toolbar-combo dropdowns (and dismiss them on
+        // outside press) before tabs/editor draw, so option clicks over
+        // the tab bar don't also switch tabs. The list itself is drawn
+        // late by combo_overlay(), like waypaint.
+        ui.block_open_combo();
         y += tb_h;
         ui.hline(0.0, w, y - 0.5, ui.st.palette.border);
 
@@ -7370,14 +7398,19 @@ impl App {
         }
 
         // dialogs on top
+        ui.st.modal = false;
         if self.dialog.is_some() {
             self.draw_dialog(&mut ui, win);
         }
+        ui.dialog_end();
         // right-click context menus above everything but combos
         self.draw_ctx_menu(&mut ui, w, h);
 
         // combo dropdowns above everything (registered by combo()
-        // calls this frame; selection routed by combo id)
+        // calls this frame; selection routed by combo id). Re-run the
+        // pre-block after dialogs so dialog/dock combos registered
+        // this frame also block and dismiss correctly.
+        ui.block_open_combo();
         if let Some((cid, idx)) = ui.combo_overlay() {
             self.apply_combo_choice(cid, idx);
         }
@@ -11160,6 +11193,16 @@ impl App {
         surface.damage_buffer(0, 0, bw as i32, bh as i32);
         surface.commit();
         self.pending_redraw = false;
+        // Layout may have changed under a stationary pointer (dialog
+        // opened/closed by keyboard): refresh the cursor shape from
+        // this frame's rects instead of waiting for motion.
+        if self.last_enter_serial != 0 {
+            if let (Some(ptr), Some(conn)) =
+                (self.pointer_proxy.clone(), self.conn_stored.clone())
+            {
+                self.update_pointer_cursor(&ptr, &conn, qh, false);
+            }
+        }
         true
     }
 
